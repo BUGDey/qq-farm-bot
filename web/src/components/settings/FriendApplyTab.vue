@@ -531,6 +531,12 @@ async function checkVip() {
   try {
     const res = await api.get('/api/user/me')
     const user = res.data?.data ?? res.data ?? {}
+    // VIP 功能已禁用（后端 friendVipEnabled=false）时直接放行；
+    // 恢复 VIP 后才按 vip / 超级管理员角色判断。
+    if (user?.friendVipEnabled === false) {
+      canUse.value = true
+      return
+    }
     canUse.value = user?.vip === true || user?.role === 'super_admin'
   }
   catch {

@@ -47,6 +47,11 @@ function harness(overrides = {}) {
         releaseTaskPermit: token => released.push(token),
         withAutomationLock: (name, run, options) => withAutomationLock(name, run, { ...options, accountId }),
         shouldSkipBusinessForGateway: () => false,
+        // hosted-session 接线：VM 里跑 startBot/stopBot 切片时这些是外部依赖，回填桩
+        hostedSessionAttached: false,
+        configureHostedSession: () => {},
+        activateHostedSession: async () => {},
+        detachHostedSession: () => {},
         getAutomation: () => ({}),
         runFarmTick: async () => {},
         runHelpTick: async () => {},
@@ -349,6 +354,8 @@ for (const [method, scene, write] of [
     ['ranchResource', 'ranch', false],
     ['ranchConnect', 'ranch', true],
     ['sellItems', 'farm', true],
+    ['operateSweetPotato', 'farm', true],
+    ['getSweetPotatoActivity', 'farm', false],
     ['getFriends', 'farm', false],
 ]) {
     test(`manual API ${method} enters ${scene} with manual intent and foreground priority`, async () => {

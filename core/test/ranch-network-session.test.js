@@ -10,27 +10,20 @@ const { createRanchProtocol } = require('../src/services/ranch-protocol');
 const { createScheduler } = require('../src/services/scheduler');
 const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
 
-function networkFixture({ gateway = false, sceneReplyId, sceneErrorCode = 0 } = {}) {
+function networkFixture({ sceneReplyId, sceneErrorCode = 0 } = {}) {
     const filename = path.resolve(__dirname, '../src/utils/network.js');
     const realRequire = createRequire(filename);
     const session = createRanchSession({ minDwellMs: 0 });
     let encrypt = async body => body;
-    let gatewayRpc = async () => ({ body: Buffer.alloc(0) });
-    const gatewayCalls = [];
     const fakeWs = { OPEN: 1 };
     const module = { exports: {} };
     const context = { require(id) {
-        if (gateway && id === 'node:process') return { ...process, env: { ...process.env, FARM_NETWORK_MODE: 'gateway' } };
         if (id === 'ws') return fakeWs;
         if (id === '../services/ranch-session') return { ranchSession: session };
         if (id === './crypto-wasm') return { encryptBuffer: body => encrypt(body), setRuntime() {} };
-        if (gateway && id === '../runtime/gateway-client') return { createNetwork(direct) {
-            return { ...direct, sendMsgAsync: (...args) => { gatewayCalls.push(args[1]); return gatewayRpc(...args); },
-                connect: () => direct.networkEvents.emit('login'), reconnect() {}, cleanup() {}, stopNetwork() {} };
-        } };
+
         return realRequire(id);
-    }, module, exports: module.exports, console, setTimeout, clearTimeout, setInterval, clearInterval, AbortController,
-    ...(gateway ? { process: { ...process, env: { ...process.env, FARM_NETWORK_MODE: 'gateway' } } } : {}) };
+    }, module, exports: module.exports, console, setTimeout, clearTimeout, setInterval, clearInterval, AbortController };
     vm.runInNewContext(fs.readFileSync(filename, 'utf8') + '\nmodule.exports.fixture = { setSocket(value) { ws = value; } };', context, { filename });
     const network = module.exports;
     const calls = [];
@@ -48,7 +41,7 @@ function networkFixture({ gateway = false, sceneReplyId, sceneErrorCode = 0 } = 
     }, removeAllListeners() {}, close() {} };
     network.fixture.setSocket(socket);
     Object.assign(network.getUserState(), { gid: 123, loginMode: 'player', unlockedSceneIds: [1, 2] });
-    return { network, session, calls, gatewayCalls, setGatewayRpc: fn => { gatewayRpc = fn; }, setEncrypt: fn => { encrypt = fn; } };
+    return { network, session, calls, setEncrypt: fn => { encrypt = fn; } };
 }
 
 test.before(loadProto);
@@ -136,22 +129,6 @@ test('cleanup cancels active encoding and queued leases before stale bytes can s
     await delay(10);
     assert.deepEqual(calls, []);
     assert.equal(session.snapshot().queued, 0);
-    assert.equal(session.snapshot().suspended, true);
-    network.stopNetwork();
-});
-
-test('gateway farms safely, refuses ranch locally and cleanup cancels pending IPC', async () => {
-    const { network, session, gatewayCalls, setGatewayRpc } = networkFixture({ gateway: true });
-    network.connect();
-    await network.sendMsgAsync('test.Service', 'Farm', Buffer.alloc(0));
-    await assert.rejects(session.inRanch(() => network.sendMsgAsync('test.Service', 'Ranch', Buffer.alloc(0)), { manual: true }), { code: 'SCENE_LOGIN_UNSUPPORTED' });
-    assert.deepEqual(gatewayCalls, ['Farm']);
-    setGatewayRpc(() => new Promise(() => {}));
-    const active = network.sendMsgAsync('test.Service', 'Pending', Buffer.alloc(0));
-    const rejected = assert.rejects(active, /取消|中断/);
-    await delay(5);
-    network.cleanup();
-    await rejected;
     assert.equal(session.snapshot().suspended, true);
     network.stopNetwork();
 });

@@ -4,11 +4,12 @@ import api from '@/api'
 import SellFruitExcludes from '@/components/settings/SellFruitExcludes.vue'
 import StrategySettingsTab from '@/components/settings/StrategySettingsTab.vue'
 import StrategyTimingPanel from '@/components/settings/StrategyTimingPanel.vue'
+import SweetPotatoAutomationSettings from '@/components/settings/SweetPotatoAutomationSettings.vue'
 import BaseButton from '@/components/ui/BaseButton.vue'
 import BaseInput from '@/components/ui/BaseInput.vue'
 import BaseSelect from '@/components/ui/BaseSelect.vue'
 import BaseSwitch from '@/components/ui/BaseSwitch.vue'
-import { CHARITY_FLOWER_ACTIVITY_WINDOW, isWithinActivityWindowMs, MILK_TEA_ACTIVITY_WINDOW, MILK_TEA_BUSINESS_WINDOW, PET_DIARY_ACTIVITY_WINDOW, RAIN_POEM_ACTIVITY_WINDOW, SHARE_REWARD_ACTIVITY_WINDOW, WISH_SIGN_ACTIVITY_WINDOW } from '@/constants/activity-windows'
+import { CHARITY_FLOWER_ACTIVITY_WINDOW, isWithinActivityWindowMs, MILK_TEA_ACTIVITY_WINDOW, MILK_TEA_BUSINESS_WINDOW, PET_DIARY_ACTIVITY_WINDOW, RAIN_POEM_ACTIVITY_WINDOW, SHARE_REWARD_ACTIVITY_WINDOW, SWEET_POTATO_ACTIVITY_WINDOW, WISH_SIGN_ACTIVITY_WINDOW } from '@/constants/activity-windows'
 import { usePetStore } from '@/stores/pet'
 
 type ModuleKey = 'planting' | 'fertilizer' | 'friends' | 'steal' | 'merchant' | 'activity' | 'events'
@@ -42,6 +43,7 @@ const mugeSettings = [
   { key: 'muge_handbook_claim', label: '自动领取成长手册奖励' },
   { key: 'muge_auto_answer', label: '自动答题并领取' },
 ]
+const sweetPotatoKeys = ['sweet_potato_seed_claim', 'sweet_potato_commission_claim', 'sweet_potato_auto_share', 'sweet_potato_plant_priority', 'sweet_potato_auto_sell', 'sweet_potato_auto_exchange']
 const editSnapshot = ref<{ strategy: any, automation: any } | null>(null)
 const qixiFriends = ref<Array<{ gid: number, name: string }>>([])
 const SHOW_STAR_ACTIVITY = false
@@ -135,6 +137,7 @@ const showCharityFlowerActivity = computed(() => isWithinActivityWindowMs(CHARIT
 const showPetDiaryActivity = computed(() => isWithinActivityWindowMs(PET_DIARY_ACTIVITY_WINDOW, nowMs.value))
 const showWishSignActivity = computed(() => isWithinActivityWindowMs(WISH_SIGN_ACTIVITY_WINDOW, nowMs.value))
 const showShareRewardActivity = computed(() => isWithinActivityWindowMs(SHARE_REWARD_ACTIVITY_WINDOW, nowMs.value))
+const showSweetPotatoActivity = computed(() => isWithinActivityWindowMs(SWEET_POTATO_ACTIVITY_WINDOW, nowMs.value))
 function onAutomationUpdated(event: Event) {
   const detail = (event as CustomEvent<{ accountId: string | number, automation: Record<string, boolean> }>).detail
   if (String(detail?.accountId) !== String(props.currentAccountId) || activeModule.value === 'events')
@@ -163,6 +166,9 @@ const selectedLandTypeCount = computed(() => Array.isArray(automation.value.auto
 const activityKeys = computed(() => [
   'star_solar_claim',
   ...mugeSettings.map(item => item.key),
+  ...(showSweetPotatoActivity.value
+    ? sweetPotatoKeys
+    : []),
   ...(showMilkTeaActivity.value ? ['mall_coupon_gift_buy', 'milk_tea_share', 'milk_tea_cashier', 'milk_tea_wages', 'milk_tea_share_daily', 'milk_tea_share_rewards', 'milk_tea_fund_rewards'] : []),
   ...(showMilkTeaBusiness.value ? ['milk_tea_upgrade', 'milk_tea_craft', 'milk_tea_boost', 'milk_tea_hire', 'milk_tea_work_interact', 'milk_tea_seed_buy'] : []),
   ...(showRainPoemActivity.value
@@ -188,7 +194,7 @@ function eventToggleKeys() {
   ]
 }
 // 这些开关会花掉背包或货币，总开关开启时不动它们。
-const EVENT_SPENDING_KEY = /(_buy|_donate|_craft|_boost|_upgrade|_hire|_work_interact|_unlock)$/
+const EVENT_SPENDING_KEY = /(_buy|_donate|_craft|_boost|_upgrade|_hire|_work_interact|_unlock)$|^sweet_potato_auto_(sell|exchange)$/
 const starFestivalEnabled = computed(() => ['star_passport_claim', 'star_record_claim'].some(key => automation.value.automation[key]))
 const qixiActivityEnabled = computed(() => ['qixi_dew_use', 'qixi_bridge_build', 'qixi_sachet_gift'].some(key => automation.value.automation[key]))
 // 按活动分别判断。此前这里复用 activityKeys（含全部活动），只开公益或萌宠时
@@ -268,6 +274,7 @@ function summaryTags(key: ModuleKey) {
     automation.value.automation.star_solar_claim && '节令小札',
     showMilkTeaActivity.value && milkTeaSettings.value.some(item => automation.value.automation[item.key]) && '奶茶活动',
     mugeSettings.some(item => automation.value.automation[item.key]) && '牧歌初启',
+    showSweetPotatoActivity.value && sweetPotatoKeys.some(key => automation.value.automation[key]) && '以薯换福',
     SHOW_STAR_ACTIVITY && starFestivalEnabled.value && '心许千灯星垂野',
     SHOW_QIXI_ACTIVITY && qixiActivityEnabled.value && '鹊桥寄情',
     showRainPoemActivity.value && rainPoemActivityEnabled.value && '雨落成诗',
@@ -797,6 +804,7 @@ watch(() => props.currentAccountId, () => {
                     开关可以提前设置，自动化仅在活动开放时运行。「自动答题并领取」保留已保存的答案，未答题目默认选第一项，完整保存后再结算领取；不清空进度，已结算不重复提交。
                   </p>
                 </section>
+                <SweetPotatoAutomationSettings v-if="showSweetPotatoActivity" v-model="automation.automation" />
                 <section class="border border-gray-200/90 rounded-xl bg-white/55 p-4 space-y-3 dark:border-gray-700">
                   <h3 class="text-sm font-medium">
                     节令小札

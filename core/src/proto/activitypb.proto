@@ -3,6 +3,7 @@ syntax = "proto3";
 package gamepb.activitypb;
 
 import "corepb.proto";
+import "maple-market.proto";
 
 service ActivityService {
     rpc List(ListRequest) returns (ListReply);
@@ -151,7 +152,22 @@ message CharityFlowerClaimRewardReq { int64 need_personal_score = 1; }
 message CharityFlowerClaimXhhReq {}
 message CharityFlowerSetComplianceAgreedReq { bool agreed = 1; }
 
+message SweetPotatoSeedClaim {}
+message SweetPotatoSeedClaimResult { repeated corepb.Item rewards = 1; }
+message SweetPotatoClaims { bool seed_claimed = 1; bool shared = 2; }
+message SweetPotatoState {
+    MapleMarketRedDots red_dots = 4;
+    int64 pending_commission_coin = 11;
+    int64 pending_commission_count = 13;
+    SweetPotatoClaims claims = 1;
+    int64 coins = 3;
+    int64 base_price = 5;
+    int64 bonus_price = 6;
+    int64 capacity = 7;
+}
+
 message OperateRequest {
+    SweetPotatoSeedClaim sweet_potato_seed_claim = 191;
     int64 id = 1;
     int64 cmd = 2;
     DrawParams draw = 3;
@@ -268,6 +284,7 @@ message QingmeiClaimResult {
 }
 
 message ActivityInfo {
+    int64 settle_start_time = 24;
     int64 id = 1;
     int64 parent_id = 2;
     int32 type = 3;
@@ -312,6 +329,7 @@ message QixiGiftInfo {
 }
 
 message ActivityNode {
+    SweetPotatoState sweet_potato = 130;
     ActivityInfo activity = 1;
     repeated ActivityNode children = 2;
     RandomShopInfo random_shop = 101;
@@ -510,6 +528,15 @@ message StarRecordClaimResult {
 }
 
 message OperateReply {
+    MapleMarketGetShopRsp maple_market_get_shop = 192;
+    MapleMarketSellRsp maple_market_sell = 193;
+    MapleMarketGetPurchaseLogRsp maple_market_get_purchase_log = 195;
+    MapleMarketExchangeRsp maple_market_exchange = 196;
+    MapleMarketGetGoodsListRsp maple_market_get_goods_list = 197;
+    MapleMarketShareRsp maple_market_share = 198;
+    MapleMarketClaimCommissionRsp maple_market_claim_commission = 199;
+    SweetPotatoSeedClaimResult sweet_potato_seed_claim = 191;
+
     int64 id = 1;
     int32 cmd = 2;
     ActivityNode group = 3;

@@ -935,9 +935,9 @@ function startAdminServer(dataProvider) {
     });
   });
   const napcatLogin = require("../services/napcat-login");
-  const { startNapcatMaintenance, stopNapcatMaintenance } = require("../services/napcat-maintenance");
-  startNapcatMaintenance(napcatLogin);
-  server.once("close", stopNapcatMaintenance);
+  const { startNapcatBusyReporter, stopNapcatBusyReporter } = require("../services/napcat-maintenance");
+  startNapcatBusyReporter(napcatLogin);
+  server.once("close", stopNapcatBusyReporter);
   configureHttpServerTimeouts(server);
   trackHttpConnections(server);
 

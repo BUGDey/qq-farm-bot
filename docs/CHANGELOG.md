@@ -37,7 +37,7 @@ flowchart TB
 
     U --> V[2026-10-31 · v2.10.0<br/>网络调度与自动任务互斥] --> W[2026-10-31 · v2.11.0<br/>抓包协议分析与专题文档] --> X[2026-11-01 · v2.11.1<br/>版本徽标与凭证重新计时] --> Y[2026-11-01 · v2.11.2<br/>修复运行时长不显示] --> Z[2026-11-01 · v2.11.3<br/>日志状态文件独立目录] --> AA[2026-11-01 · v2.11.4<br/>宠物自动喂食与交互优化] --> AB[2026-11-01 · v2.11.5<br/>商城分享礼包自动领取] --> AC[2026-11-01 · v2.11.6<br/>手机端排版修复]
     AC[2026-11-01 · v2.11.6<br/>手机端排版修复] --> AD[2026-11-01 · v2.11.7<br/>商城分享礼包与界面细节]
-    AD[2026-11-01 · v2.11.7<br/>商城分享礼包与界面细节] --> AE[2026-11-01 · v2.11.8<br/>全局邮件服务与批量通知] --> AF[2026-11-01 · v2.11.9<br/>修复全局邮件设置保存报错] --> AG[2026-11-01 · v2.11.10<br/>邮件服务可用性判断与通知模板] --> AH[2026-11-01 · v2.11.11<br/>已运行时长按首次登录累计] --> AI[2026-11-01 · v2.12.0<br/>独立图鉴与藏品宝典] --> AJ[2026-11-01 · v2.13.0<br/>官方 1.16 数据与蓝晶土地] --> AK[2026-11-01 · v2.13.1<br/>启动修复与插件同步] --> AL[2026-11-02 · v2.13.2<br/>变异图标与自动喂食入口] --> AM[2026-11-02 · v2.13.3<br/>页签文字居中] --> AN[2026-11-02 · v2.13.4<br/>商城限购周期] --> AO[2026-11-02 · v2.14.1<br/>Windows 本机 NapCat Shell] --> AP[2026-11-02 · v2.14.2<br/>Windows 全自动装 NapCat] --> AQ[2026-11-03 · v2.14.3<br/>Windows 用自带 QQNT 运行时] --> AR[2026-11-03 · v2.14.4<br/>藏品激活升星与陈列] --> AS[2026-11-03 · v2.14.5<br/>Windows 找回密码] --> AT[2026-11-03 · v2.14.6<br/>修复 QQ 扫码页签缺失] --> AU[2026-11-03 · v2.14.7<br/>扫码页签按需显示] --> AV[2026-11-03 · v2.14.8<br/>扫码登录鉴权自愈] --> AW[2026-11-03 · v2.14.9<br/>土地详情与蓝晶土地] --> AX[2026-11-04 · v2.14.10<br/>购买数量同时受限购与余额] --> AY[2026-11-07 · v2.14.11<br/>自动任务锁与奶茶雇佣修复] --> AZ[2026-11-07 · v2.14.12<br/>装扮页面与 open_id 补全] --> BA[2026-11-08 · v2.15.0<br/>连接网关与资源工具] --> BB[2026-11-08 · v2.15.1<br/>连接网关开关] --> BC[2026-11-08 · v2.15.2<br/>断线自愈] --> BD[2026-11-08 · v2.15.3<br/>修复网关模式爆栈] --> BE[2026-11-08 · v2.15.4<br/>Worker 报错带栈] --> BF[2026-11-08 · v2.15.5<br/>NapCat 下载源扩充] --> BG[2026-11-08 · v2.15.6<br/>网关模式修复] --> BH[2026-11-08 · v2.16.0<br/>公告时间显示修复] --> BI[2026-11-08 · v2.16.1<br/>邀请奖励与心跳误判修复] --> BJ[2026-11-08 · v2.16.2<br/>网关健康上报与停止语义] --> BK[2026-11-08 · v2.16.3<br/>修复 QQ 号连环掉线] --> BL[2026-11-08 · v2.16.4<br/>邀请奖励绑定后才发] --> BM[2026-11-08 · v2.16.5<br/>Windows 释放 QQ 登录态] --> BN[2026-11-08 · v2.16.6<br/>重新扫码后重新计时] --> BO[2026-11-08 · v2.16.7<br/>掉线后重新计时] --> BP[2026-11-09 · v2.16.8<br/>顶号防护与排行归属] --> BQ[2026-11-10 · v2.16.9<br/>已运行时长不再跳变] --> BR[2026-11-10 · v2.16.10<br/>示例账号脱敏] --> BS[2026-11-10 · v2.16.11<br/>Windows 完整包内置依赖] --> BT[2026-11-16 · v2.17.0<br/>牧场玩法适配] --> BU[2026-11-18 · v2.18.0<br/>牧场全链路稳定性与自动化]
+    AD[2026-11-01 · v2.11.7<br/>商城分享礼包与界面细节] --> AE[2026-11-01 · v2.11.8<br/>全局邮件服务与批量通知] --> AF[2026-11-01 · v2.11.9<br/>修复全局邮件设置保存报错] --> AG[2026-11-01 · v2.11.10<br/>邮件服务可用性判断与通知模板] --> AH[2026-11-01 · v2.11.11<br/>已运行时长按首次登录累计] --> AI[2026-11-01 · v2.12.0<br/>独立图鉴与藏品宝典] --> AJ[2026-11-01 · v2.13.0<br/>官方 1.16 数据与蓝晶土地] --> AK[2026-11-01 · v2.13.1<br/>启动修复与插件同步] --> AL[2026-11-02 · v2.13.2<br/>变异图标与自动喂食入口] --> AM[2026-11-02 · v2.13.3<br/>页签文字居中] --> AN[2026-11-02 · v2.13.4<br/>商城限购周期] --> AO[2026-11-02 · v2.14.1<br/>Windows 本机 NapCat Shell] --> AP[2026-11-02 · v2.14.2<br/>Windows 全自动装 NapCat] --> AQ[2026-11-03 · v2.14.3<br/>Windows 用自带 QQNT 运行时] --> AR[2026-11-03 · v2.14.4<br/>藏品激活升星与陈列] --> AS[2026-11-03 · v2.14.5<br/>Windows 找回密码] --> AT[2026-11-03 · v2.14.6<br/>修复 QQ 扫码页签缺失] --> AU[2026-11-03 · v2.14.7<br/>扫码页签按需显示] --> AV[2026-11-03 · v2.14.8<br/>扫码登录鉴权自愈] --> AW[2026-11-03 · v2.14.9<br/>土地详情与蓝晶土地] --> AX[2026-11-04 · v2.14.10<br/>购买数量同时受限购与余额] --> AY[2026-11-07 · v2.14.11<br/>自动任务锁与奶茶雇佣修复] --> AZ[2026-11-07 · v2.14.12<br/>装扮页面与 open_id 补全] --> BC[2026-11-08 · v2.15.2<br/>断线自愈] --> BE[2026-11-08 · v2.15.4<br/>Worker 报错带栈] --> BH[2026-11-08 · v2.16.0<br/>公告时间显示修复] --> BI[2026-11-08 · v2.16.1<br/>邀请奖励与心跳误判修复] --> BK[2026-11-08 · v2.16.3<br/>修复 QQ 号连环掉线] --> BL[2026-11-08 · v2.16.4<br/>邀请奖励绑定后才发] --> BM[2026-11-08 · v2.16.5<br/>Windows 释放 QQ 登录态] --> BN[2026-11-08 · v2.16.6<br/>重新扫码后重新计时] --> BO[2026-11-08 · v2.16.7<br/>掉线后重新计时] --> BP[2026-11-09 · v2.16.8<br/>顶号防护与排行归属] --> BQ[2026-11-10 · v2.16.9<br/>已运行时长不再跳变] --> BR[2026-11-10 · v2.16.10<br/>示例账号脱敏] --> BS[2026-11-10 · v2.16.11<br/>Windows 完整包内置依赖] --> BT[2026-11-16 · v2.17.0<br/>牧场玩法适配] --> BU[2026-11-18 · v2.18.0<br/>牧场全链路稳定性与自动化]
     classDef seed fill:#e8f8ee,stroke:#20b967,color:#183d2a,stroke-width:2px;
     BU --> BV[2026-11-18 · v2.18.1<br/>NapCat 拉取中断与测速修复] --> BW[2026-11-18 · v2.18.2<br/>入栏确认与仓库满修复] --> BX[2026-11-18 · v2.18.3<br/>巡查倒计时与启动权限修复]
     BX --> BY[2026-11-18 · v2.18.4<br/>Alpine 软件源修复] --> BZ[2026-11-19 · v2.18.5<br/>自动策略分类与牧场稳定性] --> CA[2026-11-19 · v2.18.6<br/>牧草补草修复与面板性能优化]
@@ -45,10 +45,60 @@ flowchart TB
     CD --> CE[2026-11-21 · v2.18.10<br/>牧场购买超时与分析周期修正]
     CE --> CF[2026-11-22 · v2.18.11<br/>牧场排行榜与偷取筛选]
     CF --> CG[2026-11-23 · v2.18.12<br/>好友号池与自动加好友]
-    class A,B,C,D,E,F,G,H,I,J,K,L,M,N,O,P,Q,R,S,T,U,V,W,X,Y,Z,AA,AB,AC,AD,AE,AF,AG,AH,AI,AJ,AK,AL,AM,AN,AO,AP,AQ,AR,AS,AT,AU,AV,AW,AX,AY,AZ,BA,BB,BC,BD,BE,BF,BG,BH,BI,BJ,BK,BL,BM,BN,BO,BP,BQ,BR,BS,BT,BU,BV,BW,BX,BY,BZ,CA,CB,CC,CD,CE,CF,CG seed;
+    CG --> CH[2026-11-23 · v2.18.13<br/>NapCat 定时重启与自动读等级周期]
+    CH --> CI[2026-11-25 · v2.19.0<br/>以薯换福活动与自动化]
+    CI --> CJ[2026-11-25 · v2.19.1<br/>以薯换福完整玩法与主题修复]
+    class A,B,C,D,E,F,G,H,I,J,K,L,M,N,O,P,Q,R,S,T,U,V,W,X,Y,Z,AA,AB,AC,AD,AE,AF,AG,AH,AI,AJ,AK,AL,AM,AN,AO,AP,AQ,AR,AS,AT,AU,AV,AW,AX,AY,AZ,BC,BE,BG,BH,BI,BK,BL,BM,BN,BO,BP,BQ,BR,BS,BT,BU,BV,BW,BX,BY,BZ,CA,CB,CC,CD,CE,CF,CG,CH,CI,CJ seed;
 ```
 
 ## 详细记录
+
+### 2026-11-25 · v2.19.1 · 以薯换福完整玩法与主题修复
+
+- 完善「以薯换福」：红薯小铺、兑换商店、好友比价和收购记录集中展示，支持领取每日种子、小铺提成及按数量出售、兑换。
+- 好友比价支持分批查询、按实际收购价排序与选择铺子出售；自家出售不限好友额度，成交前重新核对价格、库存和剩余额度。
+- 活动配置支持自动领种子、自动分享收购价、自动领提成、优先种红薯、自动出售和自动兑换，各账号独立保存，默认关闭。
+- 兑换商店展示商品奖励、福气币价格及每日或活动限购，购买数量同时受余额和剩余限购约束；活动结算阶段同步限制相关操作。
+- 补全红薯、款冬花、山茶花及黄金果实的名称和图片，修复背包、图鉴中的占位名称，以及奶茶、蝶梦等变异图标缺失。
+- 修复兑换与好友查询按钮只有鼠标悬停才显示的问题，按钮跟随主题色，活动标题增加半透明底板，提升壁纸背景下的可读性。
+- 活动写操作带并发保护及结果核对；返回异常时保留冷却，避免短时重复提交。
+
+### v2.19.0 · 以薯换福活动与自动化（2026-11-25）
+
+- 新增 11-25 至 12-09 限时活动「以薯换福」，活动中心可直接进入，展示每日种子、蜜薯、收购价、福气币和活动规则。
+- 支持领取每日种子和出售蜜薯，写入前校验活动阶段、价格与库存，活动配置按账号独立保存。
+
+### v2.18.13 · NapCat 定时重启与自动读等级周期（2026-11-23）
+
+**NapCat 定时重启**
+- 新增 `tools/napcat-cron-restart.sh`：重启前读 `data/napcat/maintenance/busy.json` 判断当前是否有扫码/任务在跑（超过 90 秒未更新的状态按空闲处理），忙则每 30 秒复查、最多等 10 分钟，超时强制重启；重启前后打印容器 `StartedAt`，容器不存在时跳过。
+- `start.sh` 新增 `install_napcat_restart_cron()`：Docker + NapCat 模式下把 `*/30 * * * * bash tools/napcat-cron-restart.sh >> <日志> 2>&1` 写入宿主机 crontab（按标记去重，日志优先 `/var/log/qq-farm-napcat-restart.log`，不可写回落 `data/logs/napcat-cron-restart.log`）；停在非 NapCat 模式时移除该条目。
+- 面板启动（源码模式与 Windows 启动器）只导出 `NAPCAT_MAINTENANCE_DIR` 供写忙闲文件，不再重启任何进程。
+
+**自动读等级改为 48 小时周期**
+- `core/src/services/friend-pool-autoread.js`：每批 5 条、两次 tick 至少隔 2 分钟、批间 8~15 秒；每 48 小时一个周期，周期内最多读 400 条，读完等下个周期（`cycleStartedAt` / `readInCycle` 持久化，跨重启保留）。
+- 账号选择改为「所有在跑的微信账号按最久未用轮换」，不再限定当前账号加的好友，也取消单账号 24 小时冷却；某账号不可用时自动换号，全部不可用则跳过本轮。
+- `core/src/services/friend-pool.js` 新增 `markProfileError(uid, message, kind)`：读取失败写 `lastReadError/readFailCount`，加好友失败写 `lastApplyError/applyFailCount`；资料读取成功后清除旧的读取错误。
+- `core/src/services/invite.js`：读等级失败（含拜访关闭 1002007）与加好友失败都会写回号池；分享链接失效（失效/过期/撤销等）额外标记为不可加。
+- 前端 `web/src/components/friends/PoolReadStatus.vue` 展示「本周期已读 N/400」与周期重置倒计时；`web/src/components/admin/AdminFriendPoolPanel.vue` 在列表里直接显示最近一次读取/加好友失败原因，悬停状态标签也能看到。
+
+**好友功能开放**
+- 新增 `core/src/config/friend-vip.js` 的 `FRIEND_VIP_ENABLED` 开关（默认 false）：`requireFriendVip` 在关闭时对全部登录用户放行；`/api/user/me` 返回 `friendVipEnabled:false`，前端好友申请页据此跳过 VIP 检查直接显示功能入口。
+
+**牧场设置同步好友**
+- `web/src/components/settings/RanchSettings.vue`「抚摸指定好友」区新增「同步好友」按钮：先 POST `/api/friends/clear-cache` 清缓存，再以 `forceSync=true` GET `/api/friends` 实时拉取，成功后 toast 提示人数；名单加载支持 forceSync 参数，空列表文案改为引导点同步按钮，不再只读本地缓存导致好友加载不出来。
+
+**每日分享礼包修复**
+- 修正 `core/src/proto/sharepb.proto` 字段号：`ReportShareRequest{field_1=1, field_4=4}`、`ReportShareReply{bytes result=1}`、`ClaimShareRewardRequest{bool field_1=1}`、`ClaimShareRewardReply{repeated corepb.Item items=1}`（旧版把 items 误声明在 field 3、field 1 是 bogus success，导致领取成功被判失败）。
+- 重写 `core/src/services/share.js`：新增 `runShareFlow()` 走完整「CheckCanShare → ReportShare(1/42) → ClaimShareReward(true)」三步，成功判据改为不抛错（items 仅作日志摘要），不再靠 ItemNotify(80021) observer hack；`1009001`/「已经领取」视为当日完成并持久化 `share-claim-daily.json`；`performDailyShare` 与 `claimDailyShareRewardIfAvailable` 共用同一流程，保留各自去重与 10 分钟冷却；导出 `reportShare`/`reportActivityShare`。
+- `core/src/services/activity.js` 青梅酿翻倍分享上报改用 `{field_1:11, field_4:215}`，不再检查旧 `success` 字段。
+- 重写 `core/test/share-auto.test.js` 覆盖三步流程/已领取去重/开关关闭零 RPC/无可分享入口/活动场景号；专项 6/6 通过。
+
+**独立会话宿主（session-host）保活**
+- 参照参考项目的进程拆分，把真实游戏连接从后端剥离成常驻的 `session-host` 进程（`core/src/session/host.js`）：每个账号一个会话 worker 持有 WebSocket，后端通过本地 socket / named pipe 以 `SessionClient`（`core/src/session/ipc.js`）附着；后端更新或重启时会话不销毁，新后端用 `attachSession` 接管、`resume` 结算在途请求并恢复场景，不需要重新扫码。
+- 新增零依赖的 `packages/session-contract/`（帧编解码、运行路径解析、独占锁与子进程注册表，`SESSION_IPC_VERSION=1`）；新增 `core/src/session/{runtime-paths,contract,hosted-network,gateway-worker}.js`；`core/src/utils/network.js` 增加 hosted 分支与 `configureHostedSession/activateHostedSession/detachHostedSession/getSessionSnapshot/getSessionTelemetry/loginGameScene/invalidateGameScene`；`worker.js` / `worker-manager.js` / `runtime-engine.js` / `client.js` 增加附着模式启动、detach 优雅下线、后端实例写锁与 graceful shutdown；`/api/game-version` 返回 `serviceSummary`。
+- 新增 `tools/service-control.mjs`：start / status(--json) / update(all|backend|web) / stop(backend|host|all) / rollback / host-healthcheck，在线更新先构建候选再切换后端，宿主始终在线；`start.sh` 增加 `session-start/status/update/stop/rollback/health` 子命令；`docker-compose.yml` 增加 `session-host` 服务与共享 runtime 卷，`core/Dockerfile` 打入契约包。
+- 新增 `core/test/session-host-ipc.test.js`：真实 IPC 握手 / status / listSessions 与 IPC 版本不匹配拒绝，2/2 通过。全量 core 1156 项、web 28 项、vue-tsc 与构建通过。
 
 ### v2.18.12 · 好友号池、好友申请与自动加好友（2026-11-23）
 

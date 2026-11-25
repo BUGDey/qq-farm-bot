@@ -4,6 +4,7 @@
 const fs = require('fs');
 const path = require('path');
 const { USER_SYSTEM_CONFIG, isElevatedRole } = require('../config/user-system');
+const { FRIEND_VIP_ENABLED } = require('../config/friend-vip');
 const { getAccountOwner } = require('./admin-account-access');
 
 /** 本站排行：聚合全部账号的日/周/月/总历史偷菜与赚取收益（登录用户可看，前端负责脱敏展示） */
@@ -147,6 +148,7 @@ function registerAdminCurrentUserRoutes({
           allowRegister: USER_SYSTEM_CONFIG.allowRegister === true,
           allowPublicRenew: USER_SYSTEM_CONFIG.allowPublicRenew === true,
           allowPublicResetPassword: USER_SYSTEM_CONFIG.allowPublicResetPassword === true,
+          friendVipEnabled: FRIEND_VIP_ENABLED,
         },
       });
     } catch (error) {

@@ -35,6 +35,12 @@ interface PoolEntry {
   visitClosedAt?: number
   levelFetchedAt?: number
   dogFetchedAt?: number
+  lastReadError?: string
+  lastReadErrorAt?: number
+  readFailCount?: number
+  lastApplyError?: string
+  lastApplyErrorAt?: number
+  applyFailCount?: number
 }
 
 interface PoolSummary {
@@ -163,7 +169,9 @@ function statusTitle(entry: PoolEntry) {
     return `有账号判定不可加（${entry.deadCount} 个）· 待通过 ${entry.pendingCount} · 已过期 ${entry.expiredCount || 0} · 已加好友 ${entry.friendCount}`
   if (entry.visitClosed)
     return '拜访关闭：申请时返回 1002007，对方未开放拜访，暂时加不了'
-  return `待通过 ${entry.pendingCount} · 已加好友 ${entry.friendCount}`
+  const detail = `待通过 ${entry.pendingCount} · 已加好友 ${entry.friendCount}`
+  const error = entryError(entry)
+  return error ? `${detail} · ${error}` : detail
 }
 
 /** 上一次读取资料的时刻（等级/犬种取较新的那个） */
@@ -171,11 +179,24 @@ function lastReadAt(entry: PoolEntry) {
   return Math.max(Number(entry.levelFetchedAt) || 0, Number(entry.dogFetchedAt) || 0)
 }
 
-/** 读取后 24 小时冷却：显示还剩多久可以再读 */
+/**
+ * 最近一次失败原因（读取资料 / 加好友）。
+ *
+ * 用户 2026-11-23 要求：读取失败、加好友失败都要同步进号池，这里直接展示出来，
+ * 不用再翻日志才知道某条为什么一直读不到或者加不上。
+ */
+function entryError(entry: PoolEntry) {
+  const bits: string[] = []
+  if (entry.lastApplyError) bits.push(`加好友失败：${entry.lastApplyError}`)
+  if (entry.lastReadError) bits.push(`读资料失败：${entry.lastReadError}`)
+  return bits.join('；')
+}
+
+/** 每批最多读几条、一个周期多长，跟后端 CYCLE_TARGET / CYCLE_MS 对齐 */
 function readCooldownText(entry: PoolEntry) {
   const at = lastReadAt(entry)
   if (!at) return '未读取'
-  const left = at + 24 * 60 * 60 * 1000 - nowMs.value
+  const left = 48 * 60 * 60 * 1000 - (nowMs.value - at)
   if (left <= 0) return '可再读'
   const hours = Math.floor(left / 3600000)
   const minutes = Math.floor((left % 3600000) / 60000)
@@ -881,6 +902,13 @@ onBeforeUnmount(() => {
                 {{ lastReadAt(entry) ? formatTime(lastReadAt(entry)) : '未读取' }}
                 <div class="text-[10px] text-gray-400">
                   {{ readCooldownText(entry) }}
+                </div>
+                <div
+                  v-if="entryError(entry)"
+                  class="max-w-[14rem] truncate text-[10px] text-amber-600"
+                  :title="entryError(entry)"
+                >
+                  {{ entryError(entry) }}
                 </div>
               </td>
               <td class="px-3 py-2.5 text-right">

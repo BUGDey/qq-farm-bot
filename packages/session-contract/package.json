@@ -1,0 +1,9 @@
+{
+  "name": "@qq-farm-bot/session-contract",
+  "version": "1.0.0",
+  "description": "Dependency-free CommonJS session contract (IPC framing, runtime paths, exclusive locks)",
+  "main": "index.js",
+  "license": "MIT",
+  "private": true,
+  "dependencies": {}
+}

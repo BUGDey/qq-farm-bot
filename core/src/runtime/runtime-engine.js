@@ -12,6 +12,7 @@ const { createReloginReminderService } = require('./relogin-reminder');
 const { createRuntimeState } = require('./runtime-state');
 const { createWorkerManager } = require('./worker-manager');
 const { resourcePolicy } = require('./resource-policy');
+const { listHostedSessions, findAccountSession } = require('../session/ipc');
 
 function delay(ms) {
     return new Promise(resolve => setTimeout(resolve, Math.max(0, Number(ms) || 0)));
@@ -163,14 +164,21 @@ function createRuntimeEngine(options = {}) {
 
     const {
         startWorker,
+        startAccountWorker,
         stopWorker,
+        stopAccountWorker,
+        detachAllWorkers,
         restartWorker,
         callWorkerApi,
         getResourceStatus
     } = workerManager;
 
-    engine.startWorker = startWorker;
+    // 托管模式下用 startAccountWorker（附着已有宿主会话），否则用普通启动。
+    const managed = !!(processRef.env && processRef.env.FARM_SESSION_SOCKET);
+    const launchWorker = managed ? startAccountWorker : startWorker;
+    engine.startWorker = launchWorker;
     engine.restartWorker = restartWorker;
+    engine.detachAllWorkers = detachAllWorkers;
 
     // 创建数据提供器
     const dataProviderDeps = {
@@ -186,8 +194,8 @@ function createRuntimeEngine(options = {}) {
         addAccountLog,
         nextConfigRevision,
         broadcastConfigToWorkers,
-        startWorker,
-        stopWorker,
+        startWorker: launchWorker,
+        stopWorker: managed ? stopAccountWorker : stopWorker,
         restartWorker,
         getResourceStatus,
         scheduleAutoCodeRefresh: autoCodeRefresh.scheduleAccount,
@@ -244,9 +252,9 @@ function createRuntimeEngine(options = {}) {
                 }
                 if (acc.platform === 'wx' && acc.loginBuffer) {
                     const refreshed = await autoCodeRefresh.refreshAccountCode(acc.id, 'startup');
-                    if (!refreshed) startWorker(acc);
+                    if (!refreshed) launchWorker(acc);
                 } else {
-                    startWorker(acc);
+                    launchWorker(acc);
                 }
                 launchedInBatch += 1;
                 if (launchedInBatch >= resourcePolicy.workerStartConcurrency) {
@@ -287,7 +295,16 @@ function createRuntimeEngine(options = {}) {
             }
         }
 
-        if (shouldAutoStart) {
+        if (managed) {
+            // 托管模式：只接管宿主上已存在的会话，不重新跑登录流程。
+            let sessions = [];
+            try { sessions = await listHostedSessions(); } catch { /* 宿主暂不可用 */ }
+            const accounts = (store.getAccounts() || {}).accounts || [];
+            for (const account of accounts) {
+                const session = findAccountSession(sessions || [], account);
+                if (session || shouldAutoStart) launchWorker(account);
+            }
+        } else if (shouldAutoStart) {
             await startAllAccounts();
         }
         autoCodeRefresh.rescheduleAll();
@@ -295,6 +312,13 @@ function createRuntimeEngine(options = {}) {
 
     /** 停止所有账号 */
     function stopAllAccounts() {
+        if (managed) {
+            void Promise.all(Object.keys(workers).map(id => {
+                const acc = (store.getAccounts() || {}).accounts?.find(a => String(a.id) === String(id)) || { id };
+                return Promise.resolve(stopAccountWorker(acc));
+            }));
+            return;
+        }
         for (const id of Object.keys(workers)) {
             stopWorker(id);
         }
@@ -310,9 +334,10 @@ function createRuntimeEngine(options = {}) {
         startAllAccounts,
         stopAllAccounts,
         broadcastConfigToWorkers,
-        startWorker,
-        stopWorker,
+        startWorker: launchWorker,
+        stopWorker: managed ? stopAccountWorker : stopWorker,
         restartWorker,
+        detachAllWorkers,
         callWorkerApi,
         log,
         addAccountLog

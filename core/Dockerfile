@@ -64,6 +64,8 @@ COPY web/package.json ./web/
 
 COPY core ./core
 COPY web ./web
+# session-host 的零依赖契约包（core/src/session/contract.js 会探测 ../packages/session-contract）
+COPY packages ./packages
 
 # 完整部署包（*-full.zip）已经带了构建好的 web/dist，
 # 这里直接复用，不再装前端依赖、也不再重新构建；
@@ -111,8 +113,10 @@ COPY --from=prod-deps /app/package.json ../package.json
 
 COPY --from=builder /app/core ./
 COPY --from=builder /app/web/dist ../web/dist
+# 会话契约包：session-host / 后端 IPC 共用（零依赖，无需安装）
+COPY --from=builder /app/packages ../packages/
 
-RUN mkdir -p data/logs && chmod -R 755 data
+RUN mkdir -p data/logs data/session-host/logs && chmod -R 755 data
 
 VOLUME ["/app/core/data"]
 

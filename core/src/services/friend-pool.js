@@ -261,13 +261,21 @@ function markAutoReadRun(info = {}) {
   const nowMs = Number(info.now) > 0 ? Number(info.now) : Date.now();
   const accounts = (previous.accounts && typeof previous.accounts === 'object') ? { ...previous.accounts } : {};
   const accountId = String(info.lastAccountId || '');
-  // 每个账号单独记上次读取时间：读取后该账号冷却 24 小时，冷却结束才开新一轮
+  // 每个账号单独记上次读取时间，供轮换时挑最久没用的那个
   if (accountId) accounts[accountId] = { lastRunAt: nowMs };
+  const cycleStartedAt = Number(info.cycleStartedAt) > 0
+    ? Number(info.cycleStartedAt)
+    : (Number(previous.cycleStartedAt) || nowMs);
+  const readInCycle = Number.isFinite(Number(info.readInCycle))
+    ? Number(info.readInCycle)
+    : (Number(previous.readInCycle) || 0);
   pool.autoRead = {
     lastRunDay: dayKeyOf(),
     lastRunAt: nowMs,
     lastAccountId: accountId,
     lastResult: info.lastResult || {},
+    cycleStartedAt,
+    readInCycle,
     accounts,
   };
   savePool();
@@ -540,10 +548,42 @@ function updateItemProfile(uid, extra = {}) {
     }
   }
   if (changed) {
+    // 读取成功就清掉上次的失败记录，面板上不会一直挂着旧错误
+    if ((extra.levelFetchedAt || extra.dogFetchedAt) && shared.lastReadError) {
+      delete shared.lastReadError;
+      delete shared.lastReadErrorAt;
+    }
     shared.updatedAt = Date.now();
     savePool();
   }
   return changed;
+}
+
+/**
+ * 记录一条失败原因（读取等级失败 / 加好友失败），让面板能看出这条为什么一直读不到、加不上。
+ *
+ * 用户 2026-11-23 要求：加好友时因为链接失效或其他原因失败、读取出错，都要同步进号池。
+ * kind='read' 记 lastReadError / readFailCount；kind='apply' 记 lastApplyError / applyFailCount。
+ */
+function markProfileError(uid, message, kind = 'read') {
+  const pool = loadPool();
+  const key = String(uid);
+  const shared = pool.items[key];
+  if (!shared) return false;
+  const at = Date.now();
+  const text = String(message == null ? '' : message).slice(0, 240);
+  if (kind === 'apply') {
+    shared.lastApplyError = text;
+    shared.lastApplyErrorAt = at;
+    shared.applyFailCount = (Number(shared.applyFailCount) || 0) + 1;
+  } else {
+    shared.lastReadError = text;
+    shared.lastReadErrorAt = at;
+    shared.readFailCount = (Number(shared.readFailCount) || 0) + 1;
+  }
+  shared.updatedAt = at;
+  savePool();
+  return true;
 }
 
 /**
@@ -1001,6 +1041,7 @@ module.exports = {
   upsertInviteItems,
   markApplied,
   updateItemProfile,
+  markProfileError,
   markVisitClosed,
   markVisitOpen,
   markFriend,

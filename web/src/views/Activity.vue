@@ -14,7 +14,7 @@ import SolarTermsActivityPanel from '@/components/activity/SolarTermsActivityPan
 import StarRecordPanel from '@/components/activity/StarRecordPanel.vue'
 import WishShareActivityPanel from '@/components/activity/WishShareActivityPanel.vue'
 import BaseButton from '@/components/ui/BaseButton.vue'
-import { CHARITY_FLOWER_ACTIVITY_WINDOW, isWithinActivityWindowMs, PET_DIARY_ACTIVITY_WINDOW, RAIN_POEM_ACTIVITY_WINDOW, SHARE_REWARD_ACTIVITY_WINDOW, WISH_SIGN_ACTIVITY_WINDOW } from '@/constants/activity-windows'
+import { CHARITY_FLOWER_ACTIVITY_WINDOW, isWithinActivityWindowMs, PET_DIARY_ACTIVITY_WINDOW, RAIN_POEM_ACTIVITY_WINDOW, SHARE_REWARD_ACTIVITY_WINDOW, SWEET_POTATO_ACTIVITY_WINDOW, WISH_SIGN_ACTIVITY_WINDOW } from '@/constants/activity-windows'
 import { useAccountStore } from '@/stores/account'
 import { useActivityStore } from '@/stores/activity'
 import { useToastStore } from '@/stores/toast'
@@ -23,6 +23,7 @@ import { useUserStore } from '@/stores/user'
 const FriendRecallPanel = defineAsyncComponent(() => import('@/components/activity/FriendRecallPanel.vue'))
 const MilkTeaActivityPanel = defineAsyncComponent(() => import('@/components/activity/MilkTeaActivityPanel.vue'))
 const MugeActivityPanel = defineAsyncComponent(() => import('@/components/activity/MugeActivityPanel.vue'))
+const MapleMarketPage = defineAsyncComponent(() => import('@/views/activity-center/MapleMarketPage.vue'))
 const PetDiaryActivityPanel = defineAsyncComponent(() => import('@/components/activity/PetDiaryActivityPanel.vue'))
 
 const L: ActivityLabels = {
@@ -213,7 +214,8 @@ const activityCards = computed(() => {
       }]
   if (!source.some(group => group.activityIds.includes(2026110100)))
     source.push({ id: 2026110100, title: '奶茶热销中', startTime: 1792029600, endTime: 1794844799, activityIds: [2026110100] })
-  const cards = source.map((group) => {
+  const sweetPotatoIds = [2026111707, 2026111708, 2026111709]
+  const cards = source.filter(group => !group.activityIds.some(id => sweetPotatoIds.includes(id))).map((group) => {
     const adaptedKey = group.id === 2026090100
       ? 'pet-diary' as const
       : group.activityIds.includes(2026070300)
@@ -223,7 +225,6 @@ const activityCards = computed(() => {
           : group.activityIds.includes(2026090900)
             ? 'charity-flower' as const
             : null
-    // 牧歌初启的分组 id 可能就是 2026111700，也可能只在子活动里出现，两种都算。
     const isMuge = group.id === 2026111700 || group.activityIds.includes(2026111700) || group.activityIds.some(id => String(id).startsWith('202611170'))
     // 故友重逢：父活动 2026111800、子活动 2026111801，只读展示，不做任何召回/领奖动作。
     const isFriendRecall = group.id === 2026111800 || group.activityIds.includes(2026111800) || group.activityIds.includes(2026111801) || group.activityIds.some(id => String(id).startsWith('202611180'))
@@ -234,7 +235,7 @@ const activityCards = computed(() => {
       permanent: false,
       key: String(group.id),
       activityIds: group.activityIds,
-      adaptedKey: adapted,
+      adaptedKey: adapted as typeof adapted | 'sweet-potato',
       title: adapted === 'pet-diary' ? '萌宠日记' : adapted === 'friend-recall' ? '故友重逢' : group.title || `活动 ${group.id}`,
       description: adapted
         ? adapted === 'muge'
@@ -266,6 +267,22 @@ const activityCards = computed(() => {
       },
     }
   })
+  cards.push({
+    permanent: false,
+    key: '2026111707',
+    activityIds: sweetPotatoIds,
+    adaptedKey: 'sweet-potato',
+    title: '以薯换福',
+    description: '每日红薯种子、蜜薯库存与收购价',
+    icon: 'i-carbon-sprout',
+    image: '/activity/sweet-potato/event.png',
+    imagePosition: 'center',
+    window: SWEET_POTATO_ACTIVITY_WINDOW,
+    updatedMs: SWEET_POTATO_ACTIVITY_WINDOW.updatedMs,
+    status: activityWindowStatus(SWEET_POTATO_ACTIVITY_WINDOW),
+    pending: false,
+    backgroundStyle: { background: '#703836' },
+  })
   cards.push({ permanent: true, key: 'solar-terms', activityIds: [], adaptedKey: null, title: '节令小札', description: '查看各节令赠礼与领取状态', icon: 'i-carbon-notebook', image: '', imagePosition: 'center', window: { startMs: 0, endMs: 0 }, updatedMs: Date.parse('2026-10-15T00:00:00+08:00'), status: 'active', pending: false, backgroundStyle: { background: '#385c46' } })
   return cards.sort((left, right) => {
     return right.updatedMs - left.updatedMs
@@ -274,6 +291,12 @@ const activityCards = computed(() => {
 })
 const filteredActivityCards = computed(() => activityCards.value.filter(card => card.status === activityStatusFilter.value))
 const selectedActivityCard = computed(() => activityCards.value.find(card => card.key === selectedActivity.value) || null)
+watch(selectedActivityCard, (card) => {
+  if (card?.adaptedKey === 'sweet-potato' && card.status !== 'active') {
+    activityStatusFilter.value = card.status
+    selectedActivity.value = null
+  }
+})
 const selectedActivityClientPreview = computed(() => {
   const card = selectedActivityCard.value
   if (!card)
@@ -608,13 +631,15 @@ onUnmounted(() => {
           v-for="card in filteredActivityCards"
           :key="card.key"
           class="group relative min-h-52 overflow-hidden rounded-lg text-left text-white shadow-sm transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-offset-2 focus-visible:ring-cyan-500"
-          :class="[{ 'muge-directory-card': card.adaptedKey === 'muge' }, card.status === 'ended' ? 'cursor-not-allowed grayscale saturate-0' : 'hover:-translate-y-0.5 hover:shadow-lg']"
-          :disabled="card.status === 'ended'"
+          :class="[{ 'muge-directory-card': card.adaptedKey === 'muge' }, card.status === 'ended' || (card.adaptedKey === 'sweet-potato' && card.status !== 'active') ? 'cursor-not-allowed grayscale saturate-0' : 'hover:-translate-y-0.5 hover:shadow-lg']"
+          :style="card.adaptedKey === 'sweet-potato' ? card.backgroundStyle : undefined"
+          :disabled="card.status === 'ended' || (card.adaptedKey === 'sweet-potato' && card.status !== 'active')"
           @click="selectedActivity = card.key"
         >
           <div v-if="card.adaptedKey === 'muge'" class="muge-directory-card__art" aria-hidden="true">
             <img :src="card.image" alt="">
           </div>
+          <img v-else-if="card.adaptedKey === 'sweet-potato'" :src="card.image" alt="" class="absolute right-6 top-10 h-26 w-26 object-contain">
           <img v-else-if="card.image" :src="card.image" alt="" class="absolute inset-0 h-full w-full object-cover transition duration-500" :style="{ objectPosition: card.imagePosition }" :class="card.status === 'active' && 'group-hover:scale-105'">
           <div v-else class="absolute inset-0" :style="card.backgroundStyle">
             <div class="absolute h-40 w-40 border border-white/15 rounded-full -right-8 -top-10" />
@@ -710,6 +735,7 @@ onUnmounted(() => {
     <div v-else-if="selectedActivityCard?.adaptedKey === 'muge'">
       <MugeActivityPanel @back="selectedActivity = null" />
     </div>
+    <MapleMarketPage v-else-if="selectedActivityCard?.adaptedKey === 'sweet-potato' && selectedActivityCard.status === 'active'" @back="selectedActivity = null" />
     <!-- 故友重逢：只读规则展示，不放任何召回/领奖/自动化操作。 -->
     <div v-else-if="selectedActivityCard?.adaptedKey === 'friend-recall'">
       <FriendRecallPanel

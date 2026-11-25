@@ -4,6 +4,7 @@ const { toNum, toLong, toTimeSec, getServerTimeSec, log, logDebug, logWarn, slee
 const { compareBagSeedGameOrder } = require('../utils/bag-seed-order');
 const { getPlantNameBySeedId, getPlantGrowTime, formatGrowTime, getAllSeeds, getPlantBySeedId, getPlantById, isEventSeedId } = require('../config/gameConfig');
 const {
+  getAutomation,
   getPlantingStrategy,
   syncBagSeedPriority,
   getBagSeedFallbackStrategy,
@@ -12,7 +13,8 @@ const {
   getNoPlantSeeds,
 } = require('../models/store');
 const { getPlantRankings } = require('./analytics');
-const { getBagSeeds } = require('./warehouse');
+const { getBagSeeds, getBag, getBagItems } = require('./warehouse');
+const { SWEET_POTATO_SEED_ID, isSweetPotatoActive } = require('../config/sweet-potato');
 const { getShopInfo, buyGoods, getSeedShopId } = require('./farm-api');
 const { buildLandMap, getDisplayLandContext } = require('./farm-land-analyzer');
 const { runFertilizerByConfig } = require('./farm-fertilizer');
@@ -494,6 +496,9 @@ async function plantPrioritized2x2Crops(emptyLandIds, lands, accountId) {
  */
 async function plantSeeds(seedId, landIds, options = {}) {
   let planted = 0;
+  let uncertain = false;
+  const isSweetPotato = Number(seedId) === SWEET_POTATO_SEED_ID;
+  const allowed = () => (!isSweetPotato || isSweetPotatoActive()) && (options.canContinue?.() ?? true);
   const plantedLandIds = [];
   const occupiedSet = new Set();
   const maxPlantCount = Math.max(1, toNum(options.maxPlantCount) || 1) || Number.POSITIVE_INFINITY;
@@ -504,15 +509,17 @@ async function plantSeeds(seedId, landIds, options = {}) {
   for (const rawLandId of landIds) {
     const landId = toNum(rawLandId);
     if (!landId || !remainingLandIds.has(landId)) continue;
-    if (planted >= maxPlantCount) break;
+    if (planted >= maxPlantCount || !allowed()) break;
 
     try {
       const payload = encodePlantRequest(seedId, [landId]);
-      const { body } = await sendMsgAsync('gamepb.plantpb.PlantService', 'Plant', payload);
+      const { body } = await sendMsgAsync('gamepb.plantpb.PlantService', 'Plant', payload, undefined, { isCancelled: () => !allowed() });
       const reply = types.PlantReply.decode(body);
       const replyLands = Array.isArray(reply && reply.land) ? reply.land : [];
       const landMap = buildLandMap(replyLands);
-      const tempLand = landMap.get(landId) || { id: landId };
+      const confirmedLand = landMap.get(landId);
+      if (options.requireConfirmation && !confirmedLand?.plant) throw new Error('种植回包未确认该地块');
+      const tempLand = confirmedLand || { id: landId };
       const displayCtx = getDisplayLandContext(tempLand, landMap);
       const occupiedIds = displayCtx.occupiedLandIds.length > 1
         ? displayCtx.occupiedLandIds
@@ -527,6 +534,10 @@ async function plantSeeds(seedId, landIds, options = {}) {
       }
     } catch (err) {
       logWarn('种植', `土地#${landId} 失败: ${err.message}`);
+      if (options.requireConfirmation) {
+        uncertain = true;
+        break;
+      }
     }
     // 多地种植时加间隔
     if (landIds.length > 1) await sleep(200, 400);
@@ -535,7 +546,8 @@ async function plantSeeds(seedId, landIds, options = {}) {
   return {
     planted,
     plantedLandIds,
-    occupiedLandIds: [...occupiedSet]
+    occupiedLandIds: [...occupiedSet],
+    ...(uncertain ? { uncertain } : {}),
   };
 }
 
@@ -609,7 +621,7 @@ async function plantFromBagSeeds(emptyLandIds, accountId = getCurrentAccountId()
     });
   }
   const availableSeeds = sortBagSeedsForPlanting(
-    syncedPriority.seeds.filter(seed => !noPlantSeeds.has(Number(seed.seedId))),
+    syncedPriority.seeds.filter(seed => !noPlantSeeds.has(Number(seed.seedId)) && (Number(seed.seedId) !== SWEET_POTATO_SEED_ID || isSweetPotatoActive())),
     seedPriority
   );
 
@@ -807,7 +819,7 @@ async function findBestSeedFromLocal(overrideStrategy, accountId = getCurrentAcc
 
   const availableSeeds = allSeeds.reduce((list, seed) => {
     const seedId = Number(seed && seed.seedId) || 0;
-    if (seedId <= 0 || !ownedSeedMap.has(seedId)) return list;
+    if (seedId <= 0 || !ownedSeedMap.has(seedId) || (seedId === SWEET_POTATO_SEED_ID && !isSweetPotatoActive())) return list;
     if (getPlantSizeBySeedId(seedId) !== 1) return list;
 
     const owned = ownedSeedMap.get(seedId);
@@ -915,6 +927,25 @@ async function getAvailableSeeds() {
  * @param {number[]} deadLandIds - 枯死地块（需先铲除）
  * @param {number[]} emptyLandIds - 空地
  */
+async function plantPrioritySweetPotato(landIds, userLevel, accountId) {
+  const allowed = () => isSweetPotatoActive() && getAutomation(accountId).sweet_potato_plant_priority === true
+    && !getNoPlantSeeds(accountId).includes(SWEET_POTATO_SEED_ID);
+  if (!landIds.length || !allowed()
+    || isSeedLockedByLevel({ requiredLevel: getPlantBySeedId(SWEET_POTATO_SEED_ID)?.land_level_need, seedId: SWEET_POTATO_SEED_ID }, userLevel)) return null;
+  const items = getBagItems(await getBag());
+  const count = items.reduce((total, item) => (
+    toNum(item.id) === SWEET_POTATO_SEED_ID && !item.locked ? total + toNum(item.count) : total
+  ), 0);
+  if (!count || !allowed()) return null;
+  const progress = await require('./sweet-potato').readSweetPotatoProgress();
+  if (!progress.active || progress.settlement || !allowed()) return null;
+  return plantSeeds(SWEET_POTATO_SEED_ID, landIds, {
+    maxPlantCount: Math.min(count, landIds.length),
+    canContinue: allowed,
+    requireConfirmation: true,
+  });
+}
+
 async function autoPlantEmptyLands(deadLandIds, emptyLandIds, lands = []) {
   let allEmptyLands = [...emptyLandIds];
   const userState = getUserState();
@@ -999,7 +1030,7 @@ async function autoPlantEmptyLands(deadLandIds, emptyLandIds, lands = []) {
   }
   const size2Result = await plantPrioritized2x2Crops(allEmptyLands, lands, accountId);
   const reservedLandSet = new Set(size2Result.reservedLandIds || []);
-  const normalEmptyLands = allEmptyLands.filter(id => !reservedLandSet.has(Number(id)));
+  let normalEmptyLands = allEmptyLands.filter(id => !reservedLandSet.has(Number(id)));
   result.reservedLandIds = [...reservedLandSet];
   result.plantedLands.push(...(size2Result.plantedMasterIds || []));
   result.plantedCount += Number(size2Result.plantedCount || 0);
@@ -1011,6 +1042,26 @@ async function autoPlantEmptyLands(deadLandIds, emptyLandIds, lands = []) {
 
   if (allEmptyLands.length === 0) return result;
   if (normalEmptyLands.length === 0) return result;
+
+  let sweetPotatoResult;
+  try {
+    sweetPotatoResult = await plantPrioritySweetPotato(normalEmptyLands, userState.level, accountId);
+  } catch (error) {
+    logWarn('种植', `以薯换福优先种植检查失败：${error.message}`);
+  }
+  if (sweetPotatoResult) {
+    const { plantedLandIds, occupiedLandIds, uncertain } = sweetPotatoResult;
+    result.plantedLands.push(...plantedLandIds);
+    result.plantedCount += plantedLandIds.length;
+    result.occupiedCount += occupiedLandIds.length;
+    if (plantedLandIds.length) {
+      log('种植', `已优先种植红薯 ${plantedLandIds.length} 块`);
+      await runFertilizerByConfig(plantedLandIds);
+    }
+    const occupied = new Set(occupiedLandIds);
+    normalEmptyLands = normalEmptyLands.filter(id => !occupied.has(Number(id)));
+    if (uncertain || !normalEmptyLands.length) return result;
+  }
 
   // 背包优先策略
   if (strategy === 'bag_priority') {

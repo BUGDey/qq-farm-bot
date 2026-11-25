@@ -1,0 +1,26 @@
+{
+  "seed.png": {
+    "url": "https://cdn-resource.nqf.qq.com/release/remote/plant/native/ab/ab1cd7f5-59e3-43a4-8b1f-97d73bd289b3.9b29f.png",
+    "sha256": "b5da588c28da49e661919692ae3357b52c5e17139c0b48d50f2287c2805585a0"
+  },
+  "honey.png": {
+    "url": "https://cdn-resource.nqf.qq.com/release/remote/extraRes/native/b1/b1b8d81e-2cbe-4e96-ab5c-625fbe09a56d.79a92.png",
+    "sha256": "ea1994d1e76ab5028a97d78d636a037eb86bfac8600a2f0d4022a8c96db51c7a"
+  },
+  "event.png": {
+    "url": "https://github.com/ccpopy/qq-farm-bot/blob/930b0a5bc9ceebe06d5f2dbc41c73ec79b5a09d8/web/public/activity-assets/maple-market/icon.png",
+    "sha256": "b3010fe84214bd4fa86535a0d9339041e8b94185364fb4055b7277a09f030a75"
+  },
+  "coin.png": {
+    "url": "https://github.com/ccpopy/qq-farm-bot/blob/930b0a5bc9ceebe06d5f2dbc41c73ec79b5a09d8/core/src/gameConfig/seed_images_named/seed_images/1033.png",
+    "sha256": "2ef7bd9a723fecb6291589594f8d6a5ff0b8703895383a47f31726f488214917"
+  },
+  "flowers.png": {
+    "url": "https://github.com/ccpopy/qq-farm-bot/blob/930b0a5bc9ceebe06d5f2dbc41c73ec79b5a09d8/core/src/gameConfig/seed_images_named/seed_images/204013.png",
+    "sha256": "196e1a788530416c088994b211c9701079a4fc5971f0e0f3a137136088651f4d"
+  },
+  "gift.png": {
+    "url": "https://github.com/ccpopy/qq-farm-bot/blob/930b0a5bc9ceebe06d5f2dbc41c73ec79b5a09d8/core/src/gameConfig/seed_images_named/seed_images/101627.png",
+    "sha256": "c1dfa120b3fd5f2e544c4bb07c74afdce88edef6c184083914964efbd2df4d7f"
+  }
+}

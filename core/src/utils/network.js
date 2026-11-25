@@ -14,7 +14,13 @@ const { createScheduler } = require('../services/scheduler');
 const { updateStatusFromLogin, updateStatusGold, updateStatusLevel } = require('../services/status');
 const { recordOperation, recordTongQiGift, getTongQiGiftCount } = require('../services/stats');
 const { types } = require('./proto');
-const { toLong, toNum, syncServerTime, log, logWarn } = require('./utils');
+const { toLong, toNum, syncServerTime, getServerTimeSec, log, logWarn } = require('./utils');
+
+// 会话宿主模式：本进程不直接持有 WebSocket，由独立 session-host 进程持有。
+// 设置 FARM_SESSION_SOCKET 并通过 configureHostedSession() 注入后，connect/sendMsg
+// 等全部经本地 IPC 转给宿主，后端更新/重启时游戏连接保持在线。
+let hosted = null;
+let sessionHeartbeatReplies = 0;
 const cryptoWasm = require('./crypto-wasm');
 const { createGatewayToken } = require('./gateway-token');
 const { NETWORK_TIMEOUT_MS, NETWORK_CHECK_INTERVAL_MS, shouldTerminateGateway, evaluateGatewayHealth, isIdleForBackground, getOldestPendingAgeMs } = require('./gateway-health');
@@ -375,6 +381,13 @@ ranchSession.configure({
 
 /** Promise 版发送 */
 async function sendMsgAsync(serviceName, methodName, bodyBytes, timeout = 20000, options = {}) {
+    if (hosted) {
+        return hosted.request(serviceName, methodName, bodyBytes, {
+            timeoutMs: Math.max(1, Number(timeout) || 20000),
+            priority: options.priority,
+            expectedErrorCodes: options.expectedErrorCodes,
+        }, options);
+    }
     if (!isControlRequest(serviceName, methodName) && getRequestPriority(options.priority) === 'background'
         && !isGatewayIdleForLowPriority()) {
         throw Object.assign(new Error('网关繁忙，后台补数据已让路'), { code: 'GATEWAY_BUSY', errorType: 'gateway_busy' });
@@ -461,6 +474,7 @@ function handleMessage(data) {
         if (msgType === 3) {
             // 网关进程只负责连接：业务通知交给 worker 解码，这里不复算一遍
             if (process.env.FARM_NETWORK_ROLE === 'gateway') return;
+            networkEvents.emit('sessionNotify', buf);
             handleNotify(msg);
             return;
         }
@@ -894,6 +908,8 @@ function startHeartbeat() {
             if (generation !== connectionGeneration) return;
             lastHeartbeatResponse = Date.now();
             heartbeatMissCount = 0;
+            sessionHeartbeatReplies += 1;
+            networkEvents.emit('sessionTelemetry');
             try {
                 const reply = types.HeartbeatReply.decode(replyBody);
                 applyServerVersionInfo(reply.version_info);
@@ -983,6 +999,10 @@ function scheduleReconnect(reason) {
 }
 
 function connect(code, onLoginSuccess) {
+    if (hosted) {
+        void hosted.connect(code, onLoginSuccess);
+        return;
+    }
     cleanup('建立新连接');
     userState.gid = 0;
     userState.loginMode = 'legacy';
@@ -1097,6 +1117,7 @@ function connect(code, onLoginSuccess) {
 }
 
 function cleanup(reason = '网络清理') {
+    if (hosted) return hosted.release('close');
     ranchSession.suspend();
     ranchSession.reset();
     connectionGeneration++;
@@ -1132,8 +1153,11 @@ function stopNetwork(reason = '停止网络') {
     userState.gid = 0;
 }
 
-function getWs() { return ws; }
-function isConnected() { return !!(ws && ws.readyState === WebSocket.OPEN); }
+function getWs() { return hosted ? hosted.socket : ws; }
+function isConnected() {
+    if (hosted) return !!(hosted.socket && hosted.socket.readyState === 1);
+    return !!(ws && ws.readyState === WebSocket.OPEN);
+}
 function getAceStatus() {
     if (aceService) return aceService.getStatus();
     return tsdkRuntime ? { running: false, runtime: tsdkRuntime.getStatus() } : null;
@@ -1141,6 +1165,74 @@ function getAceStatus() {
 
 function ingestFrame(buf) {
     handleMessage(Buffer.isBuffer(buf) ? buf : Buffer.from(buf || ''));
+}
+
+// ============ 会话宿主模式接线 ============
+// 只有设置了 FARM_SESSION_SOCKET 才启用；worker 启动后调用 configureHostedSession(config)。
+function configureHostedSession(config) {
+    if (!process.env.FARM_SESSION_SOCKET) return;
+    const { HostedNetwork } = require('../session/hosted-network');
+    const { getServerTimeSec: readServerTimeSec } = require('./utils');
+    networkEvents.on('ws_error', data => {
+        if (data && data.code) setWsErrorState(data.code, data.message);
+    });
+    networkEvents.on('login', () => {
+        try { ranchSession.adoptScene('farm'); ranchSession.resume(); } catch { /* ignore */ }
+    });
+    hosted = new HostedNetwork(
+        config,
+        networkEvents,
+        snapshot => {
+            try { clearWsErrorState(); } catch { /* ignore */ }
+            if (snapshot && snapshot.userState) Object.assign(userState, snapshot.userState);
+            if (snapshot && Number.isFinite(snapshot.serverTime) && snapshot.serverTime > 0) {
+                syncServerTime(snapshot.serverTime > 1e12 ? snapshot.serverTime : snapshot.serverTime * 1000);
+            }
+            try { updateStatusFromLogin(userState); } catch { /* ignore */ }
+        },
+        body => {
+            try { handleNotify(types.GateMessage.decode(body)); } catch { /* ignore */ }
+        },
+    );
+}
+
+function getSessionSnapshot() {
+    return {
+        userState: { ...userState },
+        serverTime: getServerTimeSec(),
+        load: hosted ? hosted.load : getGatewayHealth(),
+        heartbeatReplies: sessionHeartbeatReplies,
+        scene: ranchSession.snapshot ? ranchSession.snapshot() : null,
+    };
+}
+
+function getSessionTelemetry() {
+    return { load: hosted ? hosted.load : getGatewayHealth(), heartbeatReplies: sessionHeartbeatReplies };
+}
+
+function activateHostedSession() { return hosted ? hosted.activate() : undefined; }
+function detachHostedSession() {
+    if (hosted) return hosted.release('detach');
+    return cleanup();
+}
+function invalidateGameScene(reason = '游戏场景状态未知，需要重新登录') {
+    if (hosted) {
+        hosted.invalidate(reason);
+        return;
+    }
+    const context = ws;
+    if (!context) return;
+    try { context.terminate(); } catch { /* ignore */ }
+}
+async function loginGameScene(globalSceneId) {
+    const id = Number(globalSceneId) === 2 ? 2 : 1;
+    const protocol = require('../services/ranch-protocol').createRanchProtocol();
+    const body = protocol.encode('PlayerSceneLogin', { global_scene_id: id });
+    const { body: replyBody } = await sendMsgAsync('gamepb.globalscenepb.GlobalSceneService', 'PlayerSceneLogin', body, 20000, { priority: 'foreground' });
+    const reply = protocol.decode('PlayerSceneLogin', replyBody);
+    if (!reply || Number(reply.global_scene_id) !== id) throw new Error('游戏场景登录回包不完整');
+    if (userState) userState.globalSceneId = id;
+    return reply;
 }
 
 module.exports = {
@@ -1166,48 +1258,11 @@ module.exports = {
     applyServerVersionInfo,
     networkEvents,
     handleMessage,
+    configureHostedSession,
+    getSessionSnapshot,
+    getSessionTelemetry,
+    activateHostedSession,
+    detachHostedSession,
+    invalidateGameScene,
+    loginGameScene,
 };
-
-// ============ 网关模式切换 ============
-// FARM_NETWORK_MODE=gateway 时，本进程不再自己握 WebSocket，所有连接动作
-// 交给独立的连接网关进程；这样重启 worker 不会掉线，不用重新抓码。
-if (process.env.FARM_NETWORK_MODE === 'gateway') {
-    try {
-        const gateway = require('../runtime/gateway-client');
-        const { applyGatewayOverrides } = require('../runtime/gateway-wiring');
-        // 必须传快照：直接把 module.exports 交给 createNetwork 再覆盖回来，
-        // 包装函数里的 direct.sendMsgAsync 会指向自己，栈会直接爆掉。
-        applyGatewayOverrides(module.exports, gateway.createNetwork);
-        const gatewayNetwork = { ...module.exports };
-        ranchSession.configure({ transition: async scene => {
-            if (scene === 'farm') return;
-            throw Object.assign(new Error('当前网关 IPC 未提供跨进程场景事务，牧场仅支持直连模式；请切换直连后重新登录'), { code: 'SCENE_LOGIN_UNSUPPORTED' });
-        } });
-        const resetGatewaySession = () => {
-            ranchSession.suspend(); ranchSession.reset();
-            connectionAbort.abort();
-            connectionAbort = new AbortController();
-            require('node:events').setMaxListeners(0, connectionAbort.signal);
-        };
-        networkEvents.on('disconnect', resetGatewaySession);
-        networkEvents.on('kickout', resetGatewaySession);
-        networkEvents.on('login', () => { resetGatewaySession(); ranchSession.adoptScene('farm'); ranchSession.resume(); });
-        module.exports.sendMsgAsync = (service, method, body, timeout, options) => ranchSession.run(service, method, () => {
-            const signal = connectionAbort.signal;
-            return new Promise((resolve, reject) => {
-                if (signal.aborted) return reject(connectionError('请求已中断: 网关连接已结束'));
-                const abort = () => reject(connectionError('请求已中断: 网关连接已结束'));
-                signal.addEventListener('abort', abort, { once: true });
-                Promise.resolve().then(() => {
-                    if (signal.aborted) throw connectionError('请求已中断: 网关连接已结束');
-                    return gatewayNetwork.sendMsgAsync(service, method, body, timeout, options);
-                }).then(resolve, reject).finally(() => signal.removeEventListener('abort', abort));
-            });
-        });
-        for (const name of ['cleanup', 'stopNetwork', 'reconnect', 'connect']) {
-            module.exports[name] = (...args) => { resetGatewaySession(); return gatewayNetwork[name](...args); };
-        }
-    } catch (error) {
-        console.error('[网关] 网关客户端加载失败，退回直连模式:', error.message);
-    }
-}

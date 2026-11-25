@@ -1,9 +1,15 @@
 const { isElevatedRole } = require("../models/user-store");
+const { FRIEND_VIP_ENABLED } = require("../config/friend-vip");
 
 const DOG_INFO_HTTP_TIMEOUT_MS = 11 * 60 * 1000;
 
-/** 好友申请 / 好友号池是 VIP 功能：管理员以上放行，其余账号需要在卡密中心开通 VIP */
+/**
+ * 好友申请 / 好友号池 VIP 门禁。
+ * VIP 功能已通过 FRIEND_VIP_ENABLED（默认 false）禁用：关闭时对所有登录用户放行。
+ * 恢复时把 FRIEND_VIP_ENABLED 置 true 即可，校验逻辑原样保留。
+ */
 function requireFriendVip(req, res, next) {
+  if (!FRIEND_VIP_ENABLED) return next();
   const user = req.currentUser || {};
   if (user.vip === true || isElevatedRole(user.role)) return next();
   return res.status(403).json({
@@ -679,4 +685,4 @@ function registerAdminFriendRoutes({
   });
 }
 
-module.exports = { registerAdminFriendRoutes };
+module.exports = { registerAdminFriendRoutes, requireFriendVip };

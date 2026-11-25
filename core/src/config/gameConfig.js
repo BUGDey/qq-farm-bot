@@ -33,6 +33,10 @@ const skinDetailImageMap = new Map();// itemId → skinDetailImageUrl
 // 宿主目录优先，provider 只补充缺失内容。
 const externalGameConfigProviders = [];
 const staticItemInfoMap = new Map([
+    [1032, { id: 1032, name: '蜜薯', type: 19 }],
+    [1033, { id: 1033, name: '福气币', type: 19 }],
+    [204013, { id: 204013, name: '七彩花弦' }],
+    [101627, { id: 101627, name: '福气金豆礼包' }],
     [6001, { id: 6001, name: '烟花·玉兔望月', type: 23, can_use: 1 }],
     [204010, { id: 204010, name: '玉兔邀月' }],
     [90042, { id: 90042, name: '稚萌熊熊' }],
@@ -48,9 +52,18 @@ const staticItemInfoMap = new Map([
     [5006, { id: 5006, name: '乌云使坏瓶' }],
     [2159, { id: 2159, name: '雨落成诗头像框' }],
     [100003, { id: 100003, name: '化肥礼包' }],
+    // 红薯种植参数来自成品 EventPlants；保留物品展示的兜底映射。
+    [20307, { id: 20307, name: '红薯种子', type: 5, asset_name: 'Crop_307' }],
+    [40307, { id: 40307, name: '红薯', type: 6, asset_name: 'Crop_307' }],
+    [1040307, { id: 1040307, name: '黄金·红薯', type: 17, asset_name: 'gold/Crop_307' }],
 ]);
 const ranchItemIcons = require('../gameConfig/RanchItemIcons.json');
 const staticItemImageMap = new Map([
+    [1033, '/activity/sweet-potato/coin.png'],
+    [204013, '/activity/sweet-potato/flowers.png'],
+    [101627, '/activity/sweet-potato/gift.png'],
+    [1032, '/activity/sweet-potato/honey.png'],
+    [20307, '/activity/sweet-potato/seed.png'],
     [210041, '/activity/milk-tea/icon_wuding05.png'],
     [210042, '/activity/milk-tea/icon_men05.png'],
     [210043, '/activity/milk-tea/icon_chuang05.png'],
@@ -291,7 +304,7 @@ function loadConfigs() {
                         ...baseItem,
                         ...(existingFruitItem || {}),
                         id: fruitId,
-                        type: 4,
+                        type: Number(entry.fruit_type) || 4,
                         name,
                         asset_name: assetName,
                         rarity: Math.max(1, Number(existingFruitItem && existingFruitItem.rarity) || 3),

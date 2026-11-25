@@ -2,8 +2,8 @@
 /**
  * 好友号池「自动读等级」状态条。
  *
- * 后端在空闲时自动补读等级/犬种：按账号轮换，一个账号跑完一轮后冷却 24 小时，
- * 冷却结束才开新一轮。这里把当前进度和每个账号的冷却剩余时间展示出来。
+ * 后端在空闲时自动补读等级/犬种：每 48 小时一个周期、周期内最多读 400 条，
+ * 所有在跑的微信账号轮换使用。这里展示本周期进度和下一次周期开始的倒计时。
  * 每 20 秒刷新一次；组件自身不发请求以外的副作用。
  */
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
@@ -12,8 +12,6 @@ import api from '@/api'
 interface AutoReadAccount {
   accountId: string
   lastRunAt: number
-  nextEligibleAt: number
-  remainingMs: number
 }
 
 interface AutoReadStatus {
@@ -29,8 +27,12 @@ interface AutoReadStatus {
   lastResult: { total?: number; ok?: number; failed?: number } | null
   missing: number
   accounts: AutoReadAccount[]
-  nextEligibleAt: number
-  cooldownMs: number
+  cycleStartedAt: number
+  cycleRead: number
+  cycleTarget: number
+  nextCycleAt: number
+  cycleRemainingMs: number
+  cycleMs: number
   minTickGapMs: number
 }
 
@@ -98,19 +100,18 @@ const text = computed(() => {
     const detail = r.ok != null ? `（成功 ${r.ok ?? 0}，失败 ${r.failed ?? 0}）` : ''
     parts.push(`最近 ${formatTime(s.lastRunAt)}${detail}`)
   }
-  const cooling = (s.accounts || []).filter(entry => entry.remainingMs > 0)
-  const soonest = cooling[0]
-  if (soonest)
-    parts.push(`账号 ${soonest.accountId} 冷却中，${formatLeft(soonest.remainingMs)} 后可再读`)
-  else
-    parts.push('账号可读，等待空闲')
+  const target = Number(s.cycleTarget) || 400
+  const read = Number(s.cycleRead) || 0
+  parts.push(`本周期已读 ${read}/${target}`)
+  if (read >= target) parts.push(`本周期已读完，${formatLeft(s.cycleRemainingMs)} 后开启下一周期`)
+  else if (Number(s.cycleRemainingMs) > 0) parts.push(`${formatLeft(s.cycleRemainingMs)} 后重置周期额度`)
   return parts.join(' · ')
 })
 
 const hint = computed(() => {
   const s = status.value
   if (!s) return ''
-  const bits: string[] = []
+  const bits: string[] = ['每 48 小时最多读 400 条，所有在跑的微信账号轮换使用']
   if (s.lastAccountId) bits.push(`最近使用账号 ${s.lastAccountId}`)
   if (s.lastError) bits.push(`上轮问题：${s.lastError}`)
   return bits.join('；')

@@ -8,6 +8,7 @@ const {
 } = require('./src/controllers/admin');
 const { createRuntimeEngine } = require('./src/runtime/runtime-engine');
 const { createModuleLogger } = require('./src/services/logger');
+const { getRuntimePaths } = require('./src/session/runtime-paths');
 
 const mainLogger = createModuleLogger('main');
 const isWorkerProcess = process.env.FARM_WORKER === '1';
@@ -37,6 +38,32 @@ async function bootstrap() {
         return;
     }
 
+    // 后端实例身份：控制脚本用 backend-writer.lock 的 instanceId 与
+    // /api/game-version 的 serviceSummary.backendInstanceId 交叉校验，
+    // 确认在线更新时替换的确实是旧实例、新实例已接管。
+    const { randomUUID } = require('node:crypto');
+    const instanceId = randomUUID();
+    process.env.FARM_BACKEND_INSTANCE_ID = instanceId;
+
+    let writerLock = null;
+    if (process.env.FARM_SESSION_SOCKET) {
+        const { acquireExclusiveLock, BackendChildTracker } = require('../packages/session-contract');
+        const paths = getRuntimePaths();
+        const path = require('node:path');
+        const tracker = new BackendChildTracker(path.join(paths.runtimeDir, 'backend-children.json'));
+        writerLock = acquireExclusiveLock(
+            path.join(paths.runtimeDir, 'backend-writer.lock'),
+            {
+                role: 'backend',
+                instanceId,
+                pid: process.pid,
+                releaseId: process.env.FARM_RELEASE_ID || 'dev',
+            },
+            { childRegistryPath: tracker.registryPath }
+        );
+        process.once('exit', () => { try { writerLock && writerLock.release(); } catch {} });
+    }
+
     const runtimeEngine = createRuntimeEngine({
         processRef: process,
         mainEntryPath: __filename,
@@ -54,6 +81,25 @@ async function bootstrap() {
             emitRealtimeAccountLog(entry);
         },
     });
+
+    // 优雅停机：先停 admin 面板，再让所有账号 worker detach（会话留在宿主进程），
+    // 避免在线更新时断开真实游戏连接。
+    let closing = false;
+    const shutdown = (signal) => {
+        if (closing) return;
+        closing = true;
+        mainLogger.info('received shutdown signal, detaching hosted sessions', { signal });
+        void Promise.all([
+            typeof runtimeEngine.detachAllWorkers === 'function'
+                ? Promise.resolve(runtimeEngine.detachAllWorkers())
+                : Promise.resolve(),
+        ]).finally(() => {
+            try { writerLock && writerLock.release(); } catch {}
+            process.exit(0);
+        });
+    };
+    process.on('SIGINT', () => shutdown('SIGINT'));
+    process.on('SIGTERM', () => shutdown('SIGTERM'));
 
     runtimeEngine.start({
         startAdminServer: true,

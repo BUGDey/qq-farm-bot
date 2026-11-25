@@ -1416,20 +1416,16 @@ async function reportQingmeiShareForDouble() {
     throw new Error('当前不可分享，无法执行青梅酿售卖翻倍');
   }
 
+  // 青梅酿售卖翻倍分享：对齐参考项目抓包 field_1=11/field_4=215。
   const reportRequest = types.ReportShareRequest.encode(
-    types.ReportShareRequest.create({ shared: true })
+    types.ReportShareRequest.create({ field_1: 11, field_4: 215 })
   ).finish();
-  const { body: reportBody } = await sendMsgAsync('gamepb.sharepb.ShareService', 'ReportShare', reportRequest);
-  const reportResult = types.ReportShareReply.decode(reportBody);
-
-  if (reportResult && Object.hasOwn(reportResult, 'success') && !reportResult.success) {
-    throw new Error('青梅酿分享上报失败');
-  }
+  await sendMsgAsync('gamepb.sharepb.ShareService', 'ReportShare', reportRequest);
 
   return {
     canShare: !!checkResult?.can_share,
     shared: true,
-    success: reportResult?.success !== false,
+    success: true,
   };
 }
 

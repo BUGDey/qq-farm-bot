@@ -1,7 +1,7 @@
 const { workerApiError, restoreWorkerError } = require('../utils/worker-api-error');
 const { createScheduler } = require('../services/scheduler');
 const { resourcePolicy, createResourceMonitor } = require('./resource-policy');
-const { createGatewayManager } = require('./gateway-manager');
+const { listHostedSessions, accountSessionKey, findAccountSession, stopHostedAccount } = require('../session/ipc');
 
 /**
  * 创建 Worker 管理器
@@ -41,8 +41,9 @@ function createWorkerManager(deps) {
     const { PLUGIN_SYSTEM_ENABLED } = require('../plugins/feature-flag');
 
     const scheduler = createScheduler('worker_manager');
-    // 连接网关：开启后连接由独立子进程持有，重启 worker 不会掉线、不用重新抓码
-    const gatewayManager = createGatewayManager({ fork, log: (scope, message) => log('系统', `[${scope}] ${message}`) });
+    // session-host 托管模式：FARM_SESSION_SOCKET 存在时，游戏会话由独立宿主进程持有，
+    // 后端 worker 只附着到宿主会话；重启/替换后端不会断线。
+    const managed = !!(process.env && process.env.FARM_SESSION_SOCKET);
     const resourceMonitor = createResourceMonitor();
     const restartHistory = new Map();
     const credentialRefreshes = new Map();
@@ -67,6 +68,9 @@ function createWorkerManager(deps) {
         // 牧歌初启一次操作 = 读快照 → 提交 → 再读快照，10 秒默认值会误判超时。
         getMugeActivity: 90000,
         operateMugeActivity: 180000,
+        // 以薯换福一次操作 = 并行读快照（3 个 Operate）→ 提交 → 再读快照。
+        getSweetPotatoActivity: 90000,
+        operateSweetPotato: 180000,
         getPetDiaryRecords: 30000,
         getPetDiaryFriend: 30000,
         ranchResource: 120000,
@@ -338,18 +342,11 @@ function createWorkerManager(deps) {
                 }
             });
         }
-        const gatewayEnv = gatewayManager.isGatewayMode()
-            ? {
-                FARM_NETWORK_MODE: 'gateway',
-                FARM_GATEWAY_SOCK: gatewayManager.getGatewaySock(account.id),
-            }
-            : {};
         return fork(workerScriptPath, [], {
             stdio: ['inherit', 'inherit', 'inherit', 'ipc'],
             env: {
                 ...processRef.env,
                 FARM_ACCOUNT_ID: String(account.id || ''),
-                ...gatewayEnv,
             }
         });
     }
@@ -358,32 +355,45 @@ function createWorkerManager(deps) {
      * 根据运行模式创建 Worker
      */
     function createWorker(account) {
-        // 网关模式每个账号要独立进程（自己的 socket 与 env），thread 满足不了
-        if (threadMode && !gatewayManager.isGatewayMode()) return createThreadWorker(account);
+        if (threadMode) return createThreadWorker(account);
         return createForkWorker(account);
     }
 
     /**
      * 启动账号 Worker
      */
-    function startWorker(account) {
+    function startWorker(account, sessionId) {
         if (!account || !account.id) return false;
         if (workers[account.id]) return false;
-        if (gatewayManager.isGatewayMode()) {
-            // 先把连接网关拉起来（已存在则直接复用），再起 worker
-            return gatewayManager.ensureGateway(account.id)
-                .then(() => startWorkerNow(account))
-                .catch((error) => {
-                    log('错误', `账号 ${account.name} 的连接网关启动失败: ${error.message}`, {
-                        accountId: String(account.id), accountName: account.name
-                    });
-                    return false;
-                });
+        if (managed) {
+            return Promise.resolve(sessionId !== undefined ? sessionId : findAccountSessionSafe(account))
+                .then((sid) => startWorkerNow(account, sid))
+                .catch(() => startWorkerNow(account, sessionId));
         }
         return startWorkerNow(account);
     }
 
-    function startWorkerNow(account) {
+    // managed 模式下从宿主取会话；同步返回 Promise，供 startWorker 串接。
+    function findAccountSessionSafe(account) {
+        return listHostedSessions().then(sessions => {
+            const found = findAccountSession(sessions || [], account);
+            return found ? found.sessionId : undefined;
+        });
+    }
+
+    // 供 runtime-engine 在托管模式下显式带 sessionId 启动
+    async function startAccountWorker(account) {
+        if (!managed) return startWorker(account);
+        let sessionId;
+        try {
+            const sessions = await listHostedSessions();
+            const found = findAccountSession(sessions || [], account);
+            sessionId = found ? found.sessionId : undefined;
+        } catch { /* 宿主暂时不可用：让 worker 自己开新会话 */ }
+        return startWorker(account, sessionId);
+    }
+
+    function startWorkerNow(account, sessionId) {
         if (!account || !account.id) return false;
         if (workers[account.id]) return false;
 
@@ -425,6 +435,7 @@ function createWorkerManager(deps) {
         const generation = ++workerGeneration;
         workers[account.id] = {
             process: proc,
+            accountKey: accountSessionKey(account),
             generation,
             status: null,
             logs: [],
@@ -452,7 +463,14 @@ function createWorkerManager(deps) {
         try {
             proc.send({
                 type: 'start',
-                config: { code: account.code, platform: account.platform, loginType: account.loginType || 'manual' }
+                config: {
+                    code: sessionId ? undefined : account.code,
+                    accountId: String(account.id),
+                    accountKey: accountSessionKey(account),
+                    sessionId,
+                    platform: account.platform,
+                    loginType: account.loginType || 'manual'
+                }
             });
             proc.send({
                 type: 'config_sync',
@@ -560,6 +578,11 @@ function createWorkerManager(deps) {
         });
     }
 
+    function findAccount(accountId) {
+        const data = typeof getAccounts === 'function' ? getAccounts() : { accounts: [] };
+        return (data.accounts || []).find(a => String(a.id) === String(accountId)) || null;
+    }
+
     function stopWorker(accountId) {
         const wrk = workers[accountId];
         if (!wrk) return;
@@ -568,13 +591,16 @@ function createWorkerManager(deps) {
         wrk.stopping = true;
         wrk.codeConsumedAt = 0;
 
-        // 用户显式停止账号：连接网关也一起收掉（重启 worker 不会杀网关，只有这里才杀）
-        try { gatewayManager.killGateway(accountId, '停止账号'); } catch { }
-
         // 发送停止指令（fork 模式下通道已关闭时 send 会同步抛错，走强制杀死兜底）
         try {
             wrk.process.send({ type: 'stop' });
         } catch { }
+
+        // 显式停止账号：托管模式下连宿主会话一起关掉（重启 worker 只 detach）
+        if (managed) {
+            const key = wrk.accountKey || accountSessionKey(findAccount(accountId) || { id: accountId });
+            void Promise.resolve(stopHostedAccount(String(accountId), key)).catch(() => {});
+        }
 
         // 1 秒后强制杀死
         scheduler.setTimeoutTask(`force_kill_${  accountId}`, 1000, () => {
@@ -603,11 +629,45 @@ function createWorkerManager(deps) {
         });
     }
 
+    // 等待 worker 真正退出（带 2.5s 强杀兜底），用于托管模式下的 detach/stop。
+    function endWorker(worker, type) {
+        if (!worker) return Promise.resolve();
+        return new Promise((resolve) => {
+            const child = worker.process;
+            const timer = setTimeout(() => { try { child.kill(); } catch {} }, 2500);
+            const onExit = () => { clearTimeout(timer); resolve(); };
+            child.once('exit', onExit);
+            if (child.exitCode != null || child.signalCode) { onExit(); return; }
+            try { child.send({ type }); }
+            catch { clearTimeout(timer); child.off('exit', onExit); resolve(); }
+        });
+    }
+
+    async function stopAccountWorker(account) {
+        const wrk = workers[account.id];
+        if (wrk) await endWorker(wrk, 'stop');
+        if (managed) {
+            const key = wrk?.accountKey || accountSessionKey(account);
+            try { await stopHostedAccount(String(account.id), key); } catch {}
+        }
+        if (wrk) { delete workers[account.id]; }
+    }
+
+    async function detachAllWorkers() {
+        await Promise.all(Object.values(workers).map(w => endWorker(w, 'detach')));
+        for (const id of Object.keys(workers)) delete workers[id];
+    }
+
     /**
      * 重启账号 Worker
      */
     function restartWorker(account) {
         if (!account) return;
+        if (managed) {
+            return stopAccountWorker(account)
+                .then(() => startAccountWorker(account))
+                .catch(() => startWorker(account));
+        }
         const accountId = account.id;
         const wrk = workers[accountId];
 
@@ -1090,7 +1150,10 @@ function createWorkerManager(deps) {
 
     return {
         startWorker,
+        startAccountWorker,
         stopWorker,
+        stopAccountWorker,
+        detachAllWorkers,
         restartWorker,
         callWorkerApi,
         // 插件宿主注入点：admin server 侧建好 host 后回填，供新 worker 启动时同步插件清单

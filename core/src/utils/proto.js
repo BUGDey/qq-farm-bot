@@ -55,6 +55,7 @@ async function loadProto() {
         getResourcePath('proto', 'skinpb.proto'),
         getResourcePath('proto', 'avatarframepb.proto'),
         getResourcePath('proto', 'muge.proto'),
+        getResourcePath('proto', 'maple-market.proto'),
     ], { keepCase: true });
 
     for (const name of ['MilkTeaOperateRequest', 'MilkTeaOperateReply', 'MilkTeaGetGroupReply']) {
@@ -65,6 +66,8 @@ async function loadProto() {
     for (const name of ['MugeListReply', 'MugeOperateRequest', 'MugeOperateReply']) {
         types[name] = root.lookupType(`gamepb.activitypb.${name}`);
     }
+
+    types.MapleMarketOperateRequest = root.lookupType('gamepb.activitypb.MapleMarketOperateRequest');
 
     // 藏品（蓝晶）
     types.GetCollectionsRequest = root.lookupType('gamepb.collectionpb.GetCollectionsRequest');
@@ -214,6 +217,7 @@ async function loadProto() {
     types.CheckCanShareReply = root.lookupType('gamepb.sharepb.CheckCanShareReply');
     types.ReportShareRequest = root.lookupType('gamepb.sharepb.ReportShareRequest');
     types.ReportShareReply = root.lookupType('gamepb.sharepb.ReportShareReply');
+    types.SweetPotatoReportShareRequest = root.lookupType('gamepb.sharepb.SweetPotatoReportShareRequest');
     types.ClaimShareRewardRequest = root.lookupType('gamepb.sharepb.ClaimShareRewardRequest');
     types.ClaimShareRewardReply = root.lookupType('gamepb.sharepb.ClaimShareRewardReply');
     types.GetIllustratedListV2Request = root.lookupType('gamepb.illustratedpb.GetIllustratedListV2Request');

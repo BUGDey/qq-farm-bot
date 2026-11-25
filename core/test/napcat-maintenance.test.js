@@ -1,122 +1,94 @@
 const assert = require('node:assert/strict');
 const { test } = require('node:test');
-const { createMaintenance, fileTransport, watchNapcatRequests } = require('../src/services/napcat-maintenance');
+const { createBusyReporter, fileTransport } = require('../src/services/napcat-maintenance');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 
 function fixture(t) {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'napcat-maintenance-'));
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'napcat-busy-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const transport = fileTransport(dir);
-  let now = 1;
-  const state = { active: false, draining: false, ready: true, invalidations: 0 };
-  const login = {
-    beginMaintenance() { state.draining = true; },
-    endMaintenance() { state.draining = false; },
-    invalidateForMaintenance() { state.invalidations++; },
-    hasActiveTasks: () => state.active,
-    maintenanceReady: () => state.ready,
-  };
+  let now = 1_000_000;
+  const state = { active: false };
+  const login = { hasActiveTasks: () => state.active };
   const clock = { now: () => now, advance: ms => { now += ms; } };
-  transport.acknowledge('', clock.now());
-  const scheduler = createMaintenance({ login, transport, ...clock, intervalMs: 300, maxWaitMs: 100, retryMs: 20 });
-  return { transport, state, clock, scheduler };
+  const reporter = createBusyReporter({ login, transport, now: clock.now, heartbeatMs: 50 });
+  return { dir, transport, state, clock, reporter };
 }
 
-test('maintenance drains old scans until idle and waits for a matching startup ack and readiness', async t => {
-  const { transport, state, clock, scheduler } = fixture(t);
+test('busy reporter writes idle heartbeat with a timestamp', t => {
+  const { transport, clock, reporter } = fixture(t);
+  reporter.tick();
+  const status = transport.readStatus();
+  assert.equal(status.busy, false);
+  assert.equal(status.at, clock.now());
+});
+
+test('busy reporter records an active scan as busy', t => {
+  const { transport, state, clock, reporter } = fixture(t);
   state.active = true;
-  await scheduler.tick();
-  clock.advance(299);
-  await scheduler.tick();
-  assert.equal(state.draining, false);
-  clock.advance(1);
-  await scheduler.tick();
-  assert.equal(state.draining, true);
-  assert.equal(transport.readRequest(), '');
-  state.active = false;
-  await scheduler.tick();
-  const nonce = transport.readRequest();
-  assert.match(nonce, /^[a-f0-9]{48}$/);
-  transport.acknowledge('other', clock.now());
-  await scheduler.tick();
-  assert.equal(state.draining, true);
-  transport.acknowledge(nonce, clock.now());
-  state.ready = false;
-  await scheduler.tick();
-  clock.advance(20);
-  state.ready = true;
-  await scheduler.tick();
-  assert.equal(state.draining, false);
-  assert.equal(scheduler.state().nextAt, 601);
-  assert.equal(state.invalidations, 1);
+  reporter.tick();
+  const status = transport.readStatus();
+  assert.equal(status.busy, true);
+  assert.equal(status.at, clock.now());
 });
 
-test('an active scan is invalidated at the deadline and a pending restart is not reissued', async t => {
-  const { transport, state, clock, scheduler } = fixture(t);
+test('busy reporter throttles writes inside the heartbeat window', t => {
+  const { dir, transport, state, clock, reporter } = fixture(t);
+  reporter.tick();
+  const first = transport.readStatus();
   state.active = true;
-  clock.advance(300);
-  await scheduler.tick();
-  clock.advance(99);
-  await scheduler.tick();
-  assert.equal(transport.readRequest(), '');
-  clock.advance(1);
-  await scheduler.tick();
-  const nonce = transport.readRequest();
-  assert.ok(nonce);
-  clock.advance(2000);
-  await scheduler.tick();
-  assert.equal(transport.readRequest(), nonce);
-  assert.equal(state.invalidations, 1);
-  scheduler.stop();
-  assert.equal(state.draining, false);
+  clock.advance(10);
+  reporter.tick();
+  assert.deepEqual(transport.readStatus(), first, '两次心跳间隔不足时不应重写状态');
+
+  clock.advance(100);
+  reporter.tick();
+  const second = transport.readStatus();
+  assert.equal(second.busy, true);
+  assert.equal(second.at, clock.now());
+  // 状态文件在目录里，宿主机 cron 直接读这个路径
+  assert.equal(fs.existsSync(path.join(dir, 'busy.json')), true);
 });
 
-test('Windows watcher serializes requests, backs off after failure and acknowledges only successful restarts', async t => {
-  const { transport, clock } = fixture(t);
-  let calls = 0;
-  let resolve;
-  const watcher = watchNapcatRequests({ transport, ...clock, retryMs: 20, restart: async () => {
-    if (++calls === 1) throw new Error('mock stop failure');
-    await new Promise(done => { resolve = done; });
-  } });
-  const nonce = 'a'.repeat(48);
-  transport.request(nonce);
-  await watcher.tick();
-  await watcher.tick();
-  assert.equal(calls, 1);
-  assert.notEqual(transport.readAck().nonce, nonce);
-  clock.advance(20);
-  const attempt = watcher.tick();
-  await watcher.tick();
-  assert.equal(calls, 2);
-  resolve();
-  await attempt;
-  await watcher.tick();
-  assert.deepEqual(transport.readAck(), { nonce, startedAt: 21 });
-  assert.equal(calls, 2);
-});
-
-test('forced maintenance invalidates a create before its task is registered', async t => {
-  const login = require('../src/services/napcat-login');
-  const saved = global.fetch;
-  const keys = ['NAPCAT_LOGIN_ENABLED', 'NAPCAT_TOKEN', 'NAPCAT_TOKEN_FILE'];
-  const prior = keys.map(key => process.env[key]);
-  Object.assign(process.env, { NAPCAT_LOGIN_ENABLED: 'true', NAPCAT_TOKEN: 'test', NAPCAT_TOKEN_FILE: 'nonexistent-test-token' });
-  t.after(() => {
-    global.fetch = saved;
-    keys.forEach((key, index) => { if (prior[index] === undefined) delete process.env[key]; else process.env[key] = prior[index]; });
-    login.endMaintenance();
+test('busy reporter survives a hasActiveTasks throw and keeps reporting', t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'napcat-busy-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const transport = fileTransport(dir);
+  let now = 1_000_000;
+  const errors = [];
+  const reporter = createBusyReporter({
+    login: { hasActiveTasks: () => { throw new Error('boom'); } },
+    transport,
+    now: () => now,
+    heartbeatMs: 50,
+    onError: error => errors.push(error.message),
   });
-  let complete;
-  global.fetch = () => new Promise(resolve => { complete = resolve; });
-  const first = login.create('owner');
-  assert.equal(login.hasActiveTasks(), true);
-  login.beginMaintenance();
-  await assert.rejects(login.create('another'), /自动维护/);
-  login.invalidateForMaintenance();
-  complete({ ok: true, text: async () => JSON.stringify({ data: { Credential: 'old' } }) });
-  await assert.rejects(first, /自动维护/);
-  assert.equal(login.hasActiveTasks(), false);
+  reporter.tick();
+  const status = transport.readStatus();
+  assert.equal(status.busy, false, '读取失败按空闲处理，交给 cron 重启');
+  assert.deepEqual(errors, []);
+  now += 100;
+  reporter.tick();
+  assert.equal(transport.readStatus().at, now);
+});
+
+test('busy reporter start/stop keeps a single timer', t => {
+  const { reporter } = fixture(t);
+  const timers = new Set();
+  let cleared = 0;
+  const single = createBusyReporter({
+    login: { hasActiveTasks: () => false },
+    transport: { writeStatus() {} },
+    setInterval: (fn) => { const id = setInterval(fn, 1000); timers.add(id); return id; },
+    clearInterval: (id) => { cleared += 1; timers.delete(id); clearInterval(id); },
+    heartbeatMs: 1000,
+  });
+  single.start();
+  single.start();
+  assert.equal(timers.size, 1, '重复 start 不应创建第二个定时器');
+  single.stop();
+  assert.equal(cleared, 1);
+  reporter.stop();
 });

@@ -1,0 +1,78 @@
+:where(.maple-page, .maple-modal, .maple-confirm, .activity-rules-dialog, .purchase-mask) {
+  --ui-ink: #1f2937;
+  --ui-muted: #5f6a7b;
+  --ui-subtle: #6b7280;
+  --ui-border: #e5e7eb;
+  --ui-border-strong: #cbd5e1;
+  --ui-surface: #fff;
+  --ui-surface-strong: #fff;
+  --ui-surface-soft: #f6f7f9;
+  --ui-primary: var(--theme-primary, #16a34a);
+  --ui-primary-soft: color-mix(in srgb, var(--ui-primary) 12%, var(--ui-surface));
+  --ui-warning: #92400e;
+  --ui-warning-soft: #fef3c7;
+  --ui-danger: #b91c1c;
+  --ui-danger-soft: #fee2e2;
+  --ui-radius-card: 14px;
+  --ui-radius-control: 8px;
+  --ui-shadow-sm: 0 2px 8px #0001;
+  --ui-shadow-lg: 0 12px 36px #0003;
+  --ui-dialog-scroll-inset: 2px;
+  --glass-highlight: #fff3;
+  --glass-input: var(--ui-surface);
+  --fw-400: 400;
+  --fw-500: 500;
+  --fw-600: 600;
+  --fw-650: 650;
+  --fw-700: 700;
+  --spring-drag-duration: 160ms;
+  --spring-drag: ease-out;
+}
+
+.dark :where(.maple-page, .maple-modal, .maple-confirm, .activity-rules-dialog, .purchase-mask) {
+  --ui-ink: #f3f4f6;
+  --ui-muted: #cbd5e1;
+  --ui-subtle: #a4afbf;
+  --ui-border: #374151;
+  --ui-border-strong: #4b5563;
+  --ui-surface: #1f2937;
+  --ui-surface-strong: #1f2937;
+  --ui-surface-soft: #28364a;
+  --ui-primary: var(--theme-primary, #60a5fa);
+  --ui-warning: #fcd34d;
+  --ui-warning-soft: #3b2b16;
+  --ui-danger: #fca5a5;
+  --ui-danger-soft: #451e26;
+  --glass-highlight: #ffffff0a;
+}
+
+/* Primary controls follow the selected app theme, including teleported dialogs. */
+:is(.maple-page, .maple-modal, .maple-confirm, .activity-rules-dialog, .purchase-mask) .n-button--primary-type {
+  --n-color: var(--ui-primary) !important;
+  --n-color-hover: color-mix(in srgb, var(--ui-primary) 88%, white) !important;
+  --n-color-pressed: color-mix(in srgb, var(--ui-primary) 88%, black) !important;
+  --n-color-disabled: var(--ui-primary) !important;
+  --n-text-color: #fff !important;
+  --n-text-color-hover: #fff !important;
+  --n-text-color-pressed: #fff !important;
+  --n-text-color-disabled: #fff !important;
+}
+
+/* Keep Naive controls above the application's button reset in every state. */
+:is(.maple-page, .maple-modal, .maple-confirm, .activity-rules-dialog, .purchase-mask) .n-button {
+  background-color: var(--n-color);
+  color: var(--n-text-color);
+  border-radius: var(--ui-radius-control);
+}
+:is(.maple-page, .maple-modal, .maple-confirm, .activity-rules-dialog, .purchase-mask) .n-button:not(.n-button--disabled):hover {
+  background-color: var(--n-color-hover);
+  color: var(--n-text-color-hover);
+}
+:is(.maple-page, .maple-modal, .maple-confirm, .activity-rules-dialog, .purchase-mask) .n-button:not(.n-button--disabled):active {
+  background-color: var(--n-color-pressed);
+  color: var(--n-text-color-pressed);
+}
+:is(.maple-page, .maple-modal, .maple-confirm, .activity-rules-dialog, .purchase-mask) .n-button.n-button--disabled {
+  background-color: var(--n-color-disabled);
+  color: var(--n-text-color-disabled);
+}

@@ -56,6 +56,7 @@ function registerAdminWishShareActivityRoutes({ app, provider, getAccountIdFromR
     } catch (error) { sendProviderError(res, error); }
   });
   for (const [slug, getter, operator, actions] of [
+    ['sweet-potato', 'getSweetPotatoActivity', 'operateSweetPotato', ['claim', 'commission', 'sell', 'exchange', 'quotes', 'records']],
     ['wish-sign', 'getWishSignActivity', 'operateWishSign', ['draw', 'claim']],
     ['share-reward', 'getShareRewardActivity', 'operateShareReward', ['daily', 'share', 'milestones']],
   ]) {
@@ -73,7 +74,7 @@ function registerAdminWishShareActivityRoutes({ app, provider, getAccountIdFromR
       if (!actions.includes(req.body?.action)) return res.status(400).json({ ok: false, error: '活动操作无效' });
       try {
         if (!requireConnectedAccount(res, provider, accountId, '活动操作失败: 账号未运行')) return;
-        res.json(await provider[operator](accountId, req.body.action, req.body.chooseId));
+        res.json(await provider[operator](accountId, req.body.action, slug === 'sweet-potato' ? req.body : req.body.chooseId));
       } catch (error) { sendProviderError(res, error); }
     });
   }

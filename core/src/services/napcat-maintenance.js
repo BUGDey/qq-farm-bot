@@ -1,12 +1,24 @@
 'use strict';
 
+/**
+ * NapCat 忙闲上报（给宿主机 cron 用）。
+ *
+ * 历史背景：2.18.6~2.18.12 尝试过「核心进程定时 30 小时让容器自己重启」的方案，
+ * 靠 restart-request 文件 + 入口脚本看门狗实现。实际部署里容器 uptime 一直停在
+ * 首次启动时间，面板还会一直显示「维护中」，说明容器内部自重启这条路不可靠。
+ *
+ * 现在的做法（用户 2026-11-23 决定）：
+ * - 定时重启交给**宿主机 cron**：每 30 分钟执行一次 `tools/napcat-cron-restart.sh`
+ *   （脚本会判断忙闲，忙的时候最多等 10 分钟再强制重启）；
+ * - Bot 进程这边只负责把「当前有没有扫码/任务」写进 busy.json，供脚本判断，
+ *   定时逻辑全部去掉，不再请求容器自重启。
+ */
 const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
 
-const INTERVAL_MS = 30 * 60 * 60 * 1000;
-const MAX_WAIT_MS = 10 * 60 * 1000;
-const RETRY_MS = 60 * 1000;
+/** 忙闲心跳写盘间隔：宿主机 cron 每 30 秒看一次就够 */
+const HEARTBEAT_MS = 5 * 1000;
 
 function atomicWrite(file, value) {
   fs.mkdirSync(path.dirname(file), { recursive: true });
@@ -20,84 +32,57 @@ function atomicWrite(file, value) {
 }
 
 function fileTransport(directory) {
-  const requestFile = path.join(directory, 'restart-request');
-  const ackFile = path.join(directory, 'restart-ack.json');
+  const statusFile = path.join(directory, 'busy.json');
   return {
-    readRequest() {
-      try { return fs.readFileSync(requestFile, 'utf8').trim(); } catch { return ''; }
+    /** 给宿主机 cron 脚本读的忙闲心跳 */
+    writeStatus(status) {
+      atomicWrite(statusFile, JSON.stringify(status));
     },
-    readAck() {
+    readStatus() {
       try {
-        const ack = JSON.parse(fs.readFileSync(ackFile, 'utf8'));
-        return Number.isFinite(ack.startedAt) && ack.startedAt > 0 ? ack : null;
-      } catch { return null; }
-    },
-    request(nonce) { atomicWrite(requestFile, `${nonce}\n`); },
-    acknowledge(nonce, startedAt = Date.now()) {
-      atomicWrite(ackFile, JSON.stringify({ nonce, startedAt }));
+        return JSON.parse(fs.readFileSync(statusFile, 'utf8'));
+      } catch {
+        return null;
+      }
     },
   };
 }
 
-/** The scheduler never controls Docker or unrelated services. The owner acknowledges a new process start. */
-function createMaintenance({ login, transport, now = Date.now, setInterval: schedule = setInterval,
-  clearInterval: unschedule = clearInterval, intervalMs = INTERVAL_MS, maxWaitMs = MAX_WAIT_MS,
-  retryMs = RETRY_MS, pollMs = 1000, makeNonce = () => crypto.randomBytes(24).toString('hex'),
+/**
+ * 周期性把「有没有扫码 / 任务在跑」写到状态文件。
+ * @param {{
+ *   login: { hasActiveTasks?: Function },
+ *   transport: { writeStatus?: Function },
+ *   now?: () => number,
+ *   setInterval?: Function,
+ *   clearInterval?: Function,
+ *   heartbeatMs?: number,
+ *   onError?: (error: Error) => void
+ * }} options
+ */
+function createBusyReporter({ login, transport, now = Date.now, setInterval: schedule = setInterval,
+  clearInterval: unschedule = clearInterval, heartbeatMs = HEARTBEAT_MS,
   onError = () => {} }) {
   let timer = null;
   let stopped = false;
-  let busy = false;
-  let drainingAt = null;
-  let nextAttemptAt = 0;
-  let pending = '';
-  let nextAt = now() + intervalMs;
-  let initialized = false;
+  let lastAt = 0;
 
-  async function tick() {
-    if (stopped || busy) return;
-    busy = true;
+  function tick() {
+    if (stopped) return;
+    if (typeof transport.writeStatus !== 'function') return;
+    const at = now();
+    if (at - lastAt < heartbeatMs) return;
+    lastAt = at;
+    let busy = false;
     try {
-      const ack = transport.readAck();
-      if (!initialized) {
-        initialized = true;
-        if (ack) nextAt = ack.startedAt + intervalMs;
-        const request = transport.readRequest();
-        if (request && request !== ack?.nonce) {
-          pending = request;
-          drainingAt = now();
-          login.beginMaintenance();
-          login.invalidateForMaintenance();
-        }
-      }
-      if (pending) {
-        if (ack?.nonce === pending && now() >= nextAttemptAt) {
-          if (await login.maintenanceReady()) {
-            if (stopped) return;
-            nextAt = ack.startedAt + intervalMs;
-            pending = '';
-            drainingAt = null;
-            nextAttemptAt = 0;
-            login.endMaintenance();
-          } else nextAttemptAt = now() + retryMs;
-        }
-        // Keep the same nonce on failures/timeouts: a slow owner must never be restarted twice.
-        return;
-      }
-      if (now() < nextAt || now() < nextAttemptAt) return;
-      if (drainingAt === null) {
-        drainingAt = now();
-        login.beginMaintenance();
-      }
-      if (login.hasActiveTasks() && now() - drainingAt < maxWaitMs) return;
-      login.invalidateForMaintenance();
-      const nonce = makeNonce();
-      transport.request(nonce);
-      pending = nonce;
-    } catch (error) {
-      nextAttemptAt = now() + retryMs;
-      onError(error);
-    } finally {
+      busy = typeof login.hasActiveTasks === 'function' ? login.hasActiveTasks() === true : false;
+    } catch (_) {
       busy = false;
+    }
+    try {
+      transport.writeStatus({ at, busy });
+    } catch (error) {
+      onError(error);
     }
   }
 
@@ -105,60 +90,42 @@ function createMaintenance({ login, transport, now = Date.now, setInterval: sche
     tick,
     start() {
       if (timer || stopped) return;
-      timer = schedule(() => { void tick(); }, pollMs);
-      timer.unref?.();
-      void tick();
+      tick();
+      timer = schedule(tick, Math.max(1000, Math.floor(heartbeatMs / 2)));
+      if (timer && typeof timer.unref === 'function') timer.unref();
     },
     stop() {
       stopped = true;
-      if (timer) unschedule(timer);
-      timer = null;
-      login.endMaintenance();
+      if (timer) {
+        unschedule(timer);
+        timer = null;
+      }
     },
-    state: () => ({ nextAt, pending, drainingAt, busy, nextAttemptAt }),
   };
 }
 
-function watchNapcatRequests({ transport, restart, now = Date.now, setInterval: schedule = setInterval,
-  clearInterval: unschedule = clearInterval, retryMs = RETRY_MS, keepAlive = false, onError = () => {} }) {
-  let busy = false;
-  let stopped = false;
-  let retryAt = 0;
-  let timer;
-  async function tick() {
-    if (busy || stopped || now() < retryAt) return;
-    const nonce = transport.readRequest();
-    if (!nonce || nonce === transport.readAck()?.nonce) return;
-    busy = true;
-    try {
-      await restart();
-      if (!stopped) transport.acknowledge(nonce, now());
-    } catch (error) {
-      retryAt = now() + retryMs;
-      onError(error);
-    } finally { busy = false; }
-  }
-  return {
-    tick,
-    start() { if (!timer && !stopped) { timer = schedule(() => { void tick(); }, 1000); if (!keepAlive) timer.unref?.(); } },
-    stop() { stopped = true; if (timer) unschedule(timer); timer = null; },
-  };
+let reporter = null;
+
+/** 启动忙闲上报（配置了状态目录就启动，与谁拉起 NapCat 无关）。 */
+function startNapcatBusyReporter(login) {
+  if (reporter) return reporter;
+  const directory = process.env.NAPCAT_MAINTENANCE_DIR;
+  if (!login || typeof login.hasActiveTasks !== 'function' || !directory) return null;
+  reporter = createBusyReporter({ login, transport: fileTransport(directory) });
+  reporter.start();
+  return reporter;
 }
 
-let singleton = null;
-function startNapcatMaintenance(login) {
-  if (singleton || !login.launchEnabled() || !process.env.NAPCAT_MAINTENANCE_DIR) return;
-  singleton = createMaintenance({
-    login,
-    transport: fileTransport(process.env.NAPCAT_MAINTENANCE_DIR),
-    onError: error => console.warn('[NapCat] 自动维护请求失败，将限频重试:', error.message),
-  });
-  singleton.start();
-}
-function stopNapcatMaintenance() {
-  singleton?.stop();
-  singleton = null;
+function stopNapcatBusyReporter() {
+  if (!reporter) return;
+  reporter.stop();
+  reporter = null;
 }
 
-module.exports = { INTERVAL_MS, MAX_WAIT_MS, RETRY_MS, fileTransport, createMaintenance, watchNapcatRequests,
-  startNapcatMaintenance, stopNapcatMaintenance };
+module.exports = {
+  fileTransport,
+  createBusyReporter,
+  startNapcatBusyReporter,
+  stopNapcatBusyReporter,
+  HEARTBEAT_MS,
+};

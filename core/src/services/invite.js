@@ -44,6 +44,13 @@ function isVisitSwitchError(message) {
 
 const VISIT_SWITCH_HINT = '未开启「好友功能 · 点击分享链接可拜访好友」：请到游戏 设置 → 好友功能 里打开该开关后再试';
 
+// 分享链接本身失效（过期 / 被撤销 / 目标不存在）：重试没有意义，直接标记不可加
+const DEAD_LINK_PATTERN = /失效|过期|不存在|无效|已撤销|not\s*exist|invalid|expired/i;
+
+function isDeadLinkError(message) {
+  return DEAD_LINK_PATTERN.test(String(message || ''));
+}
+
 // 开关状态缓存：前端按 10 条一批提交，不缓存的话每批都要多读一次设置
 const VISIT_SWITCH_TTL_MS = 5 * 60 * 1000;
 let visitSwitchCache = { value: null, ts: 0 };
@@ -229,6 +236,7 @@ async function fetchLevelsForItems(items, options = {}) {
       if (isVisitSwitchError(message)) {
         try {
           friendPool.markVisitClosed(uid, message);
+          friendPool.markProfileError(uid, '拜访关闭（1002007）：对方未开放拜访', 'read');
         } catch (_) {
           // 号池写入失败不影响本条结果
         }
@@ -240,6 +248,12 @@ async function fetchLevelsForItems(items, options = {}) {
         });
         logWarn('邀请', `读取等级发现对方拜访关闭 uid=${uid}: ${message}`);
       } else {
+        // 读取失败（链接失效、网络错误等）也同步进号池，面板能看到原因
+        try {
+          friendPool.markProfileError(uid, message, 'read');
+        } catch (_) {
+          // 号池写入失败不影响本条结果
+        }
         results.push({ uid, ok: false, error: message });
         logWarn('邀请', `读取等级失败 uid=${uid}: ${message}`);
       }
@@ -792,6 +806,15 @@ async function applyInviteList(items, options = {}) {
           switchBlocked = true;
           row.switchBlocked = true;
           logWarn('邀请', `${VISIT_SWITCH_HINT}（已处理 ${i + 1}/${list.length}）`);
+        } else {
+          // 申请失败（链接失效、对方不可加等）：同步进号池，面板能看到原因；
+          // 链接失效这类重试也没用的，直接标记为不可加，避免反复浪费每日次数
+          try {
+            friendPool.markProfileError(uid, row.error, 'apply');
+            if (isDeadLinkError(row.error)) friendPool.markDead(accountId, uid, `分享链接失效：${row.error}`);
+          } catch (_) {
+            // 号池写入失败不影响本条结果
+          }
         }
         results.push(row);
       }

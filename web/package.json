@@ -1,7 +1,7 @@
 {
   "name": "qq-farm-bot-web",
   "type": "module",
-  "version": "2.18.12",
+  "version": "2.19.1",
   "private": true,
   "scripts": {
     "dev": "vite",
@@ -13,6 +13,7 @@
     "@vueuse/core": "^14.2.1",
     "axios": "^1.13.5",
     "marked": "^18.0.6",
+    "naive-ui": "2.44.1",
     "nprogress": "^0.2.0",
     "pinia": "^3.0.4",
     "socket.io-client": "^4.8.3",

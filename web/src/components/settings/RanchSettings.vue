@@ -8,9 +8,11 @@ import BaseSelect from '@/components/ui/BaseSelect.vue'
 import BaseSwitch from '@/components/ui/BaseSwitch.vue'
 import ExchangePriorityList from '@/components/settings/ExchangePriorityList.vue'
 import { useAccountStore } from '@/stores/account'
+import { useToastStore } from '@/stores/toast'
 
 const props = defineProps<{ readonly?: boolean }>()
 const account = useAccountStore()
+const toast = useToastStore()
 const pending = useRanchActionLock(account)
 const data = ref<any>(null)
 const draft = ref<Record<string, boolean>>({})
@@ -24,7 +26,7 @@ const strokeFriends = ref<{ gid: string, name: string }[]>([])
 const strokeFriendsLoading = ref(false)
 const strokeFriendsError = ref('')
 let strokeFriendsRequest = 0
-async function loadStrokeFriends() {
+async function loadStrokeFriends(forceSync = false) {
   const accountId = account.currentAccountId
   if (!accountId)
     return
@@ -32,7 +34,10 @@ async function loadStrokeFriends() {
   strokeFriendsLoading.value = true
   strokeFriendsError.value = ''
   try {
-    const res = await api.get('/api/friends', { headers: { 'x-account-id': accountId } })
+    const res = await api.get('/api/friends', {
+      params: forceSync ? { forceSync: 'true' } : undefined,
+      headers: { 'x-account-id': accountId },
+    })
     if (request !== strokeFriendsRequest)
       return
     const rows = res.data?.ok ? (res.data.data?.friends || []) : []
@@ -216,6 +221,23 @@ function toggleStrokeGid(gid: string) {
   const list: string[] = Array.isArray(policy.value.strokeIncludeGids) ? policy.value.strokeIncludeGids : []
   policy.value.strokeIncludeGids = list.includes(gid) ? list.filter(id => id !== gid) : [...list, gid]
 }
+async function syncStrokeFriends() {
+  const accountId = account.currentAccountId
+  if (!accountId || strokeFriendsLoading.value)
+    return
+  strokeFriendsLoading.value = true
+  try {
+    await api.post('/api/friends/clear-cache', {}, { headers: { 'x-account-id': accountId } })
+    await loadStrokeFriends(true)
+    if (!strokeFriendsError.value)
+      toast.success(`好友名单已同步，共 ${strokeFriends.value.length} 人`)
+  }
+  catch (e: any) {
+    strokeFriendsError.value = e?.response?.data?.error || e?.message || '好友同步失败'
+    toast.error(strokeFriendsError.value)
+    strokeFriendsLoading.value = false
+  }
+}
 async function save() {
   if (props.readonly || !account.currentAccountId || loading.value || pending.has(account.currentAccountId))
     return
@@ -376,15 +398,18 @@ onUnmounted(() => {
                 <p class="text-xs leading-relaxed text-gray-500 dark:text-gray-400">
                   只在勾选的好友牧场里抚摸动物；一个都没勾选时不会抚摸任何人。
                 </p>
+                <BaseButton size="sm" variant="secondary" :loading="strokeFriendsLoading" :disabled="readonly" @click="syncStrokeFriends">
+                  同步好友
+                </BaseButton>
                 <p v-if="strokeFriendsLoading" class="flex items-center gap-2 text-sm text-gray-500">
                   <span class="i-svg-spinners-ring-resize animate-spin" />正在读取好友名单…
                 </p>
                 <p v-else-if="strokeFriendsError" class="rounded-lg bg-red-50 p-3 text-sm text-red-700 dark:bg-red-950/30 dark:text-red-300">
                   {{ strokeFriendsError }}
-                  <button class="ml-2 underline" @click="loadStrokeFriends">重试</button>
+                  <button class="ml-2 underline" @click="loadStrokeFriends()">重试</button>
                 </p>
                 <p v-else-if="!strokeFriends.length" class="text-sm text-gray-500">
-                  还没有好友名单，请先在「好友」页同步一次好友。
+                  还没有好友名单，点上方「同步好友」从游戏拉取一次。
                 </p>
                 <div v-else class="max-h-64 grid gap-2 overflow-y-auto sm:grid-cols-2">
                   <button v-for="friend in strokeFriends" :key="friend.gid" type="button" class="min-w-0 flex items-center gap-2 border rounded-lg px-3 py-2 text-left text-sm transition" :class="(policy.strokeIncludeGids || []).includes(friend.gid) ? 'border-[var(--theme-primary)] bg-[color-mix(in_srgb,var(--theme-primary)_10%,transparent)]' : 'border-gray-200 hover:border-[var(--theme-primary)] dark:border-gray-700'" @click="toggleStrokeGid(friend.gid)">

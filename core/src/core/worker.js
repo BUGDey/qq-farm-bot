@@ -121,7 +121,10 @@ const {
     getUserState,
     getGatewayHealth,
     isGatewayHealthyForBusiness,
-    networkEvents
+    networkEvents,
+    configureHostedSession,
+    activateHostedSession,
+    detachHostedSession
 } = require('../utils/network');
 const { nextBusinessBackoffMs } = require('../utils/gateway-health');
 const { runWithRequestPriority } = require('../utils/request-priority');
@@ -611,6 +614,14 @@ async function runStarActivityAutoClaimsInternal() {
     // 活动插件的自动化开关（由插件 manifest 动态注册，宿主未知具体 key）
     const pluginAutomationEnabled = pluginWorkerHost.hasEnabledAutomation(automation);
     const milkTeaEnabled = Object.keys(require('../services/activity-milk-tea').AUTO_ACTIONS).some(key => automation[key] === true);
+    const { runSweetPotatoAutomation } = require('../services/sweet-potato');
+    void runSweetPotatoAutomation({
+        getSettings: getAutomation,
+        canRun: () => loginReady && !friendSyncPaused,
+        report: (action, message, failed) => log('活动', `以薯换福 · ${action}：${message}`, {
+            module: 'activity', result: failed ? 'error' : 'success',
+        }),
+    }).catch(error => log('活动', `以薯换福任务失败：${error.message}`, { module: 'activity', result: 'error' }));
     const claimPassport = automation.star_passport_claim === true;
     const claimSolarTerms = automation.star_solar_claim === true;
     const claimRecords = automation.star_record_claim === true;
@@ -1733,8 +1744,8 @@ onMasterMessage(async (msg) => {
     try {
         if (msg.type === 'start') {
             await startBot(msg.config);
-        } else if (msg.type === 'stop') {
-            await stopBot();
+        } else if (msg.type === 'stop' || msg.type === 'detach') {
+            await stopBot(msg.type === 'detach');
         } else if (msg.type === 'api_call') {
             handleApiCall(msg);
         } else if (msg.type === 'config_sync') {
@@ -1770,14 +1781,18 @@ onMasterMessage(async (msg) => {
 
 // ==================== 启动/停止 Bot ====================
 
+let hostedSessionAttached = false;
+
 async function startBot(config) {
     if (isRunning) return;
     isRunning = true;
 
     const { code, platform, loginType } = config;
+    hostedSessionAttached = !!(config && config.sessionId);
     CONFIG.platform = platform || 'qq';
 
     await loadProto();
+    configureHostedSession(config);
     log('系统', '正在连接服务器...');
 
     applyRuntimeConfig(getConfigSnapshot(), false);
@@ -1823,31 +1838,44 @@ async function startBot(config) {
 
     // 断线监听
     if (onDisconnectHandler) networkEvents.off('disconnect', onDisconnectHandler);
-    let gatewayOfflineTimer = null;
     onDisconnectHandler = () => {
         if (!loginReady) return;
         loginReady = false;
         log('系统', '连接断开，暂停自动化任务，等待重连...');
-        // 网关模式下 worker 不会自己退出，光靠「暂停任务」界面会一直显示运行中。
-        // 给 60 秒宽限：这期间网关自己重连成功就当无事发生，超过就上报让主进程停号并按阶梯重登。
-        if (process.env.FARM_NETWORK_MODE === 'gateway') {
-            if (gatewayOfflineTimer) clearTimeout(gatewayOfflineTimer);
-            gatewayOfflineTimer = setTimeout(() => {
-                sendToMaster({ type: 'ws_reconnect_failed', reason: 'gateway_disconnect_60s' });
-            }, 60000);
-            if (typeof gatewayOfflineTimer.unref === 'function') gatewayOfflineTimer.unref();
-        }
     };
     networkEvents.on('disconnect', onDisconnectHandler);
+
+    if (process.env.FARM_SESSION_SOCKET) {
+        process.once('disconnect', () => stopBot(true).catch(() => exitWorker(0)));
+    }
 
     // 登录成功回调
     const onReady = async () => {
         loginReady = true;
-        if (gatewayOfflineTimer) {
-            clearTimeout(gatewayOfflineTimer);
-            gatewayOfflineTimer = null;
-        }
         if (!accountRunStartedAt) accountRunStartedAt = Date.now();
+
+        // 会话宿主模式：附着到宿主已有会话时，只恢复业务循环并接管所有权，
+        // 不重跑一次性登录启动序列（邀请码/礼包/领奖等），避免重复发包与重复领奖。
+        if (hostedSessionAttached) {
+            startFarmCheckLoop({ externalScheduler: true });
+            startFriendCheckLoop({ externalScheduler: true });
+            if (unifiedSchedulerRunning) {
+                resetUnifiedSchedule();
+                scheduleUnifiedNextTick();
+            } else {
+                startUnifiedScheduler();
+            }
+            initTaskSystem();
+            startDailyRoutineTimer();
+            startStarActivityClaimTimer();
+            startMugeAutomationTimer();
+            startRanchAutomationTimer();
+            startMysteryShopAutoBuyTimer();
+            startPetAutoFeedTimer();
+            try { await activateHostedSession(); } catch { /* ignore */ }
+            syncStatus();
+            return;
+        }
 
         // 出售收益监听
         if (onSellGain) networkEvents.off('sell', onSellGain);
@@ -1994,7 +2022,7 @@ async function startBot(config) {
     workerScheduler.setIntervalTask('status_sync', resourcePolicy.statusSyncIntervalMs, syncStatus, { preventOverlap: true });
 }
 
-async function stopBot() {
+async function stopBot(detach = false) {
     if (!isRunning) return exitWorker(0);
     saveStats();
     // 牧场全期统计同步落盘（防抖延迟可能未触发），与农场统计一并保存
@@ -2056,11 +2084,16 @@ async function stopBot() {
     cleanupTaskSystem();
     workerScheduler.clearAll();
     resourceMonitor.dispose();
-    stopNetwork('账号停止');
+    if (detach) {
+        // 后端被替换：只解绑会话所有权，真实游戏连接留在 session-host，不断线。
+        try { detachHostedSession(); } catch { /* ignore */ }
+    } else {
+        stopNetwork('账号停止');
+        const ws = getWs();
+        if (ws) ws.close();
+    }
 
-    const ws = getWs();
-    if (ws) ws.close();
-
+    hostedSessionAttached = false;
     exitWorker(0);
 }
 
@@ -2099,6 +2132,7 @@ const MANUAL_WRITE_METHODS = new Set([
     'claimSeasonPassportRewards', 'claimSolarTermsReward',
     'claimQingmeiSeeds', 'brewAndSellQingmeiWine',
     'claimIllustratedRewards', 'operateMilkTea', 'operatePetDiary', 'operateMugeActivity',
+    'operateSweetPotato',
     'ranchConnect', 'ranchDisconnect', 'ranchAction'
 ]);
 
@@ -2596,6 +2630,11 @@ async function handleApiCallInScene(msg) {
                 result = await getMugeActivity();
                 break;
             }
+            case 'getSweetPotatoActivity': {
+                const { getSweetPotatoActivity } = require('../services/sweet-potato');
+                result = await getSweetPotatoActivity();
+                break;
+            }
             case 'operateMilkTea':
             case 'milkTeaRecords':
             case 'operateWishSign':
@@ -2607,6 +2646,11 @@ async function handleApiCallInScene(msg) {
             case 'operateMugeActivity': {
                 const { operateMugeActivity } = require('../services/muge-activity');
                 result = await operateMugeActivity(...args);
+                break;
+            }
+            case 'operateSweetPotato': {
+                const { operateSweetPotato } = require('../services/sweet-potato');
+                result = await operateSweetPotato(...args);
                 break;
             }
             case 'getPetDiaryActivity': {

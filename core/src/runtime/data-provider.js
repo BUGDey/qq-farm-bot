@@ -298,6 +298,8 @@ function createDataProvider(deps) {
         milkTeaRecords: (ref, kind, params) => callWorkerApi(resolveAccountId(ref), 'milkTeaRecords', kind, params || {}),
         getMugeActivity: ref => callWorkerApi(resolveAccountId(ref), 'getMugeActivity'),
         operateMugeActivity: (ref, action, params) => callWorkerApi(resolveAccountId(ref), 'operateMugeActivity', action, params || {}),
+        getSweetPotatoActivity: ref => callWorkerApi(resolveAccountId(ref), 'getSweetPotatoActivity'),
+        operateSweetPotato: (ref, action, params) => callWorkerApi(resolveAccountId(ref), 'operateSweetPotato', action, params || {}),
         getPetDiaryActivity: (ref) => callWorkerApi(resolveAccountId(ref), 'getPetDiaryActivity'),
         getPetDiary: (ref) => callWorkerApi(resolveAccountId(ref), 'getPetDiary'),
         operatePetDiary: (ref, action, params) => callWorkerApi(resolveAccountId(ref), 'operatePetDiary', action, params || {}),

@@ -1,0 +1,91 @@
+{
+  "source": "1112386029_3_9ce565142522183a3c24f5ae0a6b35b5",
+  "note": "Official URLs resolved from local plant bundle; flower names additionally verified in RanchConfig MCItemInfo. Red sweet potato name supplied by user; no cultivation parameters inferred. Official native payloads are WebP and losslessly decoded to PNG for host assets.",
+  "configUrls": [
+    "https://cdn-resource.nqf.qq.com/release/remote/delayRes/import/18/189bb224-52ef-4ba3-a420-efa64dccf0b2.b4681.json",
+    "https://cdn-resource.nqf.qq.com/release/remote/delayRes/import/b1/b1381dfd-bddf-40f3-91b9-35ebc6f31b37.4d760.json"
+  ],
+  "items": [
+    {
+      "id": 20307,
+      "name": "红薯种子",
+      "file": "20307.png",
+      "assetPath": "model/v4/Crop_307_Seed",
+      "url": "https://cdn-resource.nqf.qq.com/release/remote/plant/native/2c/2c3daa54-821a-478f-b263-79b315ace7f3.b0e68.png",
+      "sourceSha256": "9580b0380dc1fd3e5b50d98da06e385de98f13516f3991560e7fa159a8ba3c1f",
+      "sha256": "3fdafe142a0827931bd7aeab2fcacb0d1f899c2705085f93793797267021e258"
+    },
+    {
+      "id": 40307,
+      "name": "红薯",
+      "file": "40307.png",
+      "assetPath": "model/v4/Crop_307_Seed",
+      "url": "https://cdn-resource.nqf.qq.com/release/remote/plant/native/2c/2c3daa54-821a-478f-b263-79b315ace7f3.b0e68.png",
+      "sourceSha256": "9580b0380dc1fd3e5b50d98da06e385de98f13516f3991560e7fa159a8ba3c1f",
+      "sha256": "3fdafe142a0827931bd7aeab2fcacb0d1f899c2705085f93793797267021e258"
+    },
+    {
+      "id": 1040307,
+      "name": "黄金·红薯",
+      "file": "1040307.png",
+      "assetPath": "model/v4/gold/Crop_307_Seed",
+      "url": "https://cdn-resource.nqf.qq.com/release/remote/plant/native/19/19de2815-ab4e-459b-bc60-b228c36de0f9.8fa8f.png",
+      "sourceSha256": "e119b97a5ef9399a754476498b049bf3c039385e4a25c0a5e2b950e65a6dc2b7",
+      "sha256": "68c8819cc3e149a6d221c78a8a9c4e482e01321e91f517843e27db6bb1111d39"
+    },
+    {
+      "id": 26038,
+      "name": "款冬花种子",
+      "file": "26038.png",
+      "assetPath": "model/v4/Crop_6038_Seed",
+      "url": "https://cdn-resource.nqf.qq.com/release/remote/plant/native/3f/3f5a4ab0-a94f-425a-8a1d-6b0525166089.8f679.png",
+      "sourceSha256": "5ea12d657bed9a342650b39d01c64fea38ec1057a94585caf36ba8fc548282de",
+      "sha256": "84921bf46309903a5769761db6b4e2a1ae9435fa8f7bf5c56fd58efcbf3072d4"
+    },
+    {
+      "id": 46038,
+      "name": "款冬花",
+      "file": "46038.png",
+      "assetPath": "model/v4/Crop_6038_Seed",
+      "url": "https://cdn-resource.nqf.qq.com/release/remote/plant/native/3f/3f5a4ab0-a94f-425a-8a1d-6b0525166089.8f679.png",
+      "sourceSha256": "5ea12d657bed9a342650b39d01c64fea38ec1057a94585caf36ba8fc548282de",
+      "sha256": "84921bf46309903a5769761db6b4e2a1ae9435fa8f7bf5c56fd58efcbf3072d4"
+    },
+    {
+      "id": 1046038,
+      "name": "黄金·款冬花",
+      "file": "1046038.png",
+      "assetPath": "model/v4/gold/Crop_6038_Seed",
+      "url": "https://cdn-resource.nqf.qq.com/release/remote/plant/native/07/0768b9b0-df40-4404-8fb2-d58c23634411.890f3.png",
+      "sourceSha256": "18c487dd62b0d9f4357f8a86430c9fbe6fa733f8059be70367718e0db4e4f170",
+      "sha256": "04f3031a31fcd6c1033906717876e4906fb1ee90f401c742d91a369503479b45"
+    },
+    {
+      "id": 26084,
+      "name": "山茶花种子",
+      "file": "26084.png",
+      "assetPath": "model/v4/Crop_6084_Seed",
+      "url": "https://cdn-resource.nqf.qq.com/release/remote/plant/native/d8/d8dffde1-a71a-4c9e-8dd4-e791810348bc.2a4c0.png",
+      "sourceSha256": "8338326682a80908a2ac6605cd68d1f7c4f615129a82714c01e20bb9792d6dad",
+      "sha256": "4c17fec5be25c20be7b1d8f1fef6bce70b958fa70bc1a3962256cea32b1cd208"
+    },
+    {
+      "id": 46084,
+      "name": "山茶花",
+      "file": "46084.png",
+      "assetPath": "model/v4/Crop_6084_Seed",
+      "url": "https://cdn-resource.nqf.qq.com/release/remote/plant/native/d8/d8dffde1-a71a-4c9e-8dd4-e791810348bc.2a4c0.png",
+      "sourceSha256": "8338326682a80908a2ac6605cd68d1f7c4f615129a82714c01e20bb9792d6dad",
+      "sha256": "4c17fec5be25c20be7b1d8f1fef6bce70b958fa70bc1a3962256cea32b1cd208"
+    },
+    {
+      "id": 1046084,
+      "name": "黄金·山茶花",
+      "file": "1046084.png",
+      "assetPath": "model/v4/gold/Crop_6084_Seed",
+      "url": "https://cdn-resource.nqf.qq.com/release/remote/plant/native/a2/a204caa5-eb0d-4f93-a044-4fd0a52d88ff.091ee.png",
+      "sourceSha256": "2f1a0640892248962a1bda52c7a7f72a851235b07d6fe6dd28700c39dad64721",
+      "sha256": "de452c16558ce3e9961314e108dc1aa3f9b6fba786169fb27a691db46f8104ae"
+    }
+  ]
+}

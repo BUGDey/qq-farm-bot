@@ -38,3 +38,10 @@ export function isWithinActivityWindowMs(window: { startMs: number, endMs: numbe
 
 export const MILK_TEA_ACTIVITY_WINDOW = { startMs: 1792029600000, endMs: 1794844799000, updatedMs: 1792029600000 }
 export const MILK_TEA_BUSINESS_WINDOW = { ...MILK_TEA_ACTIVITY_WINDOW, endMs: 1794671998000 }
+
+// 以薯换福。与成品及后端活动时间窗保持一致。
+export const SWEET_POTATO_ACTIVITY_WINDOW = {
+  startMs: 1795572000 * 1000,
+  endMs: 1796832000 * 1000 - 1,
+  updatedMs: Date.parse('2026-11-25T00:00:00+08:00'),
+}

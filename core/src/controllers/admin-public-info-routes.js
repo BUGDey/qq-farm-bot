@@ -3,6 +3,7 @@ const fetch = require("node-fetch");
 const { version } = require("../../package.json");
 const { getRuntimeConfig } = require("../config/config");
 const { getSchedulerRegistrySnapshot } = require("../services/scheduler");
+const { getServiceSummary } = require("../session/ipc");
 
 const CHANGELOG_URL = "https://gitee.com/xlzcandy/qq-classic-farm-update-log/raw/master/README.md";
 const SCHEDULER_UNSUPPORTED_MESSAGE = "DataProvider does not support scheduler status";
@@ -22,9 +23,17 @@ function registerAdminPublicInfoRoutes({
     });
   });
 
-  app.get("/api/game-version", (req, res) => {
+  app.get("/api/game-version", async (req, res) => {
     const runtimeConfig = getRuntimeConfig();
-    res.json({ ok: true, clientVersion: runtimeConfig.clientVersion });
+    let serviceSummary = { backendInstanceId: process.env.FARM_BACKEND_INSTANCE_ID || "", backendReleaseId: process.env.FARM_RELEASE_ID || "dev", hostRunning: false };
+    try { serviceSummary = await getServiceSummary(); } catch { /* 宿主不可用时使用默认值 */ }
+    res.json({
+      ok: true,
+      clientVersion: runtimeConfig.clientVersion,
+      wxClientVersion: runtimeConfig.wxClientVersion || "",
+      botVersion: version,
+      serviceSummary,
+    });
   });
 
   app.get("/api/changelog", async (req, res) => {

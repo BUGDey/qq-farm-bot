@@ -70,10 +70,10 @@ function seedItems(pool, count) {
   pool.upsertInviteItems(items);
 }
 
-test('每批最多 2 条、账号轮换用，用完进 24 小时冷却', async (t) => {
+test('每批最多 5 条、微信账号轮换使用，并累计本周期进度', async (t) => {
   const ctx = loadModules();
   t.after(() => ctx.restore());
-  seedItems(ctx.pool, 5);
+  seedItems(ctx.pool, 12);
   const base = Date.now();
   const calls = [];
   const result = await ctx.autoRead.maybeRunDailyAutoRead({
@@ -87,55 +87,52 @@ test('每批最多 2 条、账号轮换用，用完进 24 小时冷却', async (
   });
 
   assert.equal(result.ok, true);
-  assert.equal(result.read, 5);
-  assert.equal(calls.length, 3);
+  assert.equal(result.read, 12);
+  assert.equal(calls.length, 3, '12 条 / 每批 5 条 → 3 批');
   for (const call of calls) {
     assert.equal(call.method, 'fetchSharerLevels');
-    assert.ok(call.size <= 2, `每批最多 2 条，实际 ${call.size}`);
+    assert.ok(call.size <= 5, `每批最多 5 条，实际 ${call.size}`);
     assert.notEqual(call.accountId, '4', 'QQ 账号不参与');
   }
-  // 每次换一个账号：3 批用掉 3 个微信账号
-  assert.equal(new Set(calls.map(call => call.accountId)).size, 3);
+  assert.equal(new Set(calls.map(call => call.accountId)).size, 3, '三批分别换不同账号');
+  assert.equal(result.cycleRead, 12);
+  assert.equal(result.cycleTarget, 400);
+  assert.equal(ctx.autoRead.CYCLE_MS, 48 * 60 * 60 * 1000);
   const state = ctx.pool.getAutoReadState();
+  assert.equal(state.readInCycle, 12);
   assert.equal(Object.keys(state.accounts).length, 3);
-  for (const item of Object.values(state.accounts))
-    assert.equal(item.lastRunAt, base);
-  // 假 worker 不写等级，所以条目仍然是待读
-  assert.equal(result.remaining, 5);
+  assert.equal(result.remaining, 12, '假 worker 不写等级，条目仍是待读');
 });
 
-test('所有账号都在 24 小时冷却中时跳过，冷却结束后开新一轮', async (t) => {
+test('本周期 400 条读完后跳过，48 小时后自动开新周期', async (t) => {
   const ctx = loadModules();
   t.after(() => ctx.restore());
-  // 6 条 → 3 批，正好把 3 个微信账号都用掉
-  seedItems(ctx.pool, 6);
+  seedItems(ctx.pool, 2);
   const base = Date.now();
   const ok = async (accountId, method, payload) => ({ total: payload.length, ok: payload.length, failed: 0 });
 
-  const first = await ctx.autoRead.maybeRunDailyAutoRead({
-    accounts, now: () => base, sleep: async () => {}, callWorkerApi: ok,
-  });
-  assert.equal(first.ok, true);
+  // 伪造「本周期已读满 400 条」
+  ctx.pool.markAutoReadRun({ cycleStartedAt: base, readInCycle: 400, now: base - 10 * 60 * 1000 });
 
-  const cooling = await ctx.autoRead.maybeRunDailyAutoRead({
+  const full = await ctx.autoRead.maybeRunDailyAutoRead({
     accounts,
-    now: () => base + 5 * 60 * 1000,
+    now: () => base,
     sleep: async () => {},
     callWorkerApi: async () => { throw new Error('不应该被调用'); },
   });
-  assert.equal(cooling.skipped, true);
-  assert.match(String(cooling.reason), /24 小时冷却/);
-  assert.ok(cooling.nextEligibleAt >= base + 24 * 60 * 60 * 1000);
+  assert.equal(full.skipped, true);
+  assert.match(String(full.reason), /400 条已读完/);
+  assert.equal(full.nextCycleAt, base + ctx.autoRead.CYCLE_MS);
 
-  seedItems(ctx.pool, 1);
-  const nextRound = await ctx.autoRead.maybeRunDailyAutoRead({
+  const nextCycle = await ctx.autoRead.maybeRunDailyAutoRead({
     accounts,
-    now: () => base + 25 * 60 * 60 * 1000,
+    now: () => base + ctx.autoRead.CYCLE_MS + 60 * 1000,
     sleep: async () => {},
     callWorkerApi: ok,
   });
-  assert.equal(nextRound.ok, true);
-  assert.ok(nextRound.read >= 1);
+  assert.equal(nextCycle.ok, true);
+  assert.ok(nextCycle.read >= 1);
+  assert.equal(nextCycle.cycleRead, nextCycle.read, '新周期从 0 开始累计');
 });
 
 test('账号不可用时换号，都不可用就跳过这一轮', async (t) => {
@@ -169,7 +166,7 @@ test('账号不可用时换号，都不可用就跳过这一轮', async (t) => {
   assert.match(String(second.reason), /账号都不可用/);
 });
 
-test('getAutoReadStatus 汇报待读条数与每个账号的冷却剩余', async (t) => {
+test('getAutoReadStatus 汇报待读条数、周期进度与账号使用时间', async (t) => {
   const ctx = loadModules();
   t.after(() => ctx.restore());
   seedItems(ctx.pool, 2);
@@ -179,6 +176,9 @@ test('getAutoReadStatus 汇报待读条数与每个账号的冷却剩余', async
   assert.equal(before.running, false);
   assert.equal(before.missing, 2);
   assert.deepEqual(before.accounts, []);
+  assert.equal(before.cycleRead, 0);
+  assert.equal(before.cycleTarget, 400);
+  assert.equal(before.cycleMs, 48 * 60 * 60 * 1000);
 
   await ctx.autoRead.maybeRunDailyAutoRead({
     accounts,
@@ -190,10 +190,14 @@ test('getAutoReadStatus 汇报待读条数与每个账号的冷却剩余', async
   const after = ctx.autoRead.getAutoReadStatus(base + 60 * 1000);
   assert.equal(after.running, false);
   assert.equal(after.missing, 2);
+  assert.equal(after.cycleRead, 2);
   assert.ok(after.accounts.length >= 1);
-  for (const entry of after.accounts)
-    assert.ok(entry.remainingMs > 0 && entry.remainingMs <= after.cooldownMs);
-  assert.ok(after.nextEligibleAt > base);
+  for (const entry of after.accounts) {
+    assert.deepEqual(Object.keys(entry).sort(), ['accountId', 'lastRunAt']);
+    assert.equal(entry.lastRunAt, base);
+  }
+  assert.ok(after.nextCycleAt > base);
+  assert.ok(after.cycleRemainingMs > 0 && after.cycleRemainingMs <= after.cycleMs);
 });
 
 test('号池资料齐全时跳过', async (t) => {
@@ -224,4 +228,26 @@ test('距上一条不足 2 分钟时先跳过（少量多次但不刷）', async
   });
   assert.equal(result.skipped, true);
   assert.match(String(result.reason), /不足 2 分钟/);
+});
+
+test('读取失败的错误会同步进号池条目', async (t) => {
+  const ctx = loadModules();
+  t.after(() => ctx.restore());
+  seedItems(ctx.pool, 1);
+  const uid = ctx.pool.getItemsMissingProfile(10)[0].uid;
+
+  ctx.pool.markProfileError(uid, '拜访关闭（1002007）：对方未开放拜访', 'read');
+  const readItem = ctx.pool.getPoolSnapshot().entries.find(e => e.uid === uid);
+  assert.match(String(readItem.lastReadError), /1002007/);
+  assert.equal(readItem.readFailCount, 1);
+
+  ctx.pool.markProfileError(uid, '分享链接失效：链接已过期', 'apply');
+  const applyItem = ctx.pool.getPoolSnapshot().entries.find(e => e.uid === uid);
+  assert.match(String(applyItem.lastApplyError), /链接已过期/);
+  assert.equal(applyItem.applyFailCount, 1);
+
+  // 读取成功后清掉上一次的读取错误
+  ctx.pool.updateItemProfile(uid, { level: 30, levelFetchedAt: Date.now() });
+  const fixed = ctx.pool.getPoolSnapshot().entries.find(e => e.uid === uid);
+  assert.ok(!fixed.lastReadError, '成功读取后应清除读取错误');
 });

@@ -1,0 +1,325 @@
+'use strict';
+
+const { randomUUID } = require('node:crypto');
+const fs = require('node:fs');
+const net = require('node:net');
+const path = require('node:path');
+const process = require('node:process');
+const { Worker } = require('node:worker_threads');
+const { getContract } = require('./contract');
+const { getRuntimePaths } = require('./runtime-paths');
+const { wireError } = require('./ipc');
+
+const {
+    acquireExclusiveLock,
+    encodeFrame,
+    FrameDecoder,
+    readLockMetadata,
+    SESSION_IPC_VERSION,
+} = getContract();
+
+const paths = getRuntimePaths();
+const hostInstanceId = randomUUID();
+const releaseId = process.env.FARM_RELEASE_ID || 'dev';
+const sessions = new Map();
+const peers = new Set();
+
+function send(peer, frame) {
+    if (!peer.socket.destroyed) peer.socket.write(encodeFrame(frame));
+}
+
+class GatewaySession {
+    constructor(accountKey, accountId, platform) {
+        this.sessionId = randomUUID();
+        this.accountKey = accountKey;
+        this.accountId = accountId;
+        this.platform = platform;
+        this.owner = undefined;
+        this.opening = undefined;
+        this.epoch = 0;
+        this.seq = 0;
+        this.pending = new Map();
+        this.lifecycle = 'CONNECTING';
+        this.businessState = 'DETACHED';
+        this.onlineAt = 0;
+        this.heartbeatReplies = 0;
+
+        const source = __filename.endsWith('.ts');
+        this.worker = new Worker(path.join(__dirname, source ? 'gateway-worker.ts' : 'gateway-worker.js'), {
+            env: {
+                ...process.env,
+                FARM_GATEWAY_WORKER: '1',
+                FARM_ACCOUNT_ID: accountId,
+                FARM_DATA_DIR: paths.hostDataDir,
+            },
+            ...(source ? { execArgv: ['--require', 'tsx/cjs'] } : {}),
+        });
+        this.worker.on('message', message => this._receive(message));
+        this.worker.once('error', err => this._finish(err));
+        this.worker.once('exit', code => this._finish(new Error(`网关工作进程已退出 (${code})`)));
+    }
+
+    summary() {
+        return {
+            sessionId: this.sessionId,
+            accountId: this.accountId,
+            accountKey: this.accountKey,
+            platform: this.platform,
+            lifecycle: this.lifecycle,
+            businessState: this.businessState,
+            onlineAt: this.onlineAt,
+            attachedBackendId: (this.owner && this.owner.instanceId) || '',
+            heartbeatReplies: this.heartbeatReplies,
+        };
+    }
+
+    bind(peer) {
+        if (this.owner || peer.session) throw new Error('会话仍由另一个连接持有');
+        this.owner = peer;
+        peer.session = this;
+        this.businessState = 'ATTACHING';
+        this.worker.postMessage({ op: 'bind', epoch: ++this.epoch });
+    }
+
+    unbind(peer) {
+        if (this.owner !== peer) return;
+        this.owner = undefined;
+        peer.session = undefined;
+        peer.jobs.clear();
+        this.businessState = 'DETACHED';
+        this.worker.postMessage({ op: 'unbind', epoch: ++this.epoch });
+    }
+
+    call(op, params, peer, requestId) {
+        const id = ++this.seq;
+        return new Promise((resolve, reject) => {
+            this.pending.set(id, { resolve, reject, peer, requestId });
+            if (peer && requestId) peer.jobs.set(requestId, id);
+            this.worker.postMessage({ id, op, params, epoch: this.epoch });
+        });
+    }
+
+    decision(peer, frame) {
+        const id = peer.jobs.get(frame.id);
+        if (this.owner === peer && id !== undefined) {
+            this.worker.postMessage({
+                op: frame.kind,
+                id,
+                epoch: this.epoch,
+                ok: frame.ok,
+                error: frame.error,
+            });
+        }
+    }
+
+    _receive(message) {
+        if (message.event) {
+            if (message.event === 'telemetry' && message.data) {
+                this.heartbeatReplies = message.data.heartbeatReplies || 0;
+            }
+            if (message.event === 'online') {
+                this.lifecycle = 'ONLINE';
+                this.onlineAt = Date.now();
+            }
+            if (this.owner) {
+                try { send(this.owner, { kind: 'event', event: message.event, data: message.data }); }
+                catch { this.owner.socket.destroy(); }
+            }
+            if (message.event === 'disconnected') {
+                this._stop((message.data && message.data.reason) || '游戏连接结束', false);
+            }
+            return;
+        }
+        const job = this.pending.get(message.id);
+        if (!job) return;
+        if (message.prepare) {
+            if (job.peer && job.peer === this.owner) {
+                send(job.peer, { kind: 'prepare', id: job.requestId });
+            }
+            return;
+        }
+        this.pending.delete(message.id);
+        if (job.requestId && job.peer) job.peer.jobs.delete(job.requestId);
+        if (message.ok) job.resolve(message.result);
+        else job.reject(Object.assign(new Error((message.error && message.error.message) || '会话请求失败'), message.error || {}));
+    }
+
+    _finish(error, notify = true) {
+        if (this.lifecycle === 'CLOSED') return;
+        this.lifecycle = 'CLOSED';
+        if (sessions.get(this.accountId) === this) sessions.delete(this.accountId);
+        if (this.owner) {
+            if (notify && !this.owner.socket.destroyed) {
+                send(this.owner, { kind: 'event', event: 'disconnected', data: { source: 'host_worker_exit', reason: error.message } });
+            }
+            this.owner.session = undefined;
+            this.owner.jobs.clear();
+            this.owner = undefined;
+        }
+        for (const job of this.pending.values()) job.reject(error);
+        this.pending.clear();
+    }
+
+    async _stop(reason, notify = true) {
+        this._finish(new Error(reason), notify);
+        try { await this.worker.terminate(); } catch { /* ignore */ }
+    }
+}
+
+function hostInfo() {
+    return {
+        ready: true,
+        hostInstanceId,
+        releaseId,
+        ipcVersion: SESSION_IPC_VERSION,
+        pid: process.pid,
+        sessionCount: sessions.size,
+    };
+}
+
+async function dispatch(peer, frame) {
+    const { op, params = {} } = frame;
+    if (op === 'hello') {
+        if (peer.role || params.ipcVersion !== SESSION_IPC_VERSION || !['backend', 'control'].includes(params.role)) {
+            throw new Error('不兼容的会话 IPC 握手');
+        }
+        if (params.role === 'backend') {
+            const writer = readLockMetadata(path.join(paths.runtimeDir, 'backend-writer.lock'));
+            if (!writer || writer.instanceId !== params.instanceId) throw new Error('后端实例未持有运行锁');
+        }
+        peer.role = params.role;
+        peer.instanceId = params.instanceId;
+        return hostInfo();
+    }
+    if (!peer.role) throw new Error('需要先完成会话 IPC 握手');
+    if (op === 'status') return hostInfo();
+    if (op === 'listSessions') {
+        return { sessions: Array.from(sessions.values(), session => session.summary()) };
+    }
+    if (peer.role !== 'backend') throw new Error('此操作需要后端连接');
+    const session = sessions.get(String(params.accountId));
+    if (op === 'openSession') {
+        if (session || peer.session) throw new Error('账号已有会话');
+        if (!params.accountId || !params.accountKey || !(params.config && params.config.code)) {
+            throw new Error('缺少账号标识或登录凭据');
+        }
+        const fresh = new GatewaySession(params.accountKey, String(params.accountId), (params.config && params.config.platform) || 'qq');
+        sessions.set(fresh.accountId, fresh);
+        fresh.bind(peer);
+        try {
+            fresh.opening = fresh.call('open', params.config);
+            const snapshot = await fresh.opening;
+            return { session: fresh.summary(), snapshot };
+        } catch (err) {
+            await fresh._stop('登录未完成');
+            throw err;
+        } finally {
+            fresh.opening = undefined;
+        }
+    }
+    if (op === 'attachSession') {
+        if (!session || session.accountKey !== params.accountKey || session.sessionId !== params.sessionId) {
+            throw new Error('已在线会话不匹配');
+        }
+        if (session.owner && session.owner.instanceId !== peer.instanceId) {
+            const previousOwner = session.owner;
+            session.unbind(previousOwner);
+            previousOwner.socket.destroy();
+        }
+        session.bind(peer);
+        try {
+            if (session.opening) await session.opening;
+            if (session.owner !== peer) throw new Error('会话连接已经释放');
+            const snapshot = await session.call('resume', {});
+            return { session: session.summary(), snapshot };
+        } catch (error) {
+            session.unbind(peer);
+            throw error;
+        }
+    }
+    if (op === 'stopAccount') {
+        if (session && session.accountKey === params.accountKey && (!session.owner || session.owner.instanceId === peer.instanceId)) {
+            await session._stop('账号已停止');
+        }
+        return {};
+    }
+    const active = peer.session;
+    if (!active || active.owner !== peer) throw new Error('后端已释放此会话');
+    switch (op) {
+        case 'request': return active.call('request', params, peer, frame.id);
+        case 'activate':
+            active.businessState = 'ACTIVE';
+            return {};
+        case 'detach':
+            active.unbind(peer);
+            return {};
+        case 'close':
+            await active._stop('账号已停止');
+            return {};
+        default: throw new Error(`未知的会话操作: ${op}`);
+    }
+}
+
+async function main() {
+    const lock = acquireExclusiveLock(path.join(paths.runtimeDir, 'session-host.lock'), {
+        role: 'host', instanceId: hostInstanceId, releaseId, nonce: randomUUID(),
+    });
+    process.once('exit', () => lock.release());
+    const endpoint = paths.sessionSocketEndpoint;
+    if (process.platform !== 'win32') {
+        fs.mkdirSync(path.dirname(endpoint), { recursive: true, mode: 0o700 });
+        if (fs.existsSync(endpoint)) {
+            if (!fs.lstatSync(endpoint).isSocket()) throw new Error('IPC 路径不是套接字');
+            const active = await new Promise((resolve, reject) => {
+                const probe = net.createConnection(endpoint);
+                probe.once('connect', () => { probe.destroy(); resolve(true); });
+                probe.once('error', e => {
+                    if (e.code === 'ECONNREFUSED' || e.code === 'ENOENT') resolve(false);
+                    else reject(e);
+                });
+            });
+            if (active) throw new Error('IPC 套接字已在使用');
+            if (fs.existsSync(endpoint)) fs.unlinkSync(endpoint);
+        }
+    }
+    const server = net.createServer(socket => {
+        const peer = { socket, jobs: new Map() };
+        peers.add(peer);
+        const decoder = new FrameDecoder(frame => {
+            if (frame && (frame.kind === 'cancel' || frame.kind === 'decision')) {
+                if (peer.session) peer.session.decision(peer, frame);
+                return;
+            }
+            if (!frame || frame.kind !== 'req' || typeof frame.id !== 'string') {
+                socket.destroy();
+                return;
+            }
+            dispatch(peer, frame)
+                .then(result => send(peer, { kind: 'res', id: frame.id, ok: true, result }))
+                .catch(err => send(peer, { kind: 'res', id: frame.id, ok: false, error: wireError(err) }));
+        }, () => socket.destroy());
+        socket.on('data', chunk => decoder.push(chunk));
+        socket.on('error', () => socket.destroy());
+        socket.once('close', () => {
+            if (peer.session) peer.session.unbind(peer);
+            peers.delete(peer);
+        });
+    });
+    server.listen(endpoint, () => {
+        if (process.platform !== 'win32') fs.chmodSync(endpoint, 0o600);
+    });
+    const shutdown = async () => {
+        server.close();
+        for (const peer of peers) peer.socket.destroy();
+        await Promise.all(Array.from(sessions.values(), session => session._stop('会话宿主已停止')));
+        lock.release();
+    };
+    process.once('SIGTERM', shutdown);
+    process.once('SIGINT', shutdown);
+}
+
+if (require.main === module) {
+    main().catch(err => { console.error('[session-host]', err.message); process.exitCode = 1; });
+}
+
+module.exports = { hostInfo, main };
