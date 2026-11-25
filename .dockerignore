@@ -24,3 +24,6 @@ coverage
 .nyc_output
 *.tsbuildinfo
 **/node_modules
+# Live sockets, lock files and immutable releases must never enter images.
+**/runtime
+**/releases

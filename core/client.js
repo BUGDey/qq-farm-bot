@@ -56,6 +56,7 @@ async function bootstrap() {
             {
                 role: 'backend',
                 instanceId,
+                nonce: randomUUID(),
                 pid: process.pid,
                 releaseId: process.env.FARM_RELEASE_ID || 'dev',
             },

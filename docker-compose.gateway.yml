@@ -1,0 +1,49 @@
+# Menu 3 only: docker compose -f docker-compose.yml -f docker-compose.gateway.yml ...
+services:
+  qq-farm-bot:
+    # Writer lock liveness checks must see the real host/backend PIDs.
+    pid: "service:session-host"
+    depends_on:
+      session-host:
+        condition: service_healthy
+    volumes:
+      - qq-farm-runtime:/app/core/runtime
+    environment:
+      FARM_RUNTIME_DIR: /app/core/runtime
+      FARM_SESSION_SOCKET: /app/core/runtime/session-host.sock
+    stop_grace_period: 45s
+
+  session-host:
+    # Pin separately: updating qq-farm-bot:latest must never replace this image.
+    # tools/docker-gateway.sh tags it on first creation only.
+    image: qq-farm-session-host:gateway
+    container_name: qq-farm-session-host
+    restart: unless-stopped
+    working_dir: /app/core
+    command: ["node", "src/session/host.js"]
+    volumes:
+      - qq-farm-runtime:/app/core/runtime
+      - ./data:/app/core/data
+    environment:
+      TZ: Asia/Shanghai
+      NODE_ENV: production
+      FARM_DATA_DIR: /app/core/data
+      FARM_HOST_DATA_DIR: /app/core/data/session-host
+      FARM_RUNTIME_DIR: /app/core/runtime
+      FARM_SESSION_SOCKET: /app/core/runtime/session-host.sock
+    healthcheck:
+      test: ["CMD", "node", "src/session/check-host.js"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+      start_period: 10s
+    stop_grace_period: 45s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+volumes:
+  qq-farm-runtime:
+    name: qq-farm-runtime

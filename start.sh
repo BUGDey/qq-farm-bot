@@ -6,6 +6,8 @@
 #   ./start.sh              # 交互菜单（默认版 / QQ 登录版）
 #   ./start.sh 1            # 默认版：仅农场服务
 #   ./start.sh 2            # QQ 登录版：额外启动 NapCat，支持面板内 QQ 扫码登录
+#   ./start.sh 3            # Docker 自动网关模式（更新保留游戏连接）
+#   ./start.sh 4            # 找回管理员密码
 #   ./start.sh dev          # 本地开发模式（pnpm dev，前台运行）
 #
 #   ./start.sh stop         # 停止服务
@@ -479,6 +481,10 @@ deploy_docker() {
   DEPLOY_MODE=docker
   detect_docker || { err "未检测到可用的 Docker，请改用: $0 1"; exit 1; }
   prepare_env
+  if [ -f "${APP_DIR}/data/.docker-gateway-mode" ]; then
+    run_gateway_command stop
+    rm -f "${APP_DIR}/data/.docker-gateway-mode"
+  fi
 
   if [ "$with_napcat" = "true" ]; then
     enable_napcat || return 1
@@ -629,6 +635,10 @@ start_by_nohup() {
 
 deploy_node() {
   DEPLOY_MODE=node
+  if [ -f "${APP_DIR}/data/.docker-gateway-mode" ]; then
+    run_gateway_command stop
+    rm -f "${APP_DIR}/data/.docker-gateway-mode"
+  fi
   check_node
   prepare_env
   install_pnpm
@@ -718,6 +728,9 @@ compose_running() {
 }
 
 cmd_stop() {
+  if [ -f "${APP_DIR}/data/.docker-gateway-mode" ]; then
+    run_gateway_command stop; return
+  fi
   if compose_running; then
     "${DOCKER_COMPOSE[@]}" down
     ok "Docker 服务已停止"
@@ -730,6 +743,9 @@ cmd_stop() {
 }
 
 cmd_restart() {
+  if [ -f "${APP_DIR}/data/.docker-gateway-mode" ]; then
+    run_gateway_command restart; return
+  fi
   if compose_running; then
     "${DOCKER_COMPOSE[@]}" restart
     ok "Docker 服务已重启"
@@ -750,6 +766,9 @@ cmd_restart() {
 }
 
 cmd_logs() {
+  if [ -f "${APP_DIR}/data/.docker-gateway-mode" ]; then
+    run_gateway_command logs; return
+  fi
   if compose_running; then
     "${DOCKER_COMPOSE[@]}" logs -f --tail=200
   elif has_cmd systemctl && systemctl is-active qq-farm-bot >/dev/null 2>&1; then
@@ -762,6 +781,9 @@ cmd_logs() {
 }
 
 cmd_status() {
+  if [ -f "${APP_DIR}/data/.docker-gateway-mode" ]; then
+    run_gateway_command status; return
+  fi
   log "应用目录: ${APP_DIR}"
   if detect_docker 2>/dev/null; then
     "${DOCKER_COMPOSE[@]}" ps 2>/dev/null || true
@@ -807,7 +829,9 @@ cmd_reset_admin() {
 
   # 数据目录判定：Docker 模式挂载 ./data，Node 直跑在 core/data
   local rc=0
-  if [ -f "${APP_DIR}/data/users.json" ] && detect_docker 2>/dev/null; then
+  if [ -f "${APP_DIR}/data/.docker-gateway-mode" ]; then
+    run_gateway_command reset-admin "$password" "$username" || rc=$?
+  elif [ -f "${APP_DIR}/data/users.json" ] && detect_docker 2>/dev/null; then
     log "Docker 模式：在临时容器内执行重置..."
     "${DOCKER_COMPOSE[@]}" run --rm --entrypoint node qq-farm-bot scripts/reset-admin-password.js "$password" "$username" || rc=$?
   else
@@ -838,10 +862,11 @@ show_menu() {
     printf '\n'
     printf "${C_BOLD}QQ 农场智能助手 —— 请选择启动方式${C_OFF}\n"
     printf '\n'
-    printf "  ${C_GREEN}1)${C_OFF} 默认版      仅农场服务（占用少，推荐低配机器）\n"
-    printf "  ${C_GREEN}2)${C_OFF} QQ 登录版    额外启动 NapCat，支持面板内 ${C_BOLD}QQ 扫码登录${C_OFF}\n"
-    printf "  ${C_GREEN}3)${C_OFF} 找回密码    强制重置管理员密码（忘记密码时用）\n"
-    printf "  ${C_GREEN}0)${C_OFF} 退出\n"
+    printf "  ${C_GREEN}1${C_OFF} 默认版      仅农场服务（占用少，推荐低配机器）\n"
+    printf "  ${C_GREEN}2${C_OFF} QQ 登录版    额外启动 NapCat，支持面板内 ${C_BOLD}QQ 扫码登录${C_OFF}\n"
+    printf "  ${C_GREEN}3${C_OFF} Docker自动网关模式 （更新不掉线）\n"
+    printf "  ${C_GREEN}4${C_OFF} 找回密码    强制重置管理员密码（忘记密码时用）\n"
+    printf "  ${C_GREEN}0${C_OFF} 退出\n"
     printf "  ${C_YELLOW}提示：直接回车 = 默认版${C_OFF}\n"
     printf '\n'
     prompt "请输入序号: "
@@ -851,9 +876,10 @@ show_menu() {
     case "$choice" in
       1|default|d) run_default; return ;;
       2|qq|napcat|n) run_with_qq; return ;;
-      3|reset-admin|resetpass) cmd_reset_admin; return ;;
+      3|gateway) run_gateway; return ;;
+      4|reset-admin|resetpass) cmd_reset_admin; return ;;
       0|q|quit) log "已取消"; exit 0 ;;
-      *) warn "无效选择: $choice（请输入 1、2、3 或 0）" ;;
+      *) warn "无效选择: $choice（请输入 1、2、3、4 或 0）" ;;
     esac
   done
   err "连续 3 次输入无效，退出。你也可以直接执行 ./start.sh 1 或 ./start.sh 2"
@@ -890,6 +916,25 @@ run_with_qq() {
   deploy_docker "true"
 }
 
+# Docker 网关模式与原部署分开，运维命令依据本地模式标记选择。
+GATEWAY_MARKER="${APP_DIR}/data/.docker-gateway-mode"
+run_gateway_command() {
+  bash "${APP_DIR}/tools/docker-gateway.sh" "$@"
+}
+run_gateway() {
+  detect_docker || { err "Docker自动网关模式需要 Docker 与 Compose，请先安装后重试。"; return 1; }
+  DEPLOY_MODE=docker
+  prepare_env
+  maybe_migrate_data
+  mkdir -p "${APP_DIR}/data/logs"
+  # 保留已有 NapCat 配置；本模式不要求 QQ 扫码容器。
+  run_gateway_command start
+  touch "$GATEWAY_MARKER"
+  print_admin_credentials "${APP_DIR}/data/users.json"
+  print_summary "false"
+  log "在线更新：./start.sh update（不要先 stop 或 docker compose down）"
+}
+
 # ==================== 入口 ====================
 
 ACTION="${1:-menu}"
@@ -898,7 +943,9 @@ case "$ACTION" in
   menu|"")      show_menu ;;
   1|default)    run_default ;;
   2|qq|napcat)  run_with_qq ;;
-  3|reset-admin|resetpass) cmd_reset_admin ;;
+  3|gateway)    run_gateway ;;
+  4|reset-admin|resetpass) cmd_reset_admin ;;
+  update|gateway-update) run_gateway_command update ;;
   dev)          run_dev ;;
   stop)         cmd_stop ;;
   restart)      cmd_restart ;;
@@ -922,13 +969,15 @@ case "$ACTION" in
 用法: ./start.sh [命令]
 
   菜单/启动
-    (无参数)        交互菜单：1 默认版 / 2 QQ 登录版 / 3 找回密码
+    (无参数)        交互菜单：1 默认版 / 2 QQ 登录版 / 3 Docker自动网关 / 4 找回密码
     1 | default     默认版：仅农场服务（有 Docker 用 Compose，否则 Node 直跑）
     2 | qq          QQ 登录版：额外启动 NapCat，支持面板内 QQ 扫码登录（需要 Docker）
-    3 | reset-admin 强制重置管理员密码：生成随机密码写入 admin 并打印（无 admin 则新建）
+    3 | gateway     Docker自动网关模式（更新不掉线，需要 Docker）
+    4 | reset-admin 强制重置管理员密码：生成随机密码写入 admin 并打印（无 admin 则新建）
     dev             本地开发模式（pnpm dev，前台运行）
 
   运维
+    update          网关模式在线更新（只替换后端，保留会话宿主）
     stop            停止服务
     restart         重启服务
     logs            查看日志
@@ -947,7 +996,7 @@ EOF
     ;;
   *)
     err "未知参数: $ACTION"
-    echo "用法: $0 [菜单|1|2|3|dev|stop|restart|logs|status|reset-admin]"
+    echo "用法: $0 [菜单|1|2|3|4|update|dev|stop|restart|logs|status|reset-admin]"
     exit 1
     ;;
 esac

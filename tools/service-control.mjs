@@ -56,7 +56,7 @@ function compareReleaseVersions(target, current, hostIpcVersion = current?.ipc) 
     }
     const reasons = [];
     if (target.qq !== current.qq) reasons.push(`QQ 客户端版本不同（${target.qq} ≠ ${current.qq}）`);
-    if (Number(hostIpcVersion) !== Number(current.ipc)) reasons.push('游戏连接服务协议版本不兼容');
+    if (Number(hostIpcVersion) !== Number(target.ipc)) reasons.push('游戏连接服务协议版本不兼容');
     return { compatible: reasons.length === 0, outdated: reasons.length > 0, reasons };
 }
 function readBackupEnabled(runtimeDir) {
@@ -100,10 +100,18 @@ function hashTree(target) {
     return hash.digest('hex');
 }
 async function targetFingerprints(root) {
+    const files = names => names.map(name => {
+        const file = path.join(root, name);
+        return fs.existsSync(file) ? crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex') : '';
+    }).join(':');
+    const dependencies = files(['package.json', 'pnpm-lock.yaml', 'pnpm-workspace.yaml']);
+    const core = hashTree(path.join(root, 'core'));
+    const contract = hashTree(path.join(root, 'packages', 'session-contract'));
     return {
-        web: hashTree(path.join(root, 'web')),
-        backend: hashTree(path.join(root, 'core')),
-        host: hashTree(path.join(root, 'core', 'src', 'session')) + hashTree(path.join(root, 'packages', 'session-contract')),
+        web: hashTree(path.join(root, 'web')) + dependencies,
+        backend: core + contract + dependencies,
+        // The gateway loads network/config/protobuf/WASM and shared services from core.
+        host: core + contract + dependencies,
     };
 }
 function runningComponents({ runtimeDir, releasesDir, env = process.env, contract: contractApi = {} }) {
@@ -831,7 +839,9 @@ async function deployPnpmPackage(filterName, candidateDir, onProgress) {
     const copyTree = async (src, dest, label) => {
         if (!fs.existsSync(src)) throw new Error(`发布源目录不存在：${src}`);
         onProgress?.(label);
-        await fs.promises.cp(src, dest, { recursive: true, dereference: true });
+        await fs.promises.cp(src, dest, { recursive: true, dereference: true,
+            filter: file => !['data', 'runtime', 'releases', 'logs', '.git'].includes(path.relative(src, file).split(path.sep)[0]),
+        });
     };
 
     if (filterName === 'session-contract' || filterName.includes('contract')) {
@@ -1560,7 +1570,7 @@ async function cmdUpdate(cfg, positional, flags) {
                 build.length === 2 ? '编译网页端和服务端' : build[0] === 'web' ? '编译网页端' : '编译服务端',
             );
         }
-        if (host) assertBackendIpc(path.resolve(flags['stage-backend-from'] || path.join(REPO_ROOT, 'core')), host);
+        if (host) assertBackendIpc(path.resolve(flags['stage-backend-from'] || REPO_ROOT), host);
         let web;
         let backend;
         try {
@@ -1756,4 +1766,6 @@ function exitWithError(err) {
     process.exit(1);
 }
 
-main().catch(exitWithError);
+export { compareReleaseVersions, readReleaseIpcVersion, targetFingerprints, assertBackendIpc, deployPnpmPackage };
+
+if (process.argv[1] && path.resolve(process.argv[1]) === __filename) main().catch(exitWithError);

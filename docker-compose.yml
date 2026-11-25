@@ -12,12 +12,6 @@ services:
     image: qq-farm-bot:latest
     container_name: qq-farm-bot
     restart: unless-stopped
-    # 会话保活：等 session-host 健康后再起后端，两者通过共享卷里的本地 socket 通信。
-    # 更新/重启本容器时游戏连接由 session-host 持有，不会掉线。
-    depends_on:
-      session-host:
-        condition: service_healthy
-
     ports:
       - "3007:3007"               # 管理面板
       - "18000:18000"             # 抓包登录 MITM 代理端口（默认开启，供手机 Wi-Fi 代理连入）
@@ -27,16 +21,12 @@ services:
       - ./data:/app/core/data
       - ./data/napcat/auth:/app/napcat-auth:ro
       - ./data/napcat/maintenance:/app/napcat-maintenance
-      # session-host 与后端共享的运行时目录（socket / 锁 / pid），重建后端容器时保持不变
-      - qq-farm-runtime:/app/core/runtime
 
     environment:
       TZ: Asia/Shanghai
       NODE_ENV: production
       ADMIN_PORT: "3007"
       FARM_DATA_DIR: /app/core/data
-      FARM_RUNTIME_DIR: /app/core/runtime
-      FARM_SESSION_SOCKET: /app/core/runtime/session-host.sock
       CAPTURE_ADVERTISE_IPS: "${CAPTURE_ADVERTISE_IPS:-auto}"
       NAPCAT_LOGIN_ENABLED: "${NAPCAT_LOGIN_ENABLED:-false}"
       NAPCAT_WEBUI_URL: http://napcat:6099/api
@@ -76,44 +66,6 @@ services:
       options:
         max-size: "10m"
         max-file: "3"
-
-  # 独立会话宿主：持有所有游戏的真实 WebSocket 连接。
-  # 后端（qq-farm-bot）重启 / 更新时只 detach 业务 worker，游戏连接不中断，无需重新扫码。
-  session-host:
-    build:
-      context: .
-      dockerfile: core/Dockerfile
-      args:
-        NPM_REGISTRY: "${NPM_REGISTRY:-https://registry.npmmirror.com}"
-        NPM_REGISTRY_FALLBACK: "${NPM_REGISTRY_FALLBACK:-https://registry.npmjs.org}"
-        NODE_IMAGE: "${NODE_IMAGE:-node:24-alpine}"
-    image: qq-farm-bot:latest
-    container_name: qq-farm-session-host
-    restart: unless-stopped
-    working_dir: /app/core
-    command: ["node", "src/session/host.js"]
-    volumes:
-      - qq-farm-runtime:/app/core/runtime
-      - ./data:/app/core/data
-    environment:
-      TZ: Asia/Shanghai
-      NODE_ENV: production
-      FARM_DATA_DIR: /app/core/data
-      FARM_HOST_DATA_DIR: /app/core/data/session-host
-      FARM_RUNTIME_DIR: /app/core/runtime
-      FARM_SESSION_SOCKET: /app/core/runtime/session-host.sock
-    healthcheck:
-      test: ["CMD", "node", "-e", "require('./src/session/ipc').SessionClient.open('control',1500).then(c=>c.close()).catch(()=>process.exit(1))"]
-      interval: 5s
-      timeout: 4s
-      retries: 12
-      start_period: 10s
-    logging:
-      driver: json-file
-      options:
-        max-size: "10m"
-        max-file: "3"
-
   napcat:
     profiles: ["napcat"]
     build:
@@ -140,9 +92,3 @@ services:
       options:
         max-size: "10m"
         max-file: "3"
-
-volumes:
-  # session-host 与后端容器共享的运行时卷：socket / 锁 / pid 都在这里，
-  # 只重建后端容器不会丢失会话连接。
-  qq-farm-runtime:
-    name: qq-farm-runtime
