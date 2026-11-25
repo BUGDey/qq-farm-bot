@@ -116,7 +116,9 @@ COPY --from=builder /app/web/dist ../web/dist
 # 会话契约包：session-host / 后端 IPC 共用（零依赖，无需安装）
 COPY --from=builder /app/packages ../packages/
 
-RUN mkdir -p data/logs data/session-host/logs && chmod -R 755 data
+# 在构建期确认关键启动源码进入镜像，避免上线后才因忽略规则崩溃。
+RUN node -e "for (const p of ['./src/runtime/runtime-engine', './src/session/host', './src/session/check-host', '../packages/session-contract']) require.resolve(p)" && \
+    mkdir -p data/logs data/session-host/logs && chmod -R 755 data
 
 VOLUME ["/app/core/data"]
 

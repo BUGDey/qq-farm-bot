@@ -24,6 +24,8 @@ coverage
 .nyc_output
 *.tsbuildinfo
 **/node_modules
-# Live sockets, lock files and immutable releases must never enter images.
-**/runtime
-**/releases
+# 仅排除实际运行目录；core/src/runtime 是后端源码，必须进入镜像。
+/runtime
+/core/runtime
+/releases
+/core/releases
