@@ -64,6 +64,12 @@ test('Unhealthy replacement restores previous backend without stopping host', { 
   assert.equal(result.calls.filter(s => s.endsWith('up -d --no-deps --wait qq-farm-bot')).length, 2);
   assert.ok(!result.calls.some(s => s.includes(' stop ') || s.endsWith('up -d --no-recreate --wait session-host')));
 });
+test('Failed initial migration prints backend logs and keeps host alive', { skip: !bashAvailable }, t => {
+  const result = fixture(t, 'start', { failHealth: true });
+  assert.equal(result.status, 1);
+  assert.ok(result.calls.some(s => s.endsWith('logs --no-color --tail=80 qq-farm-bot')));
+  assert.ok(!result.calls.some(s => s.includes(' stop ') || s.includes(' down')));
+});
 test('Update without gateway deployment refuses rather than switching installation', { skip: !bashAvailable }, t => {
   const result = fixture(t, 'update');
   assert.equal(result.status, 1);

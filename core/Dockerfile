@@ -123,6 +123,6 @@ VOLUME ["/app/core/data"]
 EXPOSE 3007 18000
 
 HEALTHCHECK --interval=30s --timeout=10s --start-period=10s --retries=3 \
-    CMD wget -q --spider http://localhost:3007/api/status || exit 1
+    CMD wget -q --spider http://127.0.0.1:3007/api/health || exit 1
 
 CMD ["node", "client.js"]

@@ -25,7 +25,20 @@ check_candidate() {
 }
 start_backend() {
   check_candidate
-  "${COMPOSE[@]}" up -d --no-deps --wait qq-farm-bot
+  if ! "${COMPOSE[@]}" up -d --no-deps --wait qq-farm-bot; then
+    diagnose_backend
+    return 1
+  fi
+}
+diagnose_backend() {
+  echo '后端启动失败，以下为容器状态与最近日志（会话宿主保持运行）：' >&2
+  "${COMPOSE[@]}" ps -a qq-farm-bot >&2 || true
+  "${COMPOSE[@]}" logs --no-color --tail=80 qq-farm-bot >&2 || true
+  local failed_id
+  failed_id="$("${COMPOSE[@]}" ps -aq qq-farm-bot)"
+  if [ -n "$failed_id" ]; then
+    docker inspect --format '{{json .State.Health}}' "$failed_id" >&2 || true
+  fi
 }
 rollback_backend() {
   if docker image inspect qq-farm-bot:gateway-previous >/dev/null 2>&1; then
@@ -53,6 +66,7 @@ case "${1:-start}" in
     "${COMPOSE[@]}" build qq-farm-bot
     check_candidate
     if ! "${COMPOSE[@]}" up -d --no-deps --wait qq-farm-bot; then
+      diagnose_backend
       echo '新后端未通过健康检查，恢复之前镜像；会话宿主保持运行。' >&2
       rollback_backend
       exit 1

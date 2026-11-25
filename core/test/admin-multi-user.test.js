@@ -73,6 +73,19 @@ async function api(pathname, { method = 'GET', body, token } = {}) {
   return { status: res.status, body: json };
 }
 
+test('Docker health probe is public while account status requires authentication', async () => {
+  const health = await api('/api/health');
+  assert.equal(health.status, 200);
+  assert.equal(health.body.ok, true);
+  const status = await api('/api/status');
+  assert.equal(status.status, 401);
+  for (const file of ['docker-compose.yml', 'core/Dockerfile']) {
+    const text = fs.readFileSync(path.resolve(__dirname, '../..', file), 'utf8');
+    assert.ok(text.includes('http://127.0.0.1:3007/api/health'), file);
+    assert.ok(!text.includes('http://localhost:3007/api/status'), file);
+  }
+});
+
 let adminToken = '';
 let aliceToken = '';
 let bobToken = '';
