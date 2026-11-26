@@ -3,7 +3,7 @@ import { NButton } from 'naive-ui/es/button'
 import { NCard } from 'naive-ui/es/card'
 import { NInputNumber } from 'naive-ui/es/input-number'
 import { NModal } from 'naive-ui/es/modal'
-import { computed, onUnmounted, ref, useId } from 'vue'
+import { computed, onUnmounted, ref, useId, watch } from 'vue'
 import api from '@/api'
 import { isWithinActivityWindowMs, SWEET_POTATO_ACTIVITY_WINDOW } from '@/constants/activity-windows'
 import { getMapleMarketErrorMessage } from '@/utils/maple-market-api'
@@ -61,6 +61,9 @@ const captionId = useId()
 const titleId = useId()
 const formatter = new Intl.NumberFormat('zh-CN')
 const lifecycle = new AbortController()
+let scanController: AbortController | null = null
+let scanEpoch = 0
+let resumeOffset: number | null = null
 const path = '/api/activity/sweet-potato/operate'
 
 const running = computed(() => starting.value || result.value?.status === 'running')
@@ -130,6 +133,8 @@ const incompleteCount = computed(() => {
 const queryButtonText = computed(() => {
   if (running.value)
     return '正在获取报价'
+  if (result.value?.status === 'ready' && result.value.partial)
+    return '继续查询剩余好友'
   if (result.value?.status === 'ready' && result.value.total > 0)
     return incompleteCount.value > 0 ? `补查未完整（${incompleteCount.value}）` : '重新核对好友'
   return '查询全部好友'
@@ -190,27 +195,46 @@ function setSaleCount(value: number | null) {
   count.value = Math.max(1, Math.min(max, Math.floor(Number(value)) || 1))
 }
 
+function cancelScan() {
+  scanEpoch++
+  scanController?.abort()
+  scanController = null
+  loading.value = false
+  starting.value = false
+  if (result.value?.status === 'running')
+    result.value = { ...result.value, status: 'ready', partial: true }
+}
+
 async function loadComparison(preserveError = false) {
-  if (loading.value || selling.value)
+  if (loading.value || selling.value || document.hidden)
     return
+  const previous = resumeOffset !== null ? result.value : null
+  const epoch = ++scanEpoch
+  const accountId = props.accountId
+  const controller = new AbortController()
+  scanController = controller
+  const current = () => epoch === scanEpoch && accountId === props.accountId && !controller.signal.aborted
   loading.value = true
   starting.value = true
-  result.value = null
+  result.value = previous
   if (!preserveError)
     error.value = ''
-  const options = { headers: { 'x-account-id': props.accountId }, signal: lifecycle.signal, skipErrorToast: true } as any
+  // Quotes alone may include GetGroup, the friend directory, and one slow 20s
+  // game RPC after the soft page budget. Keep the global/transaction timeout.
+  const options = { headers: { 'x-account-id': accountId }, signal: controller.signal, timeout: 75_000, skipErrorToast: true } as any
+  const rows: QuoteRow[] = previous?.rows.slice() || []
+  let offset: number | null = previous ? resumeOffset : 0
+  let reused = previous?.reused || 0
+  resumeOffset = offset
   try {
-    if (document.hidden)
-      return
-    const rows: QuoteRow[] = []
-    let offset: number | null = 0
-    let reused = 0
-    while (offset !== null && !lifecycle.signal.aborted && !document.hidden && isWithinActivityWindowMs(SWEET_POTATO_ACTIVITY_WINDOW)) {
+    while (offset !== null && current() && !document.hidden && isWithinActivityWindowMs(SWEET_POTATO_ACTIVITY_WINDOW)) {
       const { data }: { data: QuotePageReply } = await api.post(path, { action: 'quotes', offset }, options)
+      if (!current())
+        return
       if (!data.ok)
         throw new Error(data.error || '读取好友报价失败')
-      if (lifecycle.signal.aborted)
-        return
+      if (data.nextOffset !== null && (!Number.isSafeInteger(data.nextOffset) || data.nextOffset <= offset))
+        throw new Error('好友报价查询未前进，请稍后重试')
       rows.push(...data.rows.map(row => ({
         ...row,
         failed: !row.quote,
@@ -218,22 +242,26 @@ async function loadComparison(preserveError = false) {
       })))
       reused += data.rows.filter(row => row.reused).length
       offset = data.nextOffset
+      resumeOffset = offset
       result.value = {
         status: offset === null ? 'ready' : 'running',
         dayKey: '', total: data.total, checked: rows.length, reused, queried: rows.length - reused,
-        partial: rows.length < data.total, updatedAt: Date.now(), rows: rows.slice(), error: '',
+        partial: offset !== null || rows.length < data.total, updatedAt: Date.now(), rows: rows.slice(), error: '',
       }
     }
-    if (result.value?.status === 'running')
-      result.value = { ...result.value, status: 'ready', partial: true }
   }
   catch (cause) {
-    if (!lifecycle.signal.aborted)
+    if (current())
       error.value = getMapleMarketErrorMessage(cause, '读取好友报价失败')
   }
   finally {
-    loading.value = false
-    starting.value = false
+    if (current()) {
+      if (result.value?.status === 'running')
+        result.value = { ...result.value, status: 'ready', partial: true }
+      loading.value = false
+      starting.value = false
+      scanController = null
+    }
   }
 }
 
@@ -301,7 +329,24 @@ async function sell() {
   }
 }
 
-onUnmounted(() => lifecycle.abort())
+watch(() => props.accountId, () => {
+  cancelScan()
+  resumeOffset = null
+  result.value = null
+  selected.value = null
+  error.value = ''
+}, { flush: 'sync' })
+
+function pauseHiddenScan() {
+  if (document.hidden)
+    cancelScan()
+}
+document.addEventListener('visibilitychange', pauseHiddenScan)
+onUnmounted(() => {
+  cancelScan()
+  lifecycle.abort()
+  document.removeEventListener('visibilitychange', pauseHiddenScan)
+})
 </script>
 
 <template>
@@ -319,6 +364,9 @@ onUnmounted(() => lifecycle.abort())
             <span class="i-carbon-search" />
           </template>
           {{ queryButtonText }}
+        </NButton>
+        <NButton v-if="running" @click="cancelScan()">
+          暂停查询
         </NButton>
       </div>
 

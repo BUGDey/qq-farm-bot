@@ -26,6 +26,7 @@ function createDataProvider(deps) {
         restartWorker,
         getResourceStatus,
         scheduleAutoCodeRefresh,
+        stopAutoCodeRefresh,
         refreshAccountCode
     } = deps;
 
@@ -117,6 +118,44 @@ function createDataProvider(deps) {
                 if (worker && worker.process) worker.process.send(message);
             } catch { /* worker 已退出 */ }
         }
+    }
+
+    /**
+     * 取消该账号已排程的自动刷新 Code / 自动重登，再停 Worker。
+     * 顺序不能反：自动刷新成功后走 restartWorker，会把刚停掉的号重新拉起来，
+     * 表现就是「手动停止停不了，账号又变回运行中」。
+     */
+    function stopAccountNow(ref) {
+        const id = resolveAccountId(ref);
+        const account = findAccount(id || ref);
+        if (!account) return { ok: false, key: '', pending: null };
+        const key = String(id || account.id);
+        if (typeof stopAutoCodeRefresh === 'function') {
+            try { stopAutoCodeRefresh(key); } catch { }
+        }
+        // 托管模式下这里注入的是 stopAccountWorker(account)，必须传账号对象而不是 id
+        let pending = null;
+        try { pending = stopWorker(account); } catch (error) {
+            pending = Promise.reject(error);
+        }
+        // 用户手动停止账号：清空登录计时锚点，下次登录重新开始计时（自动刷新 Code 不走这里）
+        if (typeof store.clearAccountLogin === 'function') {
+            store.clearAccountLogin(key);
+        }
+        return { ok: true, key, pending };
+    }
+
+    /** 等 Worker 从 workers 表里消失；超时返回 false，不抛错 */
+    function waitForWorkerGone(key, waitMs) {
+        const deadline = Date.now() + Math.max(0, Number(waitMs) || 0);
+        return new Promise(resolve => {
+            const check = () => {
+                if (!workers[key]) return resolve(true);
+                if (Date.now() >= deadline) return resolve(false);
+                setTimeout(check, 100);
+            };
+            check();
+        });
     }
 
     return {
@@ -496,13 +535,18 @@ function createDataProvider(deps) {
         },
 
         stopAccount: (ref) => {
-            const id = resolveAccountId(ref);
-            const account = findAccount(id || ref);
-            if (!account) return false;
-            if (id) stopWorker(id);
-            // 用户手动停止账号：清空登录计时锚点，下次登录重新开始计时（自动刷新 Code 不走这里）
-            if (typeof store.clearAccountLogin === 'function') {
-                store.clearAccountLogin(id || account.id);
+            const result = stopAccountNow(ref);
+            if (result.pending) Promise.resolve(result.pending).catch(() => {});
+            return result.ok;
+        },
+
+        stopAccountAsync: async (ref, { waitMs = 8000 } = {}) => {
+            const result = stopAccountNow(ref);
+            if (!result.ok) return false;
+            // 托管模式要等宿主会话真的关掉；非托管要等 1s 强杀兜底走完
+            if (result.pending) await result.pending;
+            if (!await waitForWorkerGone(result.key, waitMs)) {
+                throw new Error('账号停止超时，Worker 仍未退出，请检查运行日志');
             }
             return true;
         },

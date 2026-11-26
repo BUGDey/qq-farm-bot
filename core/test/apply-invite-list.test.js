@@ -188,6 +188,7 @@ function loadInviteService({ platform = 'wx', sendImpl, levels = {}, visitFailFo
   require.cache[configPath] = mockModule(configPath, { CONFIG: { platform } });
   require.cache[pathsPath] = mockModule(pathsPath, { getShareFilePath: () => 'share.txt' });
   require.cache[networkPath] = mockModule(networkPath, {
+    isConnected: () => true,
     sendMsgAsync: async (service, method, body) => {
       const index = sent.length;
       sent.push({ service, method });

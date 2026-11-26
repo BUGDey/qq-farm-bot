@@ -2,6 +2,7 @@ const { workerApiError, restoreWorkerError } = require('../utils/worker-api-erro
 const { createScheduler } = require('../services/scheduler');
 const { resourcePolicy, createResourceMonitor } = require('./resource-policy');
 const { listHostedSessions, accountSessionKey, findAccountSession, stopHostedAccount } = require('../session/ipc');
+const { DEFAULT_API_TIMEOUT_MS, getApiTimeoutMs } = require('./worker-api-timeouts');
 
 /**
  * 创建 Worker 管理器
@@ -52,49 +53,6 @@ function createWorkerManager(deps) {
     let workerGeneration = 0;
     const WATCHDOG_PING_MS = 30000;
     const WATCHDOG_TIMEOUT_MS = 180000;
-    const DEFAULT_API_TIMEOUT_MS = 10000;
-    // 按方法名的超时覆盖。萌宠日记单次操作要串行多次 RPC（读组 → 校验 → 操作 → 重读快照），
-    // 10 秒默认值会误判超时，取值与上游一致。
-    const METHOD_TIMEOUT_MS = {
-        // 背包是纯读操作，但会让路/排在自动化连续发车的网关队列后面，10 秒默认值容易误判超时。
-        getBag: 30000,
-        getBagSeeds: 30000,
-        // Milk tea mutations validate and refresh through multiple sequential RPCs.
-        getMilkTea: 90000,
-        operateMilkTea: 180000,
-        milkTeaRecords: 90000,
-        getPetDiary: 90000,
-        operatePetDiary: 180000,
-        // 牧歌初启一次操作 = 读快照 → 提交 → 再读快照，10 秒默认值会误判超时。
-        getMugeActivity: 90000,
-        operateMugeActivity: 180000,
-        // 以薯换福一次操作 = 并行读快照（3 个 Operate）→ 提交 → 再读快照。
-        getSweetPotatoActivity: 90000,
-        operateSweetPotato: 180000,
-        getPetDiaryRecords: 30000,
-        getPetDiaryFriend: 30000,
-        ranchResource: 120000,
-        ranchStatus: 120000,
-        ranchConnect: 120000,
-        ranchDisconnect: 120000,
-        ranchAction: 120000,
-        // 读接口在好友/背包/商店数据量大时会长时间排队：抓包里 SyncAll 单次请求 10.7KB、
-        // 回包 51KB，10~30 秒默认值容易把正常慢读误判成超时。
-        syncFriendsFromGids: 120000,
-        getFriends: 60000,
-        batchGetFriendDogInfo: 90000,
-        fetchFriendsDogInfo: 120000,
-        getFriendLands: 90000,
-        getInteractRecords: 60000,
-        getProtectLogs: 45000,
-        getBagTab: 30000,
-        getShopInfo: 60000,
-        getActivityDiscoverySnapshot: 60000,
-        getActivityGroupSnapshot: 60000,
-        getLands: 45000,
-        getIllustratedList: 45000,
-        getCollectionsSnapshot: 45000,
-    };
     const WATCHDOG_MAX_RESTARTS = 3;
     // 微信账号下线提醒的延迟确认窗口：自动刷新 Code（含重启 Worker）实测约需 10 秒上下，
     // 窗口内恢复在线则撤销提醒，避免"刚推送下线提醒就自动刷新成功"的误报
@@ -141,6 +99,7 @@ function createWorkerManager(deps) {
 
     function retireWorker(accountId, wrk, reason = 'Worker exited') {
         if (!wrk) return;
+        cancelPendingOfflineReminder(accountId, wrk);
         releaseWorkerPermits(accountId, wrk);
         if (wrk.requests) {
             for (const [reqId, pending] of wrk.requests.entries()) {
@@ -173,8 +132,17 @@ function createWorkerManager(deps) {
 
     function isWorkerConnected(accountId) {
         const current = workers[accountId];
-        if (!current || current.stopping) return false;
-        return !current.disconnectedSince;
+        if (!current || current.stopping) return null;
+        const connected = current.status?.connection?.connected;
+        return typeof connected === 'boolean' ? connected : null;
+    }
+
+    function cancelPendingOfflineReminder(accountId, wrk) {
+        const pending = wrk?.pendingOfflineReminder;
+        if (!pending) return false;
+        wrk.pendingOfflineReminder = null;
+        scheduler.clear(pending.timerKey);
+        return true;
     }
 
     function notifyAbnormalOffline(accountId, wrk, reason, action, message) {
@@ -207,47 +175,61 @@ function createWorkerManager(deps) {
                 accountName: wrk.name,
                 reason: normalizedReason
             });
+            const pending = {
+                timerKey: `offline_reminder_${accountId}_${wrk.generation}`
+            };
+            wrk.pendingOfflineReminder = pending;
+            const isPending = () => isCurrentWorker(accountId, wrk)
+                && wrk.pendingOfflineReminder === pending;
             const cancelReminder = (note) => {
-                if (!isCurrentWorker(accountId, wrk)) return;
-                const current = workers[accountId];
-                current.offlineReminderTriggered = false;
-                log('系统', `微信账号 ${wrk.name} 已自动恢复在线，撤销下线提醒`, {
-                    accountId: String(accountId),
-                    accountName: wrk.name,
-                    reason: normalizedReason
-                });
+                if (!isPending()) return;
+                cancelPendingOfflineReminder(accountId, wrk);
+                wrk.offlineReminderTriggered = false;
                 addAccountLog('offline_reminder_cancelled',
-                    `账号 ${wrk.name} 自动刷新成功恢复在线，撤销下线提醒${note ? `（${note}）` : ''}`,
+                    `账号 ${wrk.name} 已恢复在线，撤销下线提醒${note ? `（${note}）` : ''}`,
                     accountId, wrk.name, { reason: normalizedReason });
             };
-            setTimeout(() => {
+            const confirm = async (finalCheck = false) => {
+                if (!isPending()) return;
+                let connected = null;
                 try {
-                    if (isWorkerConnected(accountId)) {
-                        cancelReminder();
-                        return;
+                    // 必须读取当前代的实时游戏连接状态；进程存在、缓存缺失或 RPC
+                    // 超时都不能作为离线证据。RPC 返回后再次核对本次掉线事件。
+                    const status = await callWorkerApi(accountId, 'getRuntimeStatus', { _timeoutMs: 5000 });
+                    if (!isPending()) return;
+                    connected = status?.connection?.connected;
+                    if (typeof connected === 'boolean') {
+                        wrk.status = normalizeStatusForPanel({
+                            ...wrk.status, connection: { ...wrk.status?.connection, connected }
+                        }, accountId, wrk.name);
+                        connected = isWorkerConnected(accountId);
                     }
-                    // 可能恰好处于重启换 Worker 的空档，宽限复检一次再定论
-                    setTimeout(() => {
-                        try {
-                            if (isWorkerConnected(accountId)) {
-                                cancelReminder('宽限复检');
-                                return;
-                            }
-                            log('系统', `微信账号 ${wrk.name} 确认仍离线，发送下线提醒`, {
-                                accountId: String(accountId),
-                                accountName: wrk.name,
-                                reason: normalizedReason
-                            });
-                        } catch (err) {
-                            log('错误', `下线提醒延迟确认异常，按仍离线发送: ${err.message}`);
-                        }
-                        sendReminder();
-                    }, WECHAT_REMINDER_RECHECK_DELAY_MS);
                 } catch (err) {
-                    log('错误', `下线提醒延迟确认异常，按仍离线发送: ${err.message}`);
-                    sendReminder();
+                    if (!isPending()) return;
+                    log('系统', `账号 ${wrk.name} 下线提醒状态确认暂不可用: ${err.message}`, {
+                        accountId: String(accountId), accountName: wrk.name
+                    });
                 }
-            }, WECHAT_REMINDER_CONFIRM_DELAY_MS);
+                if (!isPending()) return;
+                if (connected === true) {
+                    wrk.disconnectedSince = 0;
+                    cancelReminder(finalCheck ? '宽限复检' : '实时状态确认');
+                    return;
+                }
+                if (!finalCheck) {
+                    scheduler.setTimeoutTask(pending.timerKey, WECHAT_REMINDER_RECHECK_DELAY_MS,
+                        () => confirm(true));
+                    return;
+                }
+                cancelPendingOfflineReminder(accountId, wrk);
+                if (connected !== false) {
+                    // 未知状态留待下一次明确离线事件处理，不能按离线发送。
+                    wrk.offlineReminderTriggered = false;
+                    return;
+                }
+                sendReminder();
+            };
+            scheduler.setTimeoutTask(pending.timerKey, WECHAT_REMINDER_CONFIRM_DELAY_MS, () => confirm());
             return true;
         }
 
@@ -382,7 +364,8 @@ function createWorkerManager(deps) {
     }
 
     // 供 runtime-engine 在托管模式下显式带 sessionId 启动
-    async function startAccountWorker(account) {
+    async function startAccountWorker(account, { canStart = () => true } = {}) {
+        if (!canStart()) return;
         if (!managed) return startWorker(account);
         let sessionId;
         try {
@@ -390,6 +373,7 @@ function createWorkerManager(deps) {
             const found = findAccountSession(sessions || [], account);
             sessionId = found ? found.sessionId : undefined;
         } catch { /* 宿主暂时不可用：让 worker 自己开新会话 */ }
+        if (!canStart()) return;
         return startWorker(account, sessionId);
     }
 
@@ -583,7 +567,15 @@ function createWorkerManager(deps) {
         return (data.accounts || []).find(a => String(a.id) === String(accountId)) || null;
     }
 
-    function stopWorker(accountId) {
+    /**
+     * 停止 Worker。参数可以是账号 id，也可以是账号对象：
+     * 托管模式下这个位置注入的是 stopAccountWorker(account)，
+     * 面板停止传的是 id —— 两边都要能接住，否则托管模式会静默什么都不做。
+     */
+    function stopWorker(accountOrId) {
+        const accountId = accountOrId && typeof accountOrId === 'object'
+            ? accountOrId.id
+            : accountOrId;
         const wrk = workers[accountId];
         if (!wrk) return;
 
@@ -599,7 +591,13 @@ function createWorkerManager(deps) {
         // 显式停止账号：托管模式下连宿主会话一起关掉（重启 worker 只 detach）
         if (managed) {
             const key = wrk.accountKey || accountSessionKey(findAccount(accountId) || { id: accountId });
-            void Promise.resolve(stopHostedAccount(String(accountId), key)).catch(() => {});
+            // 宿主会话没关掉等于没停：Worker 已 detach，但游戏连接仍留在宿主进程里，
+            // 面板会继续显示运行中，手动停止也看起来无效。失败必须留日志，不能静默吞。
+            void Promise.resolve(stopHostedAccount(String(accountId), key)).catch((error) => {
+                log('警告', `账号 ${accountId} 的宿主会话关闭失败：${error && error.message ? error.message : error}`, {
+                    accountId: String(accountId)
+                });
+            });
         }
 
         // 1 秒后强制杀死
@@ -632,25 +630,57 @@ function createWorkerManager(deps) {
     // 等待 worker 真正退出（带 2.5s 强杀兜底），用于托管模式下的 detach/stop。
     function endWorker(worker, type) {
         if (!worker) return Promise.resolve();
-        return new Promise((resolve) => {
+        return new Promise((resolve, reject) => {
             const child = worker.process;
-            const timer = setTimeout(() => { try { child.kill(); } catch {} }, 2500);
-            const onExit = () => { clearTimeout(timer); resolve(); };
+            let settled = false;
+            const finish = () => {
+                if (settled) return;
+                settled = true;
+                clearTimeout(timer);
+                try { child.off && child.off('exit', onExit); } catch { }
+                resolve();
+            };
+            const onExit = () => finish();
+            const timer = setTimeout(() => {
+                try { child.kill(); } catch { }
+                // 兜底：个别运行模式 kill 之后不再派发 exit 事件。不补这层，
+                // 停止流程会永远挂着，账号在面板上一直是「运行中」。
+                setTimeout(() => {
+                    if (settled) return;
+                    if (child.exitCode != null || child.signalCode) return finish();
+                    settled = true;
+                    child.off?.('exit', onExit);
+                    reject(new Error('Worker 强制停止后仍未确认退出'));
+                }, 1000);
+            }, 2500);
             child.once('exit', onExit);
-            if (child.exitCode != null || child.signalCode) { onExit(); return; }
+            if (child.exitCode != null || child.signalCode) { finish(); return; }
             try { child.send({ type }); }
-            catch { clearTimeout(timer); child.off('exit', onExit); resolve(); }
+            catch { try { child.kill(); } catch {} }
         });
     }
 
-    async function stopAccountWorker(account) {
+    async function stopAccountWorker(accountOrId) {
+        const account = accountOrId && typeof accountOrId === 'object'
+            ? accountOrId
+            : (findAccount(accountOrId) || { id: accountOrId });
+        if (!account || account.id === undefined || account.id === null) return;
         const wrk = workers[account.id];
-        if (wrk) await endWorker(wrk, 'stop');
+        if (wrk) { wrk.stopping = true; await endWorker(wrk, 'stop'); }
         if (managed) {
             const key = wrk?.accountKey || accountSessionKey(account);
-            try { await stopHostedAccount(String(account.id), key); } catch {}
+            try {
+                await stopHostedAccount(String(account.id), key);
+            } catch (error) {
+                // 吞掉会把「宿主会话没关、游戏连接还活着」变成无痕的假停止
+                log('警告', `账号 ${account.id} 的宿主会话关闭失败：${error && error.message ? error.message : error}`, {
+                    accountId: String(account.id),
+                    accountName: account.name
+                });
+                throw error;
+            }
         }
-        if (wrk) { delete workers[account.id]; }
+        if (wrk && workers[account.id] === wrk) { delete workers[account.id]; }
     }
 
     async function detachAllWorkers() {
@@ -661,24 +691,23 @@ function createWorkerManager(deps) {
     /**
      * 重启账号 Worker
      */
-    function restartWorker(account) {
-        if (!account) return;
+    function restartWorker(account, { canStart = () => true } = {}) {
+        if (!account || !canStart()) return;
         if (managed) {
             return stopAccountWorker(account)
-                .then(() => startAccountWorker(account))
-                .catch(() => startWorker(account));
+                .then(() => canStart() ? startAccountWorker(account, { canStart }) : undefined);
         }
         const accountId = account.id;
         const wrk = workers[accountId];
 
         // 如果未运行，直接启动
-        if (!wrk) return startWorker(account);
+        if (!wrk) return canStart() ? startWorker(account) : undefined;
 
         const targetProc = wrk.process;
         let restarted = false;
 
         const doRestart = () => {
-            if (restarted) return;
+            if (restarted || !canStart()) return;
             restarted = true;
             scheduler.clear(`restart_fallback_${  accountId}`);
 
@@ -768,13 +797,17 @@ function createWorkerManager(deps) {
             }
 
             // 连接状态追踪和离线提醒
-            const isConnected = !!(msg.data && msg.data.connection && msg.data.connection.connected);
-            if (isConnected) {
+            const isConnected = msg.data?.connection?.connected;
+            if (isConnected === true) {
+                if (cancelPendingOfflineReminder(accountId, wrk)) {
+                    addAccountLog('offline_reminder_cancelled', `账号 ${wrk.name} 已恢复在线，撤销下线提醒`,
+                        accountId, wrk.name);
+                }
                 wrk.disconnectedSince = 0;
                 wrk.offlineReminderTriggered = false;
                 wrk.autoDeleteTriggered = false;
                 wrk.wsError = null;
-            } else if (!wrk.stopping) {
+            } else if (isConnected === false && !wrk.stopping) {
                 const now = Date.now();
                 if (!wrk.disconnectedSince) wrk.disconnectedSince = now;
 
@@ -903,6 +936,8 @@ function createWorkerManager(deps) {
             wrk.lastPongAt = Date.now();
             wrk.watchdogMisses = 0;
         } else if (msg.type === 'account_kicked') {
+            // 同 ws_reconnect_failed：停止中的 Worker 补发的顶号消息不应再触发停止/重登流程
+            if (wrk && wrk.stopping) return;
             // 被踢下线
             const reason = msg.reason || '未知';
             log('系统', `账号 ${  wrk.name  } 被踢下线，已自动停止账号`, {
@@ -928,6 +963,14 @@ function createWorkerManager(deps) {
                 scheduleAutoRelogin(accountId, `kickout:${reason}`);
             }
         } else if (msg.type === 'ws_reconnect_failed') {
+            // 正在被（手动或自动）停止的 Worker 在退出前可能还会补发这条消息：
+            // 如果这里不去理会、不重新排程自动重登，就可以避免「点了停止却被拉回运行中」。
+            if (wrk && wrk.stopping) {
+                log('系统', `账号 ${  wrk.name  } 已在停止中，忽略掉线重试消息`, {
+                    accountId: String(accountId), accountName: wrk.name
+                });
+                return;
+            }
             const reason = msg.reason || '未知';
             log('系统', `账号 ${  wrk.name  } 连接多次重试失败，已自动停止账号`, {
                 accountId: String(accountId),
@@ -1049,14 +1092,18 @@ function createWorkerManager(deps) {
             const { maybeRunDailyAutoRead } = require('../services/friend-pool-autoread');
             const accountList = (typeof getAccounts === 'function' ? (getAccounts().accounts || []) : [])
                 .map((account) => ({ id: account.id, name: account.name, platform: account.platform }));
-            maybeRunDailyAutoRead({ accounts: accountList, callWorkerApi })
+            const isAccountAvailable = (accountId) => {
+                const wrk = workers[String(accountId)];
+                return !!(wrk && wrk.process && !wrk.stopping && wrk.status?.connection?.connected);
+            };
+            maybeRunDailyAutoRead({ accounts: accountList, callWorkerApi, isAccountAvailable })
                 .then((result) => {
                     if (!result) return;
                     if (result.skipped) {
                         if (result.reason === '号池资料已齐全') log('好友', '每日自动读取等级：号池资料已齐全，跳过');
                         return;
                     }
-                    log('好友', `每日自动读取等级：本轮读取 ${result.read} 条，共用 ${result.accounts.length} 个账号，今日还剩 ${result.remainingToday} 条`);
+                    log('好友', `每日自动读取等级：本轮读取 ${result.read} 条，共用 ${result.accounts.length} 个账号，待补资料 ${result.remaining} 条`);
                 })
                 .catch((error) => log('好友', `每日自动读取等级异常：${error && error.message ? error.message : error}`));
         } catch (error) {
@@ -1122,8 +1169,8 @@ function createWorkerManager(deps) {
         const lastArg = args.at(-1);
         const customTimeout = lastArg && typeof lastArg === 'object' && lastArg._timeoutMs;
         const timeoutMs = customTimeout
-            ? Number(lastArg._timeoutMs) || DEFAULT_API_TIMEOUT_MS
-            : METHOD_TIMEOUT_MS[method] || DEFAULT_API_TIMEOUT_MS;
+            ? getApiTimeoutMs(method, true, lastArg._timeoutMs)
+            : getApiTimeoutMs(method, false);
 
         const actualArgs = customTimeout ? args.slice(0, -1) : args;
 
@@ -1164,6 +1211,9 @@ function createWorkerManager(deps) {
             governor: { active: activePermits.size, queued: permitQueue.length }
         }),
         dispose: () => {
+            for (const [accountId, wrk] of Object.entries(workers)) {
+                cancelPendingOfflineReminder(accountId, wrk);
+            }
             scheduler.dispose();
             resourceMonitor.dispose();
         },

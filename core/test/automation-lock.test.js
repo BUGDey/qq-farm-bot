@@ -90,6 +90,43 @@ test('automation lock rejects with busy error when waiting too long', async () =
   assert.equal(isAutomationBusy('acc-busy'), false);
 });
 
+for (const nested of [false, true]) {
+  test(`execution timeout keeps account locked until ${nested ? 'nested' : 'original'} task settles`, async () => {
+    resetAutomationLocks();
+    const key = `timeout-drain-${nested}`;
+    let finish;
+    const pending = new Promise(resolve => { finish = resolve; });
+    const task = () => nested
+      ? withAutomationLock('inner', () => pending, { key, taskTimeoutMs: 10 })
+      : pending;
+    // Lock watchdogs are unref'ed, so keep this synthetic pending task alive.
+    const keepAlive = setTimeout(() => {}, 1000);
+    try {
+      await assert.rejects(withAutomationLock('outer', task, { key, taskTimeoutMs: nested ? 100 : 10 }), /执行超时/);
+      assert.equal(isAutomationBusy(key), true);
+      let started = false;
+      const next = withAutomationLock('next', () => { started = true; }, { key });
+      await new Promise(resolve => setImmediate(resolve));
+      assert.equal(started, false, 'timeout must not permit concurrent background tasks');
+      finish();
+      await next;
+      assert.equal(isAutomationBusy(key), false);
+    } finally { clearTimeout(keepAlive); finish(); }
+  });
+}
+
+test('queued task is visible as the current holder after handoff', async () => {
+  resetAutomationLocks();
+  let finish;
+  const first = withAutomationLock('first', () => new Promise(resolve => { finish = resolve; }), { key: 'handoff' });
+  await new Promise(resolve => setImmediate(resolve));
+  const second = withAutomationLock('second', () => {
+    assert.equal(getAutomationLockStats().find(item => item.accountId === 'handoff').current, 'second');
+  }, { key: 'handoff' });
+  finish();
+  await Promise.all([first, second]);
+});
+
 test('automation lock releases on task error and reports stats', async () => {
   resetAutomationLocks();
   await assert.rejects(

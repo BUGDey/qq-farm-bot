@@ -282,6 +282,7 @@ export const useShopStore = defineStore('shop', () => {
     mysteryError.value = ''
     try {
       const { data } = await api.get('/api/shop/mystery', {
+        timeout: 35000,
         headers: { 'x-account-id': accountId },
       })
       if (requestId !== mysteryRequestId || !isCurrentAccount(requestedId))
@@ -346,6 +347,7 @@ export const useShopStore = defineStore('shop', () => {
     const { data } = await api.post('/api/shop/mystery/buy', {
       npcId,
     }, {
+      timeout: 65000,
       headers: { 'x-account-id': accountId },
     })
     return data
@@ -353,6 +355,7 @@ export const useShopStore = defineStore('shop', () => {
 
   async function abandonMysteryShop(accountId: string) {
     const { data } = await api.post('/api/shop/mystery/abandon', {}, {
+      timeout: 50000,
       headers: { 'x-account-id': accountId },
     })
     return data

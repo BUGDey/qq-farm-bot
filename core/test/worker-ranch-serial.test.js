@@ -268,7 +268,8 @@ test('restarting ranch timer resets the health-check deadline', async () => {
     assert.equal(h.state.nextRanchHealthCheckAt, 0);
 });
 
-test('ranch timer is installed only after asynchronous login, including reconnect', async () => {
+for (const hosted of [false, true]) test(`ranch timer and event handlers are restored after login (hosted=${hosted})`, async () => {
+    const listeners = new Map();
     const timers = new Map();
     const noop = () => {};
     let ready;
@@ -277,7 +278,9 @@ test('ranch timer is installed only after asynchronous login, including reconnec
     const h = harness({
         loginReady: false, isRunning: false, CONFIG: {},
         loadProto: noop, applyRuntimeConfig: noop, getConfigSnapshot: noop,
-        initStatusBar: noop, setStatusPlatform: noop, networkEvents: { on: noop, off: noop },
+        initStatusBar: noop, setStatusPlatform: noop,
+        hostedSessionAttached: hosted,
+        networkEvents: { on: (name, fn) => listeners.set(name, fn), off: name => listeners.delete(name) },
         onWsError: null, onReconnectFailed: noop, onKickout: noop, onClientVersionUpdate: null,
         onDisconnectHandler: null, accountRunStartedAt: 0, onSellGain: null,
         onFarmHarvested: null, onDogSkillGiftPending: null,
@@ -304,6 +307,9 @@ test('ranch timer is installed only after asynchronous login, including reconnec
     await h.state.startBot({ code: 'mock' });
     assert.equal(timers.has('ranch_automation'), false);
     await ready();
+    for (const event of ['sell', 'farmHarvested', 'dogSkillGiftPending']) {
+        assert.equal(typeof listeners.get(event), 'function', `login must attach ${event} handler`);
+    }
     assert.equal(installs, 1);
     await timers.get('ranch_automation')();
     assert.equal(ranchRuns, 1);
@@ -333,6 +339,8 @@ function manualHarness(overrides = {}) {
         sendToMaster: response => responses.push(response),
         classifyError: err => ({ errorType: err.errorType }),
         serializeWorkerError: require('../src/utils/worker-api-error').serializeWorkerError,
+        AutomationBusyError: require('../src/services/automation-lock').AutomationBusyError,
+        setTimeout, clearTimeout,
         ...overrides,
     });
     const locked = h.state.withAutomationLock;
@@ -341,6 +349,7 @@ function manualHarness(overrides = {}) {
         return run();
     }, options);
     h.state.require = name => {
+        if (name === '../services/friend-pool-read-window') return { isAutoReadWindow: () => true };
         assert.equal(name, '../services/ranch-session');
         return { ranchSession: session };
     };
@@ -388,6 +397,96 @@ test('manual farm and ranch writes wait for automation before entering any scene
         'lock:manual.sellItems', 'detached', 'farm:true', 'foreground', 'business:sellItems',
     ]);
     assert.equal(h.stats().locked, false);
+});
+
+test('automatic profile read observes quiet without pausing and skips a busy window', async () => {
+    const h = manualHarness();
+    h.state.waitForAutomationQuiet = async () => {
+        assert.equal(h.state.friendSyncPaused, false);
+        assert.equal(h.stats(), undefined, 'quiet wait must not hold the account lock');
+        return { quiet: false, waitedMs: 120000 };
+    };
+    let resumes = 0;
+    h.state.scheduleFriendSyncResume = () => { resumes++; };
+    await h.state.handleApiCall({ id: 10, method: 'fetchSharerLevels', args: [[], { autoRead: true }] });
+    assert.equal(h.events.length, 0, 'busy auto read must never acquire a scene or run business');
+    assert.equal(h.responses.length, 1);
+    assert.equal(h.responses[0].errorDetails.errorType, 'automation_busy');
+    assert.equal(resumes, 0, 'quiet failure must not resume a pause owned by another task');
+    h.state.waitForAutomationQuiet = async () => ({ quiet: true, waitedMs: 5000 });
+    await h.state.handleApiCall({ id: 11, method: 'fetchSharerLevels', args: [[], { autoRead: true }] });
+    assert.equal(h.events.at(-1), 'business:fetchSharerLevels');
+    assert.equal(resumes, 1);
+});
+
+test('auto read rechecks the time window after quiet wait and after scene acquisition', async () => {
+    for (const expireAt of ['quiet', 'scene']) {
+        const h = manualHarness();
+        let active = true;
+        const originalRequire = h.state.require;
+        h.state.require = name => name === '../services/friend-pool-read-window'
+            ? { isAutoReadWindow: () => active } : originalRequire(name);
+        h.state.waitForAutomationQuiet = async () => {
+            if (expireAt === 'quiet') active = false;
+            return { quiet: true, waitedMs: 5000 };
+        };
+        if (expireAt === 'scene') h.session.inFarm = async run => { active = false; return run(); };
+        h.state.scheduleFriendSyncResume = () => {};
+        await h.state.handleApiCall({ id: 15, method: 'fetchSharerLevels', args: [[], { autoRead: true }] });
+        assert.ok(!h.events.includes('business:fetchSharerLevels'));
+        assert.match(h.responses[0].error, /已离开自动读取时段/);
+    }
+});
+
+test('offline batch read never pauses automation or enters a scene', async () => {
+    const h = manualHarness({ loginReady: false });
+    await h.state.handleApiCall({ id: 13, method: 'fetchSharerLevels', args: [[], { autoRead: true }] });
+    assert.deepEqual(h.events, []);
+    assert.match(h.responses[0].error, /账号已离线/);
+    assert.equal(h.state.friendSyncPaused, false);
+});
+
+test('batch read rechecks connectivity after waiting for account lock', async () => {
+    const entered = deferred();
+    const finish = deferred();
+    const h = manualHarness({ runFarmTick: async () => { entered.resolve(); await finish.promise; } });
+    const farm = h.state.runUnifiedTick();
+    await entered.promise;
+    h.events.length = 0;
+    const read = h.state.handleApiCall({ id: 14, method: 'fetchSharerLevels', args: [[], {}] });
+    await flush();
+    h.state.loginReady = false;
+    finish.resolve();
+    await Promise.all([farm, read]);
+    assert.deepEqual(h.events, ['lock:manual.fetchSharerLevels']);
+    assert.match(h.responses[0].error, /账号已离线/);
+});
+
+test('batch profile read acquires account lock before entering scene', async () => {
+    const entered = deferred();
+    const finish = deferred();
+    const h = manualHarness({ runFarmTick: async () => { entered.resolve(); await finish.promise; } });
+    h.state.scheduleFriendSyncResume = () => {};
+    const farm = h.state.runUnifiedTick();
+    await entered.promise;
+    h.events.length = 0;
+    const read = h.state.handleApiCall({ id: 12, method: 'fetchSharerLevels', args: [[], {}] });
+    await flush();
+    assert.deepEqual(h.events, []);
+    finish.resolve();
+    await Promise.all([farm, read]);
+    assert.deepEqual(h.events, ['lock:manual.fetchSharerLevels', 'detached', 'farm:true', 'foreground', 'business:fetchSharerLevels']);
+});
+
+test('manual writes use a bounded lock wait shorter than the web request budget', async () => {
+    const h = manualHarness();
+    h.state.withAutomationLock = async (_name, _run, options) => {
+        assert.equal(options.lockTimeoutMs, 5000);
+        throw new h.state.AutomationBusyError('busy');
+    };
+    await h.state.handleApiCall({ id: 13, method: 'sellItems', args: [] });
+    assert.equal(h.events.length, 0);
+    assert.equal(h.responses[0].errorType, 'automation_busy');
 });
 
 test('manual scene failure responds once and releases account lock for the next request', async () => {

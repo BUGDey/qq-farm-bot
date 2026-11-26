@@ -236,7 +236,7 @@ function accountAvatar(acc: any) {
           <div class="flex shrink-0 flex-col items-end gap-1.5 sm:gap-2">
             <span class="flex items-center gap-1 text-sm text-gray-500 sm:text-xs">
               <div class="h-2 w-2 rounded-full" :class="acc.running ? 'bg-green-500' : 'bg-gray-300'" />
-              {{ acc.running ? '运行中' : '已停止' }}
+              {{ acc.running ? '服务运行中' : '已停止' }}
             </span>
             <BaseButton
               variant="secondary"
@@ -256,8 +256,8 @@ function accountAvatar(acc: any) {
         <div class="mt-4 flex items-center justify-between border-t border-gray-100 pt-4 dark:border-gray-700">
           <div class="hidden shrink-0 items-center gap-2 whitespace-nowrap text-sm text-gray-500 sm:flex">
             <span class="flex items-center gap-1">
-              <div class="h-2 w-2 rounded-full" :class="acc.running ? 'bg-green-500' : 'bg-gray-300'" />
-              {{ acc.running ? '运行中' : '已停止' }}
+              <div class="h-2 w-2 rounded-full" :class="!acc.running ? 'bg-gray-300' : acc.online === true ? 'bg-green-500' : 'bg-amber-500'" />
+              {{ !acc.running ? '已停止' : acc.online === true ? '游戏已连接' : acc.online === false ? '游戏未连接' : '连接状态待确认' }}
             </span>
           </div>
 

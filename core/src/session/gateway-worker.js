@@ -28,6 +28,9 @@ function telemetry() {
 
 network.networkEvents.on('sessionTelemetry', () => { heartbeatReplies += 1; telemetry(); });
 network.networkEvents.on('sessionNotify', buf => event('notify', Buffer.from(buf).toString('base64')));
+// Preserve HTTP handshake failures (notably expired Code / 400) for the backend
+// worker's existing Code refresh path before the subsequent disconnect event.
+network.networkEvents.on('ws_error', data => event('ws_error', data));
 network.networkEvents.on('disconnect', data => event('disconnected', {
     source: (data && data.source) || 'network',
     reason: (data && data.reason) || (data && data.code != null ? `连接关闭(${data.code})` : '游戏连接已断开'),

@@ -16,7 +16,7 @@ if (process.send || parentPort) {
     });
 }
 
-const { withAutomationLock } = require('../services/automation-lock');
+const { withAutomationLock, AutomationBusyError } = require('../services/automation-lock');
 const { classifyError } = require('../utils/error-classifier');
 
 const { CONFIG } = require('../config/config');
@@ -1525,6 +1525,8 @@ async function runUnifiedTick() {
         const permit = await acquireTaskPermit();
         try {
             await withAutomationLock('scheduler.tick', async () => {
+                // 状态可能在等账号锁期间改变（例如批量好友任务开始让路）。
+                if (!unifiedSchedulerRunning || !loginReady || friendSyncPaused) return;
                 const autoConfig = getAutomation();
                 if (shouldFarm) await runFarmTick(autoConfig);
                 if (shouldHelp) await runHelpTick(autoConfig);
@@ -1854,29 +1856,6 @@ async function startBot(config) {
         loginReady = true;
         if (!accountRunStartedAt) accountRunStartedAt = Date.now();
 
-        // 会话宿主模式：附着到宿主已有会话时，只恢复业务循环并接管所有权，
-        // 不重跑一次性登录启动序列（邀请码/礼包/领奖等），避免重复发包与重复领奖。
-        if (hostedSessionAttached) {
-            startFarmCheckLoop({ externalScheduler: true });
-            startFriendCheckLoop({ externalScheduler: true });
-            if (unifiedSchedulerRunning) {
-                resetUnifiedSchedule();
-                scheduleUnifiedNextTick();
-            } else {
-                startUnifiedScheduler();
-            }
-            initTaskSystem();
-            startDailyRoutineTimer();
-            startStarActivityClaimTimer();
-            startMugeAutomationTimer();
-            startRanchAutomationTimer();
-            startMysteryShopAutoBuyTimer();
-            startPetAutoFeedTimer();
-            try { await activateHostedSession(); } catch { /* ignore */ }
-            syncStatus();
-            return;
-        }
-
         // 出售收益监听
         if (onSellGain) networkEvents.off('sell', onSellGain);
         onSellGain = (sellInfo) => {
@@ -1917,6 +1896,28 @@ async function startBot(config) {
             require('../services/dog-skill-gifts').checkAndClaimDogSkillGifts(pendingCount).catch(() => null);
         };
         networkEvents.on('dogSkillGiftPending', onDogSkillGiftPending);
+
+        // 附着宿主会话也需安装当前 worker 的事件监听，但不重复一次性登录请求。
+        if (hostedSessionAttached) {
+            startFarmCheckLoop({ externalScheduler: true });
+            startFriendCheckLoop({ externalScheduler: true });
+            if (unifiedSchedulerRunning) {
+                resetUnifiedSchedule();
+                scheduleUnifiedNextTick();
+            } else {
+                startUnifiedScheduler();
+            }
+            initTaskSystem();
+            startDailyRoutineTimer();
+            startStarActivityClaimTimer();
+            startMugeAutomationTimer();
+            startRanchAutomationTimer();
+            startMysteryShopAutoBuyTimer();
+            startPetAutoFeedTimer();
+            try { await activateHostedSession(); } catch { /* ignore */ }
+            syncStatus();
+            return;
+        }
 
         // 单次背包请求同步点券和金豆豆，避免登录阶段重复并发查询。
         try {
@@ -2142,8 +2143,6 @@ const MANUAL_WRITE_METHODS = new Set([
 // ===== 批量加好友（applyFriendInvites）=====
 // 逐条 Enter 拿令牌再 ApplyFriend，期间需要独占发包：先把正在跑的自动化等收尾。
 
-// 等待其他自动化让出的上限
-const AUTOMATION_BUSY_TIMEOUT_MS = 60000;
 // 前端按 10 条一批提交，批与批之间会恢复一次；留一段宽限期，
 // 避免下一批刚进来又要等一轮农场 tick（宽限期内来新批次会自动续上）。
 const BATCH_INVITE_RESUME_GRACE_MS = 10000;
@@ -2201,10 +2200,19 @@ function soonestOneShotTaskMs(horizonMs) {
  * 等到真正空闲再动手：没有任务占着账号锁，也不在 settleMs 内撞上一次到点的一次性任务。
  * 用于自动补读等级这类「不着急、绝不能抢任务」的操作。
  */
-async function waitForAutomationQuiet({ settleMs = 15000, maxWaitMs = 120000 } = {}) {
+function assertAutoReadWindow(options = {}) {
+    const { isAutoReadWindow } = require('../services/friend-pool-read-window');
+    if (!isAutoReadWindow() || (Number(options.windowEndAt) > 0 && Date.now() >= Number(options.windowEndAt))) {
+        throw new AutomationBusyError('已离开自动读取时段，本轮跳过读取等级');
+    }
+}
+
+async function waitForAutomationQuiet({ settleMs = 15000, maxWaitMs = 120000, autoReadOptions } = {}) {
     const startedAt = Date.now();
     const { isAutomationBusy } = require('../services/automation-lock');
     while (Date.now() - startedAt < maxWaitMs) {
+        if (autoReadOptions) assertAutoReadWindow(autoReadOptions);
+        if (!loginReady) throw new AutomationBusyError('账号已离线，本轮跳过读取等级');
         if (isAutomationBusy()) {
             await sleepQuiet(1000);
             continue;
@@ -2216,24 +2224,12 @@ async function waitForAutomationQuiet({ settleMs = 15000, maxWaitMs = 120000 } =
         }
         // 再安静观察一小段，确认不是刚好在任务间隙里
         await sleepQuiet(Math.min(settleMs, 5000));
+        if (!loginReady) throw new AutomationBusyError('账号已离线，本轮跳过读取等级');
         if (!isAutomationBusy() && soonestOneShotTaskMs(2000) === 0) {
             return { quiet: true, waitedMs: Date.now() - startedAt };
         }
     }
     return { quiet: false, waitedMs: Date.now() - startedAt };
-}
-
-/** 等待其他自动化任务释放账号锁（automation-lock 是 worker 内统一的忙判据） */
-async function waitForAutomationIdle(timeoutMs = AUTOMATION_BUSY_TIMEOUT_MS) {
-    const startedAt = Date.now();
-    const { isAutomationBusy } = require('../services/automation-lock');
-    while (isAutomationBusy() && Date.now() - startedAt < timeoutMs) {
-        await new Promise((resolve) => setTimeout(resolve, 500));
-    }
-    return {
-        idle: !isAutomationBusy(),
-        waitedMs: Date.now() - startedAt,
-    };
 }
 
 async function handleApiCall(msg) {
@@ -2242,10 +2238,10 @@ async function handleApiCall(msg) {
     }
     const method = String(msg.method);
     try {
-        return await withAutomationLock(`manual.${method}`, () => handleApiCallInternal(msg), { lockTimeoutMs: 30000, taskTimeoutMs: 120000 });
+        return await withAutomationLock(`manual.${method}`, () => handleApiCallInternal(msg), { lockTimeoutMs: 5000, taskTimeoutMs: 120000 });
     } catch (err) {
         if (err && err.errorType === 'automation_busy') {
-            sendToMaster({ type: 'api_response', id: msg.id, result: null, error: err.message, errorType: classifyError(err, { phase: 'manual' }).errorType });
+            sendToMaster({ type: 'api_response', id: msg.id, result: null, error: err.message, errorType: classifyError(err, { phase: 'manual' }).errorType, errorDetails: serializeWorkerError(err) });
             return;
         }
         throw err;
@@ -2254,6 +2250,15 @@ async function handleApiCall(msg) {
 
 async function handleApiCallInternal(msg) {
     const { id, method } = msg;
+    // 离线提醒确认只读取本地实时连接状态，不能排在场景切换/业务锁后。
+    if (method === 'getRuntimeStatus') {
+        const ws = getWs();
+        sendToMaster({
+            type: 'api_response', id,
+            result: { connection: { connected: !!(loginReady && ws && ws.readyState === 1) } }
+        });
+        return;
+    }
     const session = require('../services/ranch-session').ranchSession;
     const enter = method.startsWith('ranch') ? session.inRanch : session.inFarm;
 
@@ -2261,6 +2266,7 @@ async function handleApiCallInternal(msg) {
     // 必须放在租约外——若持有农场租约再等，正在跑的自动化反而拿不到租约，
     // 只会互相卡到超时。
     const isBatchInvite = method === 'applyFriendInvites' || method === 'fetchSharerLevels';
+    let batchPaused = false;
     if (isBatchInvite) {
         if (batchInviteRunning) {
             sendToMaster({
@@ -2270,31 +2276,49 @@ async function handleApiCallInternal(msg) {
             return;
         }
         batchInviteRunning = true;
-        holdFriendSyncPause();
-        log('系统', '批量好友操作开始，已暂停其他自动化进程', {
-            module: 'system', event: '批量好友暂停', method
-        });
-        const { idle, waitedMs } = await waitForAutomationIdle();
-        log('邀请', idle
-            ? `其他自动化已全部让出（等待 ${waitedMs}ms），开始批量好友操作`
-            : `等待自动化收尾超时（${waitedMs}ms），仍开始批量好友操作`, {
-            module: 'friend', event: '批量好友独占', result: idle ? 'idle' : 'timeout'
-        });
-        // 只有「自动补读」触发的读取才等安静窗口；界面上手动点读取要立刻响应
-        const batchArgs = Array.isArray(msg.args) ? msg.args : [];
-        const autoReadCall = method === 'fetchSharerLevels'
-            && batchArgs[1] && typeof batchArgs[1] === 'object' && batchArgs[1].autoRead === true;
-        if (autoReadCall) {
-            const quiet = await waitForAutomationQuiet({ settleMs: 15000, maxWaitMs: 120000 });
-            log('邀请', quiet.quiet
-                ? `已进入空闲窗口（额外等待 ${quiet.waitedMs}ms），开始读取等级`
-                : `安静窗口等待超时（${quiet.waitedMs}ms），仍开始读取等级`, {
-                module: 'friend', event: '读等级空闲窗口', result: quiet.quiet ? 'quiet' : 'timeout'
-            });
-        }
     }
 
     try {
+        if (isBatchInvite) {
+            if (!loginReady) throw new AutomationBusyError('账号已离线，本轮跳过好友任务');
+            const batchArgs = Array.isArray(msg.args) ? msg.args : [];
+            const autoReadCall = method === 'fetchSharerLevels'
+                && batchArgs[1] && typeof batchArgs[1] === 'object' && batchArgs[1].autoRead === true;
+            // 观察空闲窗口时保持调度运行，否则我们暂停的到期 tick 会阻塞自己的空闲判断。
+            if (autoReadCall) {
+                const quiet = await waitForAutomationQuiet({ settleMs: 15000, maxWaitMs: 120000, autoReadOptions: batchArgs[1] });
+                log('邀请', quiet.quiet
+                    ? `已进入空闲窗口（等待 ${quiet.waitedMs}ms），开始读取等级`
+                    : `安静窗口等待超时（${quiet.waitedMs}ms），本轮跳过读取等级`, {
+                    module: 'friend', event: '读等级空闲窗口', result: quiet.quiet ? 'quiet' : 'timeout'
+                });
+                if (!quiet.quiet) throw new AutomationBusyError('账号繁忙，未找到空闲窗口，本轮跳过读取等级');
+            }
+            if (autoReadCall) assertAutoReadWindow(batchArgs[1]);
+            holdFriendSyncPause();
+            batchPaused = true;
+            log('系统', '批量好友操作开始，已暂停其他自动化进程', {
+                module: 'system', event: '批量好友暂停', method
+            });
+            // 统一顺序：先账号锁，再场景租约；等待窗口本身不占用任何锁。
+            return await withAutomationLock(`manual.${method}`, () => {
+                if (!loginReady) throw new AutomationBusyError('账号已离线，本轮跳过好友任务');
+                if (autoReadCall) {
+                    assertAutoReadWindow(batchArgs[1]);
+                    if (soonestOneShotTaskMs(2000) > 0) throw new AutomationBusyError('自动任务即将执行，本轮跳过读取等级');
+                }
+                return session.detached(() => enter(
+                    () => {
+                        if (!loginReady) throw new AutomationBusyError('账号已离线，本轮跳过好友任务');
+                        if (autoReadCall) {
+                            assertAutoReadWindow(batchArgs[1]);
+                            if (soonestOneShotTaskMs(2000) > 0) throw new AutomationBusyError('自动任务即将执行，本轮跳过读取等级');
+                        }
+                        return runWithRequestPriority('foreground', () => handleApiCallInScene(msg));
+                    }, { manual: true }
+                ));
+            }, { lockTimeoutMs: 5000, taskTimeoutMs: 120000 });
+        }
         return await session.detached(() => enter(
             () => runWithRequestPriority('foreground', () => handleApiCallInScene(msg)), { manual: true }
         ));
@@ -2303,7 +2327,7 @@ async function handleApiCallInternal(msg) {
     } finally {
         if (isBatchInvite) {
             batchInviteRunning = false;
-            scheduleFriendSyncResume();
+            if (batchPaused) scheduleFriendSyncResume();
         }
     }
 }

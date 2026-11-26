@@ -72,6 +72,42 @@ case "${1:-start}" in
       exit 1
     fi
     ;;
+  upgrade-host)
+    if [ "${2:-}" != '--confirm-reconnect' ]; then
+      echo '升级会话宿主会断开现有游戏连接并让账号重新连接。确认后执行 ./start.sh gateway-upgrade-host --confirm-reconnect。' >&2
+      exit 2
+    fi
+    if [ ! -f data/.docker-gateway-mode ] || ! host_running; then
+      echo '自动网关模式尚未运行，请先执行 ./start.sh 3。' >&2; exit 1
+    fi
+    # Build before touching the live containers; retain both images for recovery.
+    "${COMPOSE[@]}" build qq-farm-bot
+    old_host_image="$(docker inspect --format '{{.Image}}' "$(host_id)")"
+    docker tag "$old_host_image" qq-farm-session-host:gateway-previous
+    current_id="$("${COMPOSE[@]}" ps -q qq-farm-bot)"
+    if [ -z "$current_id" ]; then
+      echo '后端未运行，无法保存完整回滚镜像，请先恢复后端。' >&2; exit 1
+    fi
+    docker tag "$(docker inspect --format '{{.Image}}' "$current_id")" qq-farm-bot:gateway-previous
+    echo '开始升级会话宿主，账号将重新连接。'
+    "${COMPOSE[@]}" stop qq-farm-bot
+    docker tag qq-farm-bot:latest qq-farm-session-host:gateway
+    if "${COMPOSE[@]}" up -d --no-deps --force-recreate --wait session-host && check_candidate \
+      && "${COMPOSE[@]}" up -d --no-deps --force-recreate --wait qq-farm-bot; then
+      echo '会话宿主与后端升级完成，请在面板确认账号连接状态。'
+    else
+      echo '升级失败，恢复原宿主与后端镜像；恢复过程同样需要重新连接。' >&2
+      "${COMPOSE[@]}" logs --no-color --tail=80 session-host qq-farm-bot >&2 || true
+      "${COMPOSE[@]}" stop qq-farm-bot || true
+      docker tag qq-farm-session-host:gateway-previous qq-farm-session-host:gateway
+      docker tag qq-farm-bot:gateway-previous qq-farm-bot:latest
+      if ! "${COMPOSE[@]}" up -d --no-deps --force-recreate --wait session-host \
+        || ! "${COMPOSE[@]}" up -d --no-deps --force-recreate --wait qq-farm-bot; then
+        echo '自动恢复失败，请保留日志并检查容器状态。' >&2
+      fi
+      exit 1
+    fi
+    ;;
   restart)
     if ! host_running; then echo '会话宿主未运行，请执行 ./start.sh 3。' >&2; exit 1; fi
     "${COMPOSE[@]}" exec -T qq-farm-bot node src/session/check-host.js
@@ -85,5 +121,5 @@ case "${1:-start}" in
     "${COMPOSE[@]}" stop qq-farm-bot
     "${COMPOSE[@]}" run --rm --no-deps --entrypoint node qq-farm-bot scripts/reset-admin-password.js "$@"
     ;;
-  *) echo '用法: docker-gateway.sh [start|update|restart|status|logs|stop|reset-admin]' >&2; exit 2 ;;
+  *) echo '用法: docker-gateway.sh [start|update|upgrade-host --confirm-reconnect|restart|status|logs|stop|reset-admin]' >&2; exit 2 ;;
 esac

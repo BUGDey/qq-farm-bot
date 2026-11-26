@@ -10,7 +10,7 @@
  * 1. 以账号为粒度串行（同一账号同一时刻只允许一个自动任务在跑）；
  * 2. 可重入：任务内部再次调用不会被自己卡死（AsyncLocalStorage 记录持有栈）；
  * 3. 等锁超时抛 AutomationBusyError（errorType=automation_busy），调用方按"本轮跳过"处理；
- * 4. 单任务超时只记日志并释放锁，避免一次卡死把账号永久锁住；
+ * 4. 单任务超时向调用方报错，未结束的任务仍持锁，避免后台继续运行时并发发包；
  * 5. 心跳 / ACE / 只读查询不进这把锁（由调用方决定），避免影响实时性。
  */
 
@@ -92,9 +92,12 @@ function releaseTurn(lock) {
     lock.current = null;
 }
 
-function runWithTimeout(task, timeoutMs, name) {
+function runWithTimeout(task, timeoutMs, name, entry) {
+    const running = Promise.resolve().then(task);
+    entry.pending.add(running);
+    running.then(() => entry.pending.delete(running), () => entry.pending.delete(running));
     const limit = Number(timeoutMs) || DEFAULT_TASK_TIMEOUT_MS;
-    if (!Number.isFinite(limit) || limit <= 0) return task();
+    if (!Number.isFinite(limit) || limit <= 0) return running;
     return new Promise((resolve, reject) => {
         let settled = false;
         const timer = setTimeout(() => {
@@ -103,15 +106,12 @@ function runWithTimeout(task, timeoutMs, name) {
             reject(new Error(`自动任务 ${name} 执行超时（${Math.round(limit / 1000)}s）`));
         }, limit);
         if (timer.unref) timer.unref();
-        Promise.resolve()
-            .then(task)
-            .then(value => {
-                if (settled) return;
-                settled = true;
-                clearTimeout(timer);
-                resolve(value);
-            })
-            .catch(err => {
+        running.then(value => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            resolve(value);
+        }).catch(err => {
                 if (settled) return;
                 settled = true;
                 clearTimeout(timer);
@@ -140,7 +140,7 @@ async function withAutomationLock(name, task, options = {}) {
         const entry = held.get(key);
         entry.depth += 1;
         try {
-            return await runWithTimeout(task, options.taskTimeoutMs, label);
+            return await runWithTimeout(task, options.taskTimeoutMs, label, entry);
         } finally {
             entry.depth -= 1;
         }
@@ -150,24 +150,35 @@ async function withAutomationLock(name, task, options = {}) {
     await takeTurn(lock, options.lockTimeoutMs, label);
 
     const nextHeld = new Map(held || []);
-    const entry = { depth: 1, name: label, active: true };
+    const entry = { depth: 1, name: label, active: true, pending: new Set() };
+    lock.current = label;
     nextHeld.set(key, entry);
     lock.totalRuns += 1;
     const startAt = Date.now();
     try {
-        return await heldStore.run(nextHeld, () => runWithTimeout(task, options.taskTimeoutMs, label));
+        return await heldStore.run(nextHeld, () => runWithTimeout(task, options.taskTimeoutMs, label, entry));
     } catch (err) {
         if (err && /执行超时/.test(String(err.message || ''))) {
             lock.totalTimeouts += 1;
             try {
-                console.warn(`[automation-lock] ${label} 超时，已释放账号锁（耗时 ${Date.now() - startAt}ms）`);
+                console.warn(`[automation-lock] ${label} 超时，等待任务结束后释放账号锁（耗时 ${Date.now() - startAt}ms）`);
             } catch { /* 忽略日志异常 */ }
         }
         throw err;
     } finally {
-        // 释放前先标记失效：此后这条调用链上的后续代码不再算作持锁
-        entry.active = false;
-        releaseTurn(lock);
+        const release = () => {
+            entry.active = false;
+            releaseTurn(lock);
+        };
+        if (entry.pending.size === 0) release();
+        else {
+            // 超时只结束等待，不能取消 JS Promise。连同嵌套任务一起收尾后再交接锁。
+            const drain = async () => {
+                while (entry.pending.size > 0) await Promise.allSettled([...entry.pending]);
+                release();
+            };
+            void drain();
+        }
     }
 }
 

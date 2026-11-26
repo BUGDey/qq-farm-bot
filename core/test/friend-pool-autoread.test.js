@@ -41,6 +41,12 @@ function loadModules() {
     pool,
     autoRead,
     dir,
+    restart() {
+      delete require.cache[poolPath];
+      delete require.cache[autoPath];
+      this.pool = require(poolPath);
+      this.autoRead = require(autoPath);
+    },
     restore() {
       delete require.cache[poolPath];
       delete require.cache[autoPath];
@@ -70,184 +76,57 @@ function seedItems(pool, count) {
   pool.upsertInviteItems(items);
 }
 
-test('每批最多 5 条、微信账号轮换使用，并累计本周期进度', async (t) => {
-  const ctx = loadModules();
-  t.after(() => ctx.restore());
-  seedItems(ctx.pool, 12);
-  const base = Date.now();
-  const calls = [];
-  const result = await ctx.autoRead.maybeRunDailyAutoRead({
-    accounts,
-    now: () => base,
-    sleep: async () => {},
-    callWorkerApi: async (accountId, method, payload) => {
-      calls.push({ accountId: String(accountId), method, size: payload.length });
-      return { total: payload.length, ok: payload.length, failed: 0 };
-    },
-  });
-
-  assert.equal(result.ok, true);
-  assert.equal(result.read, 12);
-  assert.equal(calls.length, 3, '12 条 / 每批 5 条 → 3 批');
-  for (const call of calls) {
-    assert.equal(call.method, 'fetchSharerLevels');
-    assert.ok(call.size <= 5, `每批最多 5 条，实际 ${call.size}`);
-    assert.notEqual(call.accountId, '4', 'QQ 账号不参与');
+const at = text => Date.parse(`2026-11-26T${text}+08:00`);
+test('北京时间边界：02点开始，06点截止，白天不调用 worker', async t => {
+  const ctx = loadModules(); t.after(() => ctx.restore()); seedItems(ctx.pool, 20);
+  let clock = at('01:59:59'); let calls = 0;
+  const deps = { accounts, now: () => clock, callWorkerApi: async (_, __, rows, opts) => {
+    calls++; assert.equal(rows.length, 10); assert.equal(opts.windowEndAt, at('06:00:00'));
+    clock = at('06:00:00'); return { total: 10, ok: 10 };
+  } };
+  assert.equal((await ctx.autoRead.maybeRunDailyAutoRead(deps)).skipped, true);
+  clock = at('02:00:00'); assert.equal((await ctx.autoRead.maybeRunDailyAutoRead(deps)).read, 10);
+  assert.equal(calls, 1);
+  assert.equal((await ctx.autoRead.maybeRunDailyAutoRead(deps)).skipped, true);
+});
+test('每账号五批十人，批间十分钟，轮后半小时，重启保留', async t => {
+  const ctx = loadModules(); t.after(() => ctx.restore()); seedItems(ctx.pool, 100);
+  let clock = at('02:00:00'); let calls = 0;
+  const deps = { accounts: [accounts[0]], now: () => clock, callWorkerApi: async (_, __, rows) => {
+    calls++; clock += 1000; return { total: rows.length, ok: rows.length };
+  } };
+  for (let batch = 1; batch <= 5; batch++) {
+    const result = await ctx.autoRead.maybeRunDailyAutoRead(deps); assert.equal(result.read, 10);
+    const info = ctx.pool.getAutoReadState().accounts['1'];
+    assert.equal(info.roundBatches, batch % 5);
+    assert.equal(info.cooldownUntil, clock + (batch === 5 ? 1800000 : 600000));
+    ctx.restart(); clock = info.cooldownUntil - 1;
+    assert.equal((await ctx.autoRead.maybeRunDailyAutoRead(deps)).skipped, true);
+    clock++;
   }
-  assert.equal(new Set(calls.map(call => call.accountId)).size, 3, '三批分别换不同账号');
-  assert.equal(result.cycleRead, 12);
-  assert.equal(result.cycleTarget, 400);
-  assert.equal(ctx.autoRead.CYCLE_MS, 48 * 60 * 60 * 1000);
-  const state = ctx.pool.getAutoReadState();
-  assert.equal(state.readInCycle, 12);
-  assert.equal(Object.keys(state.accounts).length, 3);
-  assert.equal(result.remaining, 12, '假 worker 不写等级，条目仍是待读');
+  assert.equal(calls, 5); await ctx.autoRead.maybeRunDailyAutoRead(deps); assert.equal(calls, 6);
 });
-
-test('本周期 400 条读完后跳过，48 小时后自动开新周期', async (t) => {
-  const ctx = loadModules();
-  t.after(() => ctx.restore());
-  seedItems(ctx.pool, 2);
-  const base = Date.now();
-  const ok = async (accountId, method, payload) => ({ total: payload.length, ok: payload.length, failed: 0 });
-
-  // 伪造「本周期已读满 400 条」
-  ctx.pool.markAutoReadRun({ cycleStartedAt: base, readInCycle: 400, now: base - 10 * 60 * 1000 });
-
-  const full = await ctx.autoRead.maybeRunDailyAutoRead({
-    accounts,
-    now: () => base,
-    sleep: async () => {},
-    callWorkerApi: async () => { throw new Error('不应该被调用'); },
-  });
-  assert.equal(full.skipped, true);
-  assert.match(String(full.reason), /400 条已读完/);
-  assert.equal(full.nextCycleAt, base + ctx.autoRead.CYCLE_MS);
-
-  const nextCycle = await ctx.autoRead.maybeRunDailyAutoRead({
-    accounts,
-    now: () => base + ctx.autoRead.CYCLE_MS + 60 * 1000,
-    sleep: async () => {},
-    callWorkerApi: ok,
-  });
-  assert.equal(nextCycle.ok, true);
-  assert.ok(nextCycle.read >= 1);
-  assert.equal(nextCycle.cycleRead, nextCycle.read, '新周期从 0 开始累计');
-});
-
-test('账号不可用时换号，都不可用就跳过这一轮', async (t) => {
-  const ctx = loadModules();
-  t.after(() => ctx.restore());
-  seedItems(ctx.pool, 2);
-  const base = Date.now();
-
-  let attempt = 0;
-  const first = await ctx.autoRead.maybeRunDailyAutoRead({
-    accounts,
-    now: () => base,
-    sleep: async () => {},
-    callWorkerApi: async (accountId, method, payload) => {
-      attempt += 1;
-      if (attempt === 1) throw new Error('账号未运行');
-      return { total: payload.length, ok: payload.length, failed: 0 };
-    },
-  });
-  assert.equal(first.ok, true);
-  assert.equal(first.batches, 1);
-
-  seedItems(ctx.pool, 2);
-  const second = await ctx.autoRead.maybeRunDailyAutoRead({
-    accounts,
-    now: () => base + 5 * 60 * 1000,
-    sleep: async () => {},
-    callWorkerApi: async () => { throw new Error('账号未运行'); },
-  });
-  assert.equal(second.skipped, true);
-  assert.match(String(second.reason), /账号都不可用/);
-});
-
-test('getAutoReadStatus 汇报待读条数、周期进度与账号使用时间', async (t) => {
-  const ctx = loadModules();
-  t.after(() => ctx.restore());
-  seedItems(ctx.pool, 2);
-  const base = Date.now();
-
-  const before = ctx.autoRead.getAutoReadStatus(base);
-  assert.equal(before.running, false);
-  assert.equal(before.missing, 2);
-  assert.deepEqual(before.accounts, []);
-  assert.equal(before.cycleRead, 0);
-  assert.equal(before.cycleTarget, 400);
-  assert.equal(before.cycleMs, 48 * 60 * 60 * 1000);
-
-  await ctx.autoRead.maybeRunDailyAutoRead({
-    accounts,
-    now: () => base,
-    sleep: async () => {},
-    callWorkerApi: async (accountId, method, payload) => ({ total: payload.length, ok: payload.length, failed: 0 }),
-  });
-
-  const after = ctx.autoRead.getAutoReadStatus(base + 60 * 1000);
-  assert.equal(after.running, false);
-  assert.equal(after.missing, 2);
-  assert.equal(after.cycleRead, 2);
-  assert.ok(after.accounts.length >= 1);
-  for (const entry of after.accounts) {
-    assert.deepEqual(Object.keys(entry).sort(), ['accountId', 'lastRunAt']);
-    assert.equal(entry.lastRunAt, base);
-  }
-  assert.ok(after.nextCycleAt > base);
-  assert.ok(after.cycleRemainingMs > 0 && after.cycleRemainingMs <= after.cycleMs);
-});
-
-test('号池资料齐全时跳过', async (t) => {
-  const ctx = loadModules();
-  t.after(() => ctx.restore());
+test('串行使用所有在线微信账号，不受旧400配额和五账号限制', async t => {
+  const ctx = loadModules(); t.after(() => ctx.restore()); seedItems(ctx.pool, 100);
+  ctx.pool.markAutoReadRun({ readInCycle: 400, cycleStartedAt: at('02:00:00') });
+  const used = []; let active = 0;
   const result = await ctx.autoRead.maybeRunDailyAutoRead({
-    accounts,
-    sleep: async () => {},
-    callWorkerApi: async () => { throw new Error('不应该被调用'); },
+    accounts: Array.from({ length: 8 }, (_, i) => ({ id: i + 1, platform: 'wx' })).concat({ id: 9, platform: 'qq' }),
+    isAccountAvailable: id => id !== '2', now: () => at('03:00:00'),
+    callWorkerApi: async (id, _, rows) => { assert.equal(active++, 0); await Promise.resolve(); active--; used.push(id); return { total: rows.length, ok: rows.length }; }
   });
-  assert.equal(result.skipped, true);
-  assert.equal(result.reason, '号池资料已齐全');
+  assert.equal(new Set(used).size, 7); assert.equal(result.read, 70); assert.ok(!used.includes('2'));
 });
-
-test('距上一条不足 2 分钟时先跳过（少量多次但不刷）', async (t) => {
-  const ctx = loadModules();
-  t.after(() => ctx.restore());
-  seedItems(ctx.pool, 1);
-  const base = Date.now();
-  const ok = async (accountId, method, payload) => ({ total: payload.length, ok: payload.length, failed: 0 });
-  await ctx.autoRead.maybeRunDailyAutoRead({ accounts, now: () => base, sleep: async () => {}, callWorkerApi: ok });
-  seedItems(ctx.pool, 1);
-  const result = await ctx.autoRead.maybeRunDailyAutoRead({
-    accounts,
-    now: () => base + 30 * 1000,
-    sleep: async () => {},
-    callWorkerApi: ok,
-  });
-  assert.equal(result.skipped, true);
-  assert.match(String(result.reason), /不足 2 分钟/);
-});
-
-test('读取失败的错误会同步进号池条目', async (t) => {
-  const ctx = loadModules();
-  t.after(() => ctx.restore());
-  seedItems(ctx.pool, 1);
-  const uid = ctx.pool.getItemsMissingProfile(10)[0].uid;
-
-  ctx.pool.markProfileError(uid, '拜访关闭（1002007）：对方未开放拜访', 'read');
-  const readItem = ctx.pool.getPoolSnapshot().entries.find(e => e.uid === uid);
-  assert.match(String(readItem.lastReadError), /1002007/);
-  assert.equal(readItem.readFailCount, 1);
-
-  ctx.pool.markProfileError(uid, '分享链接失效：链接已过期', 'apply');
-  const applyItem = ctx.pool.getPoolSnapshot().entries.find(e => e.uid === uid);
-  assert.match(String(applyItem.lastApplyError), /链接已过期/);
-  assert.equal(applyItem.applyFailCount, 1);
-
-  // 读取成功后清掉上一次的读取错误
-  ctx.pool.updateItemProfile(uid, { level: 30, levelFetchedAt: Date.now() });
-  const fixed = ctx.pool.getPoolSnapshot().entries.find(e => e.uid === uid);
-  assert.ok(!fixed.lastReadError, '成功读取后应清除读取错误');
+test('繁忙或中断持久冷却；部分结果推进后换号；重叠tick不重复发包', async t => {
+  const ctx = loadModules(); t.after(() => ctx.restore()); seedItems(ctx.pool, 50);
+  let release; const gate = new Promise(resolve => { release = resolve; }); let count = 0;
+  const deps = { accounts, now: () => at('03:00:00'), callWorkerApi: async (_, __, rows) => {
+    count++; if (count === 1) { await gate; return { total: 3, ok: 3, interrupted: true }; }
+    if (count === 2) throw Object.assign(new Error('busy'), { errorType: 'automation_busy' });
+    return { total: rows.length, ok: rows.length };
+  } };
+  const pending = ctx.autoRead.maybeRunDailyAutoRead(deps);
+  assert.equal((await ctx.autoRead.maybeRunDailyAutoRead(deps)).skipped, true); release();
+  const result = await pending; assert.equal(result.read, 13); assert.equal(count, 3);
+  assert.equal(Object.keys(ctx.pool.getAutoReadState().accounts).length, 3);
 });

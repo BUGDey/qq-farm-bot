@@ -2,6 +2,28 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 
 const { createAutoCodeRefreshService } = require('../src/runtime/auto-code-refresh');
+const adapter = require('../src/services/wx-login-adapter');
+
+test('stopping during an in-flight Code request prevents persistence and restart', async t => {
+  const previous = adapter.getFarmCode;
+  let release;
+  adapter.getFarmCode = () => new Promise(resolve => { release = resolve; });
+  t.after(() => { adapter.getFarmCode = previous; });
+  let writes = 0; let restarts = 0;
+  const service = createAutoCodeRefreshService({
+    store: { getAutoCodeRefresh: () => ({ enabled: true }) },
+    getAccounts: () => ({ accounts: [{ id: '1', platform: 'wx', wxid: 'wx', loginBuffer: 'buffer' }] }),
+    addOrUpdateAccount: () => { writes++; },
+    resolveWorkerControls: () => ({ restartWorker: () => { restarts++; } }),
+    log: () => {}, addAccountLog: () => {},
+  });
+  const pending = service.refreshAccountCode('1');
+  service.stopAccount('1');
+  release({ Success: true, Data: { code: 'new-code' } });
+  assert.equal(await pending, false);
+  assert.equal(writes, 0); assert.equal(restarts, 0);
+  assert.equal(service.scheduleRelogin('1'), false);
+});
 
 function createService(account, logs) {
   return createAutoCodeRefreshService({

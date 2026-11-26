@@ -29,6 +29,9 @@ const fs = require('node:fs');
 /** 申请后等待通过的窗口：超过仍未通过就显示为「已过期」（不是失败，只是还没同意） */
 const APPLY_PENDING_WINDOW_MS = 24 * 60 * 60 * 1000;
 
+/** 自动好友探查：每账号从 RPC 结束起冷却 10 分钟，手动读取不使用此状态。 */
+const ACCOUNT_COOLDOWN_MS = 10 * 60 * 1000;
+
 const POOL_VERSION = 2;
 
 /** @type {{version:number, items:Object<string,Object>, applies:Object<string,Object>}|null} */
@@ -255,6 +258,23 @@ function getAutoReadState() {
   return { ...(pool.autoRead || {}) };
 }
 
+function markAutoReadAccountCooldown(accountId, now = Date.now(), options = {}) {
+  const key = String(accountId ?? '');
+  if (!key) return;
+  const pool = loadPool();
+  const previous = pool.autoRead || {};
+  const accounts = { ...(previous.accounts || {}) };
+  const previousBatches = Number(accounts[key]?.roundBatches) || 0;
+  const completed = previousBatches + 1;
+  const roundDone = completed >= (options.batchesPerRound || 5);
+  accounts[key] = { ...accounts[key], lastAttemptAt: Number(now),
+    roundBatches: roundDone ? 0 : completed,
+    cooldownUntil: Number(now) + (roundDone ? (options.roundCooldownMs || 30 * 60 * 1000) : ACCOUNT_COOLDOWN_MS) };
+  pool.autoRead = { ...previous, accounts };
+  savePool();
+  return accounts[key];
+}
+
 function markAutoReadRun(info = {}) {
   const pool = loadPool();
   const previous = pool.autoRead || {};
@@ -262,7 +282,7 @@ function markAutoReadRun(info = {}) {
   const accounts = (previous.accounts && typeof previous.accounts === 'object') ? { ...previous.accounts } : {};
   const accountId = String(info.lastAccountId || '');
   // 每个账号单独记上次读取时间，供轮换时挑最久没用的那个
-  if (accountId) accounts[accountId] = { lastRunAt: nowMs };
+  if (accountId) accounts[accountId] = { ...accounts[accountId], lastRunAt: nowMs };
   const cycleStartedAt = Number(info.cycleStartedAt) > 0
     ? Number(info.cycleStartedAt)
     : (Number(previous.cycleStartedAt) || nowMs);
@@ -1035,6 +1055,8 @@ module.exports = {
   getItemsMissingProfile,
   getAutoReadState,
   markAutoReadRun,
+  markAutoReadAccountCooldown,
+  ACCOUNT_COOLDOWN_MS,
   DOG_BREEDS,
   NO_DOG,
   UNKNOWN_BREED,

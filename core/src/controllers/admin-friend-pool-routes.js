@@ -13,8 +13,6 @@
 const friendPool = require('../services/friend-pool');
 const { parseShareLink } = require('../services/invite');
 
-/** 单次导入上限：再多请分批，避免一次请求占满事件循环 */
-const MAX_IMPORT_ITEMS = 500;
 
 /**
  * 把一行文本解析成号池条目：
@@ -189,11 +187,6 @@ function registerAdminFriendPoolRoutes({
         res.status(400).json({ ok: false, error: '没有可导入的分享链接：每行需要包含 uid 和 openid' });
         return;
       }
-      if (items.length > MAX_IMPORT_ITEMS) {
-        res.status(400).json({ ok: false, error: `单次最多导入 ${MAX_IMPORT_ITEMS} 条，请分批处理` });
-        return;
-      }
-
       const { added, updated } = friendPool.upsertInviteItems(items);
       const { summary } = friendPool.getPoolOverview();
       res.json({ ok: true, data: { total: items.length, added, updated, summary } });

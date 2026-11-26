@@ -24,6 +24,8 @@ function createAutoCodeRefreshService(deps) {
 
   const scheduler = createScheduler('auto_code_refresh');
   const recoveryState = new Map();
+  const stopped = new Set();
+  const generations = new Map();
   const reloginStreak = new Map();
   const MAX_DAILY_RECOVERIES = 8;
   const MAX_CONSECUTIVE_FAILURES = 3;
@@ -81,6 +83,10 @@ function createAutoCodeRefreshService(deps) {
   }
 
   async function refreshAccountCode(accountId, reason = 'timer') {
+    const key = String(accountId);
+    if (stopped.has(key)) return false;
+    const generation = generations.get(key) || 0;
+    const cancelled = () => stopped.has(key) || (generations.get(key) || 0) !== generation;
     const account = findAccount(accountId);
     if (!account) return false;
 
@@ -108,11 +114,13 @@ function createAutoCodeRefreshService(deps) {
 
     try {
       const code = await requestFarmCode(account);
+      if (cancelled()) return false;
       const nextAccount = { ...account, code };
       addOrUpdateAccount(nextAccount);
 
       const controls = typeof resolveWorkerControls === 'function' ? (resolveWorkerControls() || {}) : {};
-      if (typeof controls.restartWorker === 'function') controls.restartWorker(nextAccount);
+      if (typeof controls.restartWorker === 'function') await controls.restartWorker(nextAccount, { canStart: () => !cancelled() });
+      if (cancelled()) return false;
 
       addAccountLog('auto_code_refresh', `自动刷新 Code 成功，已重启账号: ${  account.name}`,
         account.id, account.name, { reason });
@@ -124,6 +132,7 @@ function createAutoCodeRefreshService(deps) {
       reloginStreak.delete(String(accountId));
       return true;
     } catch (err) {
+      if (cancelled()) return false;
       if (recovery) recovery.failures += 1;
       addAccountLog('auto_code_refresh_failed', `自动刷新 Code 失败: ${  err.message}`,
         account.id, account.name, { reason });
@@ -136,6 +145,7 @@ function createAutoCodeRefreshService(deps) {
   }
 
   function scheduleAccount(accountId) {
+    stopped.delete(String(accountId));
     const cfg = normalizeConfig(accountId);
     const taskName = getTaskName(accountId);
     scheduler.clear(taskName);
@@ -193,17 +203,21 @@ function createAutoCodeRefreshService(deps) {
     const data = getAccounts();
     const accounts = Array.isArray(data && data.accounts) ? data.accounts : [];
     for (const account of accounts) {
-      scheduleAccount(account.id);
+      if (!stopped.has(String(account.id))) scheduleAccount(account.id);
     }
   }
 
   function stopAccount(accountId) {
+    const key = String(accountId);
+    stopped.add(key);
+    generations.set(key, (generations.get(key) || 0) + 1);
     scheduler.clear(getTaskName(accountId));
     scheduler.clear(getKeepaliveTaskName(accountId));
     scheduler.clear(`relogin_${String(accountId || '')}`);
   }
 
   function scheduleRelogin(accountId, reason = 'offline') {
+    if (stopped.has(String(accountId))) return false;
     const cfg = normalizeConfig(accountId);
     if (!cfg.enabled) return false;
     const account = findAccount(accountId);

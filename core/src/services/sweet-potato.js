@@ -268,7 +268,7 @@ async function getRecords() {
     })).sort((a, b) => b.timestamp - a.timestamp);
 }
 
-async function getFriendQuotes(offset, canContinue = () => true, fresh = false) {
+async function getFriendQuotes(offset, canContinue = () => true, fresh = false, deadline = Date.now() + 5_000) {
     if (!Number.isSafeInteger(offset) || offset < 0) throw new Error('好友比价页码无效');
     const friends = await require('./friend').getFriendsList();
     const day = quoteDayFormatter.format(getServerTimeSec() * 1000);
@@ -276,10 +276,13 @@ async function getFriendQuotes(offset, canContinue = () => true, fresh = false) 
         completeQuotes.clear();
         quoteCacheDay = day;
     }
+    // Yield between RPCs: a single game request already has a 20s network
+    // timeout. Do not multiply that wait by ten or shorten it (which disconnects
+    // the game session on timeout). Always allow one row so slow pages advance.
     const page = friends.slice(offset, offset + 10);
     const rows = [];
     for (const friend of page) {
-        if (!isSweetPotatoActive() || !canContinue()) break;
+        if (!isSweetPotatoActive() || !canContinue() || (rows.length && Date.now() >= deadline)) break;
         try {
             const cached = fresh ? null : completeQuotes.get(friend.gid);
             const quote = cached || await getQuote(friend.gid);
@@ -289,17 +292,19 @@ async function getFriendQuotes(offset, canContinue = () => true, fresh = false) 
             rows.push({ name: friend.name, gid: friend.gid, quote: null });
         }
     }
-    return { rows, total: friends.length, nextOffset: offset + page.length < friends.length ? offset + page.length : null };
+    const next = offset + rows.length;
+    return { rows, total: friends.length, nextOffset: next < friends.length ? next : null };
 }
 
 async function operateSweetPotato(action, input = {}) {
     if (action === 'claim') return { ok: true, ...await claimSweetPotatoSeeds() };
     if (!isSweetPotatoActive() || !isConnected()) throw new Error('以薯换福当前不可用');
     if (['commission', 'sell', 'exchange'].includes(action)) return trade(action, input);
+    const quoteDeadline = Date.now() + 5_000;
     const progress = await readGroup();
     if (!progress.active) throw new Error('以薯换福当前不可用');
     if (action === 'records') return { ok: true, records: await getRecords() };
-    if (action === 'quotes' && !progress.settlement) return { ok: true, ...await getFriendQuotes(input.offset ?? 0) };
+    if (action === 'quotes' && !progress.settlement) return { ok: true, ...await getFriendQuotes(input.offset ?? 0, undefined, false, quoteDeadline) };
     throw new Error('当前阶段无法执行此操作');
 }
 

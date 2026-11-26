@@ -221,7 +221,12 @@ async function dispatch(peer, frame) {
         if (!session || session.accountKey !== params.accountKey || session.sessionId !== params.sessionId) {
             throw new Error('已在线会话不匹配');
         }
-        if (session.owner && session.owner.instanceId !== peer.instanceId) {
+        // A replacement account worker may connect before its old IPC peer has
+        // closed, even inside the same backend instance. Session identity above
+        // and the writer-lock handshake authorize takeover; peer identity, not
+        // backend instance identity, determines whether ownership must move.
+        if (peer.session) throw new Error('会话仍由另一个连接持有');
+        if (session.owner && session.owner !== peer) {
             const previousOwner = session.owner;
             session.unbind(previousOwner);
             previousOwner.socket.destroy();
@@ -238,7 +243,9 @@ async function dispatch(peer, frame) {
         }
     }
     if (op === 'stopAccount') {
-        if (session && session.accountKey === params.accountKey && (!session.owner || session.owner.instanceId === peer.instanceId)) {
+        if (session) {
+            if (session.accountKey !== params.accountKey) throw new Error('停止账号失败：会话凭据不匹配');
+            if (session.owner && session.owner.instanceId !== peer.instanceId) throw new Error('停止账号失败：会话已由其他后端接管');
             await session._stop('账号已停止');
         }
         return {};

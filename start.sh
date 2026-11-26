@@ -946,6 +946,7 @@ case "$ACTION" in
   3|gateway)    run_gateway ;;
   4|reset-admin|resetpass) cmd_reset_admin ;;
   update|gateway-update) run_gateway_command update ;;
+  gateway-upgrade-host) shift; run_gateway_command upgrade-host "$@" ;;
   dev)          run_dev ;;
   stop)         cmd_stop ;;
   restart)      cmd_restart ;;
@@ -978,6 +979,8 @@ case "$ACTION" in
 
   运维
     update          网关模式在线更新（只替换后端，保留会话宿主）
+    gateway-upgrade-host --confirm-reconnect
+                    升级网关宿主与后端（账号会断开并重新连接）
     stop            停止服务
     restart         重启服务
     logs            查看日志
@@ -996,7 +999,7 @@ EOF
     ;;
   *)
     err "未知参数: $ACTION"
-    echo "用法: $0 [菜单|1|2|3|4|update|dev|stop|restart|logs|status|reset-admin]"
+    echo "用法: $0 [菜单|1|2|3|4|update|gateway-upgrade-host|dev|stop|restart|logs|status|reset-admin]"
     exit 1
     ;;
 esac

@@ -2,8 +2,8 @@
 /**
  * 好友号池「自动读等级」状态条。
  *
- * 后端在空闲时自动补读等级/犬种：每 48 小时一个周期、周期内最多读 400 条，
- * 所有在跑的微信账号轮换使用。这里展示本周期进度和下一次周期开始的倒计时。
+ * 后端在北京时间 02:00–06:00 的空闲时段自动补读等级/犬种。
+ * 在线微信账号轮换执行，这里展示批次进度和下次可执行时间。
  * 每 20 秒刷新一次；组件自身不发请求以外的副作用。
  */
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
@@ -27,13 +27,11 @@ interface AutoReadStatus {
   lastResult: { total?: number; ok?: number; failed?: number } | null
   missing: number
   accounts: AutoReadAccount[]
-  cycleStartedAt: number
-  cycleRead: number
-  cycleTarget: number
-  nextCycleAt: number
-  cycleRemainingMs: number
-  cycleMs: number
-  minTickGapMs: number
+  windowActive: boolean
+  nextWindowAt: number
+  windowEndAt: number
+  nextAvailableAt: number
+  timeZone: string
 }
 
 const props = withDefaults(defineProps<{ accountId?: string; refreshMs?: number }>(), {
@@ -100,18 +98,16 @@ const text = computed(() => {
     const detail = r.ok != null ? `（成功 ${r.ok ?? 0}，失败 ${r.failed ?? 0}）` : ''
     parts.push(`最近 ${formatTime(s.lastRunAt)}${detail}`)
   }
-  const target = Number(s.cycleTarget) || 400
-  const read = Number(s.cycleRead) || 0
-  parts.push(`本周期已读 ${read}/${target}`)
-  if (read >= target) parts.push(`本周期已读完，${formatLeft(s.cycleRemainingMs)} 后开启下一周期`)
-  else if (Number(s.cycleRemainingMs) > 0) parts.push(`${formatLeft(s.cycleRemainingMs)} 后重置周期额度`)
+  if (!s.windowActive) parts.push(`等待北京时间 02:00–06:00，${formatLeft(s.nextWindowAt - now.value)} 后进入时段`)
+  else if (s.nextAvailableAt > now.value) parts.push(`账号冷却中，${formatLeft(s.nextAvailableAt - now.value)} 后可继续`)
+  else parts.push('等待在线微信账号空闲')
   return parts.join(' · ')
 })
 
 const hint = computed(() => {
   const s = status.value
   if (!s) return ''
-  const bits: string[] = ['每 48 小时最多读 400 条，所有在跑的微信账号轮换使用']
+  const bits: string[] = ['仅北京时间 02:00–06:00，所有在线可用微信账号轮换；每次最多 10 人，每账号一轮 5 次，批次结束后间隔 10 分钟，第 5 次后冷却 30 分钟；查询前等待自动任务结束']
   if (s.lastAccountId) bits.push(`最近使用账号 ${s.lastAccountId}`)
   if (s.lastError) bits.push(`上轮问题：${s.lastError}`)
   return bits.join('；')
