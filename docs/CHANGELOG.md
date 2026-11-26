@@ -49,10 +49,19 @@ flowchart TB
     CH --> CI[2026-11-25 · v2.19.0<br/>以薯换福活动与自动化]
     CI --> CJ[2026-11-25 · v2.19.1<br/>以薯换福完整玩法与主题修复]
     CJ --> CK[2026-11-26 · 本地待发布<br/>夜间资料补读与账号停止修复]
-    class A,B,C,D,E,F,G,H,I,J,K,L,M,N,O,P,Q,R,S,T,U,V,W,X,Y,Z,AA,AB,AC,AD,AE,AF,AG,AH,AI,AJ,AK,AL,AM,AN,AO,AP,AQ,AR,AS,AT,AU,AV,AW,AX,AY,AZ,BC,BE,BG,BH,BI,BK,BL,BM,BN,BO,BP,BQ,BR,BS,BT,BU,BV,BW,BX,BY,BZ,CA,CB,CC,CD,CE,CF,CG,CH,CI,CJ seed;
+    CK --> CL[2026-11-26 · v2.19.1<br/>内存诊断与采样导出]
+    class A,B,C,D,E,F,G,H,I,J,K,L,M,N,O,P,Q,R,S,T,U,V,W,X,Y,Z,AA,AB,AC,AD,AE,AF,AG,AH,AI,AJ,AK,AL,AM,AN,AO,AP,AQ,AR,AS,AT,AU,AV,AW,AX,AY,AZ,BC,BE,BG,BH,BI,BK,BL,BM,BN,BO,BP,BQ,BR,BS,BT,BU,BV,BW,BX,BY,BZ,CA,CB,CC,CD,CE,CF,CG,CH,CI,CJ,CK,CL seed;
 ```
 
 ## 详细记录
+
+### 2026-11-26 · v2.19.1 · 内存诊断采样
+
+- 管理员系统配置新增立即采样、JSON 导出；后台启动后及每 5 分钟采样，最多保留 288 份，后端重启后重新累计。
+- 采集后端主线程、账号线程与独立会话宿主的堆、外部内存、ArrayBuffer、WASM 内存，以及待处理请求、调度任务和主要缓存数量；只读取本地统计，不触发游戏请求或强制 GC。
+- 同进程 RSS 只按进程统计，ArrayBuffer 已包含于 external，导出附带统计口径；采集并发受限、同轮请求合并，超时或旧宿主不支持时标记不完整。
+- 方式 3 部署须升级独立宿主才能采集完整宿主数据，会有一次重连；仅更新后端仍可采集后端数据。
+
 
 ### 2026-11-26 · 本地待发布 · 抓包登录展示配置
 

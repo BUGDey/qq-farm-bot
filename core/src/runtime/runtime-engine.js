@@ -203,6 +203,33 @@ function createRuntimeEngine(options = {}) {
         refreshAccountCode: autoCodeRefresh.refreshAccountCode
     };
     const dataProvider = createDataProvider(dataProviderDeps);
+    const { createMemoryDiagnostics, readThreadMemory, mapLimited } = require('./memory-diagnostics');
+    const memoryDiagnostics = createMemoryDiagnostics({ collect: async () => {
+        const main = readThreadMemory({ includeRss: true });
+        const entries = Object.entries(workers);
+        const workerSamples = await mapLimited(entries, 4, async ([accountId, worker]) => {
+            const base = { accountId, generation: worker.generation,
+                pendingRequests: worker.requests ? worker.requests.size : 0 };
+            if (worker.stopping) return { ...base, partial: true, reason: 'stopping' };
+            try {
+                const result = await callWorkerApi(accountId, 'getMemoryDiagnostics', { _timeoutMs: 2000 });
+                if (workers[accountId] !== worker) return { ...base, partial: true, reason: 'worker_replaced' };
+                if (!result || !result.memory) return { ...base, partial: true, reason: 'unsupported' };
+                return { ...base, ...result, partial: false };
+            } catch {
+                return { ...base, partial: true, reason: 'worker_unavailable_or_timeout' };
+            }
+        });
+        const host = managed
+            ? await require('../session/ipc').getHostedMemoryDiagnostics({ timeoutMs: 5000 })
+            : { enabled: false };
+        return { partial: workerSamples.some(item => item.partial) || host.partial === true,
+            backend: { main, workers: workerSamples,
+                counts: { workers: entries.length, globalLogs: globalLogs.length,
+                    accountLogs: accountLogs.length } }, host };
+    } });
+    dataProvider.sampleMemoryDiagnostics = memoryDiagnostics.sample;
+    dataProvider.getMemoryDiagnostics = memoryDiagnostics.report;
 
     // 绑定全局日志事件
     runtimeEvents.on('log', (entry) => {
@@ -309,6 +336,7 @@ function createRuntimeEngine(options = {}) {
             await startAllAccounts();
         }
         autoCodeRefresh.rescheduleAll();
+        memoryDiagnostics.start();
     }
 
     /** 停止所有账号 */

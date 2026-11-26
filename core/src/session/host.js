@@ -23,6 +23,14 @@ const hostInstanceId = randomUUID();
 const releaseId = process.env.FARM_RELEASE_ID || 'dev';
 const sessions = new Map();
 const peers = new Set();
+let memorySample;
+const MEMORY_TIMEOUT_MS = 800;
+const MEMORY_CONCURRENCY = 4;
+const memoryFields = ['heapUsed', 'heapTotal', 'external', 'arrayBuffers'];
+const count = value => Number.isFinite(value) && value >= 0 ? value : 0;
+function isolateMemory(value) {
+    return Object.fromEntries(memoryFields.map(key => [key, count(value && value[key])]));
+}
 
 function send(peer, frame) {
     if (!peer.socket.destroyed) peer.socket.write(encodeFrame(frame));
@@ -96,6 +104,26 @@ class GatewaySession {
             this.pending.set(id, { resolve, reject, peer, requestId });
             if (peer && requestId) peer.jobs.set(requestId, id);
             this.worker.postMessage({ id, op, params, epoch: this.epoch });
+        });
+    }
+
+    memoryDiagnostics(timeoutMs) {
+        const id = ++this.seq;
+        return new Promise((resolve, reject) => {
+            const timer = setTimeout(() => {
+                this.pending.delete(id);
+                reject(Object.assign(new Error('memory diagnostics timeout'), { code: 'MEMORY_TIMEOUT' }));
+            }, timeoutMs);
+            this.pending.set(id, {
+                resolve: result => { clearTimeout(timer); resolve(result); },
+                reject: error => { clearTimeout(timer); reject(error); },
+            });
+            try { this.worker.postMessage({ id, op: 'memoryDiagnostics' }); }
+            catch (error) {
+                clearTimeout(timer);
+                this.pending.delete(id);
+                reject(error);
+            }
         });
     }
 
@@ -177,6 +205,61 @@ function hostInfo() {
     };
 }
 
+function memoryDiagnostics() {
+    // Coalesce callers so repeated control requests cannot flood worker queues.
+    if (memorySample) return memorySample;
+    memorySample = (async () => {
+        const sampledAt = Date.now();
+        const usage = process.memoryUsage(); // RSS is process-wide: report it only here.
+        const entries = [...sessions.values()];
+        const result = {
+            schemaVersion: 1, sampledAt, partial: false,
+            main: { pid: process.pid, rss: usage.rss, ...isolateMemory(usage) },
+            counts: {
+                sessions: entries.length, peers: peers.size,
+                pending: entries.reduce((sum, session) => sum + session.pending.size, 0),
+                jobs: [...peers].reduce((sum, peer) => sum + peer.jobs.size, 0),
+            },
+            sessions: new Array(entries.length),
+        };
+        let cursor = 0;
+        const deadline = sampledAt + MEMORY_TIMEOUT_MS;
+        const sample = async () => {
+            while (cursor < entries.length) {
+                const index = cursor++;
+                const session = entries[index];
+                const row = { sessionId: session.sessionId, accountId: session.accountId,
+                    threadId: session.worker.threadId, pending: session.pending.size, partial: false };
+                result.sessions[index] = row;
+                try {
+                    const remaining = deadline - Date.now();
+                    if (remaining <= 0) throw Object.assign(new Error('deadline'), { code: 'MEMORY_TIMEOUT' });
+                    const data = await session.memoryDiagnostics(remaining);
+                    if (!data || data.schemaVersion !== 1 || !data.memory || !data.network) {
+                        throw Object.assign(new Error('unsupported'), { code: 'MEMORY_UNSUPPORTED' });
+                    }
+                    row.memory = isolateMemory(data.memory);
+                    row.jobs = count(data.jobs);
+                    row.inFlight = count(data.inFlight);
+                    row.network = Object.fromEntries(['pending', 'pendingStartedAt', 'requestTrace', 'wasmMemoryBytes']
+                        .map(key => [key, count(data.network[key])]));
+                    for (const key of ['requestGate', 'aceGate', 'heartbeatGate']) {
+                        row.network[key] = { active: count(data.network[key] && data.network[key].active),
+                            queued: count(data.network[key] && data.network[key].queued) };
+                    }
+                } catch (error) {
+                    row.partial = result.partial = true;
+                    row.reason = error.code === 'MEMORY_TIMEOUT' ? 'timeout'
+                        : error.code === 'MEMORY_UNSUPPORTED' ? 'unsupported' : 'unavailable';
+                }
+            }
+        };
+        await Promise.all(Array.from({ length: Math.min(MEMORY_CONCURRENCY, entries.length) }, sample));
+        return result;
+    })().finally(() => { memorySample = undefined; });
+    return memorySample;
+}
+
 async function dispatch(peer, frame) {
     const { op, params = {} } = frame;
     if (op === 'hello') {
@@ -193,6 +276,7 @@ async function dispatch(peer, frame) {
     }
     if (!peer.role) throw new Error('需要先完成会话 IPC 握手');
     if (op === 'status') return hostInfo();
+    if (op === 'memoryDiagnostics') return memoryDiagnostics();
     if (op === 'listSessions') {
         return { sessions: Array.from(sessions.values(), session => session.summary()) };
     }

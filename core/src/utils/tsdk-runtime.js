@@ -600,6 +600,7 @@ class TsdkRuntime {
             ready: this.ready,
             destroyed: this.destroyed,
             ...this.metrics,
+            memoryBytes: this.memory ? this.memory.buffer.byteLength : 0,
         };
     }
 

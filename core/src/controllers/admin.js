@@ -669,6 +669,7 @@ function startAdminServer(dataProvider) {
 
   registerAdminLogRoutes({
     app,
+    provider,
     requireAdminRole,
     sendProviderError,
   });

@@ -129,6 +129,29 @@ async function listHostedSessions() {
     }
 }
 
+async function getHostedMemoryDiagnostics(options = {}) {
+    const requested = Number(options && options.timeoutMs);
+    const timeoutMs = Number.isFinite(requested) ? Math.min(3000, Math.max(100, requested)) : 1500;
+    const deadline = Date.now() + timeoutMs;
+    let client;
+    try {
+        client = await SessionClient.open('control', timeoutMs);
+        const remaining = deadline - Date.now();
+        if (remaining <= 0) throw new Error('会话宿主请求超时: memoryDiagnostics');
+        const result = await client.call('memoryDiagnostics', {}, remaining);
+        if (!result || result.schemaVersion !== 1 || !Array.isArray(result.sessions)) {
+            return { schemaVersion: 1, partial: true, reason: 'unsupported', main: null, counts: null, sessions: [] };
+        }
+        return result;
+    } catch (error) {
+        const message = String(error && error.message);
+        const reason = /未知.*操作|此操作需要后端连接|unknown.*(?:op|method)|unsupported/i.test(message) ? 'unsupported'
+            : /超时|timeout/i.test(message) ? 'timeout' : 'unavailable';
+        // Never copy errors from a possibly older host; they may contain request data.
+        return { schemaVersion: 1, partial: true, reason, main: null, counts: null, sessions: [] };
+    } finally { if (client) client.close(); }
+}
+
 function accountSessionKey(account) {
     return JSON.stringify([String(account.id), account.createdAt]);
 }
@@ -171,4 +194,5 @@ module.exports = {
     findAccountSession,
     stopHostedAccount,
     getServiceSummary,
+    getHostedMemoryDiagnostics,
 };

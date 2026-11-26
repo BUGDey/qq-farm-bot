@@ -1158,6 +1158,23 @@ function isConnected() {
     if (hosted) return !!(hosted.socket && hosted.socket.readyState === 1);
     return !!(ws && ws.readyState === WebSocket.OPEN);
 }
+// Local counts only. Never obtain remote telemetry, take a scene lock or expose payloads.
+function getMemoryDiagnostics() {
+    const gateCounts = gate => {
+        const { active, queued } = gate.snapshot();
+        return { active, queued };
+    };
+    return {
+        pending: pendingCallbacks.size,
+        pendingStartedAt: pendingStartedAt.size,
+        requestTrace: requestTrace.length,
+        requestGate: gateCounts(requestGate),
+        aceGate: gateCounts(aceGate),
+        heartbeatGate: gateCounts(heartbeatGate),
+        wasmMemoryBytes: tsdkRuntime ? tsdkRuntime.getStatus().memoryBytes : 0,
+    };
+}
+
 function getAceStatus() {
     if (aceService) return aceService.getStatus();
     return tsdkRuntime ? { running: false, runtime: tsdkRuntime.getStatus() } : null;
@@ -1243,6 +1260,7 @@ module.exports = {
     getUserState,
     getWsErrorState,
     getGatewayHealth,
+    getMemoryDiagnostics,
     isGatewayHealthyForBusiness,
     isGatewayIdleForLowPriority,
     waitForGatewayIdle,

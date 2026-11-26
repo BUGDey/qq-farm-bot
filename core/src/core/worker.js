@@ -2250,6 +2250,18 @@ async function handleApiCall(msg) {
 
 async function handleApiCallInternal(msg) {
     const { id, method } = msg;
+    if (method === 'getMemoryDiagnostics') {
+        const snapshot = getSchedulerRegistrySnapshot();
+        sendToMaster({ type: 'api_response', id, result: {
+            memory: require('../runtime/memory-diagnostics').readThreadMemory(),
+            network: require('../utils/network').getMemoryDiagnostics(),
+            counts: { friendsListCache: (require('../services/friend-land-analyzer').getFriendsListCache() || []).length,
+                schedulers: snapshot.schedulerCount,
+                scheduledTasks: snapshot.schedulers.reduce((n, item) => n + item.taskCount, 0),
+                runningTasks: snapshot.schedulers.reduce((n, item) => n + item.tasks.filter(task => task.running).length, 0) }
+        } });
+        return;
+    }
     // 离线提醒确认只读取本地实时连接状态，不能排在场景切换/业务锁后。
     if (method === 'getRuntimeStatus') {
         const ws = getWs();

@@ -5,7 +5,8 @@
  * 后端 worker 只通过宿主的本地 IPC 附着，后端更新/重启时本线程不退出，游戏连接因此不断。
  * 由 core/src/session/host.js 以 worker_threads 启动（env FARM_GATEWAY_WORKER=1）。
  */
-const { parentPort } = require('node:worker_threads');
+const { parentPort, threadId } = require('node:worker_threads');
+const process = require('node:process');
 const network = require('../utils/network');
 const { loadProto, types } = require('../utils/proto');
 const { updateRuntimeConfig } = require('../config/config');
@@ -170,6 +171,17 @@ async function resume(owner) {
 
 port.on('message', message => {
     const { op, id, params } = message;
+    if (op === 'memoryDiagnostics') {
+        // Bypass request/resume, inFlight and scene locks, including during handover.
+        try {
+            const { heapUsed, heapTotal, external, arrayBuffers } = process.memoryUsage();
+            port.postMessage({ id, ok: true, result: {
+                schemaVersion: 1, threadId, memory: { heapUsed, heapTotal, external, arrayBuffers },
+                jobs: jobs.size, inFlight: inFlight.size, network: network.getMemoryDiagnostics(),
+            } });
+        } catch { port.postMessage({ id, ok: false, error: { code: 'MEMORY_UNAVAILABLE', message: 'memory diagnostics unavailable' } }); }
+        return;
+    }
     if (op === 'bind' || op === 'unbind') {
         epoch = Number(message.epoch) || 0;
         bound = op === 'bind';

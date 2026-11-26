@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import type { CaptureConfig, SystemConfig } from '@/composables/useAdminSystemConfig'
+import MemoryDiagnosticsPanel from '@/components/admin/MemoryDiagnosticsPanel.vue'
 import BaseButton from '@/components/ui/BaseButton.vue'
 import BaseInput from '@/components/ui/BaseInput.vue'
 import BaseSwitch from '@/components/ui/BaseSwitch.vue'
@@ -175,6 +176,8 @@ const localCaptureConfig = defineModel<CaptureConfig>('localCaptureConfig', { re
           </BaseButton>
         </div>
       </div>
+
+      <MemoryDiagnosticsPanel v-if="props.section === 'system' && !readonly" />
 
       <div v-if="props.section === 'capture'" class="border border-gray-200 rounded-lg bg-white p-4 dark:border-gray-700 dark:bg-gray-800">
         <h4 class="mb-3 flex items-center gap-2 text-base text-gray-900 font-bold dark:text-gray-100">
