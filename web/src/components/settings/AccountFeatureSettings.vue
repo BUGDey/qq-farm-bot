@@ -30,7 +30,7 @@ const props = defineProps<{
 }>()
 
 const emit = defineEmits<{
-  save: [module: ModuleKey, quiet?: boolean, automationPatch?: Record<string, unknown>]
+  save: [module: ModuleKey, quiet?: boolean, automationPatch?: Record<string, unknown>, settingsPatch?: Record<string, unknown>]
 }>()
 
 const strategy = defineModel<any>('strategy', { required: true })
@@ -410,7 +410,9 @@ function finish() {
     const current = automation.value.automation
     const previous = editSnapshot.value?.automation.automation ?? {}
     const patch = Object.fromEntries(keys.filter(key => JSON.stringify(current[key]) !== JSON.stringify(previous[key])).map(key => [key, current[key]]))
-    emit('save', module, true, patch)
+    const sweetPotatoChanged = module === 'events'
+      && JSON.stringify(automation.value.sweetPotatoAutomation) !== JSON.stringify(editSnapshot.value?.automation.sweetPotatoAutomation)
+    emit('save', module, true, patch, sweetPotatoChanged ? { sweetPotatoAutomation: automation.value.sweetPotatoAutomation } : undefined)
   }
   else {
     emit('save', module, true)
@@ -804,7 +806,7 @@ watch(() => props.currentAccountId, () => {
                     开关可以提前设置，自动化仅在活动开放时运行。「自动答题并领取」保留已保存的答案，未答题目默认选第一项，完整保存后再结算领取；不清空进度，已结算不重复提交。
                   </p>
                 </section>
-                <SweetPotatoAutomationSettings v-if="showSweetPotatoActivity" v-model="automation.automation" />
+                <SweetPotatoAutomationSettings v-if="showSweetPotatoActivity" v-model="automation.automation" v-model:config="automation.sweetPotatoAutomation" />
                 <section class="border border-gray-200/90 rounded-xl bg-white/55 p-4 space-y-3 dark:border-gray-700">
                   <h3 class="text-sm font-medium">
                     节令小札

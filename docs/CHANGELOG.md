@@ -50,10 +50,21 @@ flowchart TB
     CI --> CJ[2026-11-25 · v2.19.1<br/>以薯换福完整玩法与主题修复]
     CJ --> CK[2026-11-26 · 本地待发布<br/>夜间资料补读与账号停止修复]
     CK --> CL[2026-11-26 · v2.19.1<br/>内存诊断与采样导出]
-    class A,B,C,D,E,F,G,H,I,J,K,L,M,N,O,P,Q,R,S,T,U,V,W,X,Y,Z,AA,AB,AC,AD,AE,AF,AG,AH,AI,AJ,AK,AL,AM,AN,AO,AP,AQ,AR,AS,AT,AU,AV,AW,AX,AY,AZ,BC,BE,BG,BH,BI,BK,BL,BM,BN,BO,BP,BQ,BR,BS,BT,BU,BV,BW,BX,BY,BZ,CA,CB,CC,CD,CE,CF,CG,CH,CI,CJ,CK,CL seed;
+    CL --> CM[2026-11-27 · v2.19.2<br/>安卓兼容与资源更新]
+    class A,B,C,D,E,F,G,H,I,J,K,L,M,N,O,P,Q,R,S,T,U,V,W,X,Y,Z,AA,AB,AC,AD,AE,AF,AG,AH,AI,AJ,AK,AL,AM,AN,AO,AP,AQ,AR,AS,AT,AU,AV,AW,AX,AY,AZ,BC,BE,BG,BH,BI,BK,BL,BM,BN,BO,BP,BQ,BR,BS,BT,BU,BV,BW,BX,BY,BZ,CA,CB,CC,CD,CE,CF,CG,CH,CI,CJ,CK,CL,CM seed;
 ```
 
 ## 详细记录
+
+### 2026-11-27 · v2.19.2 · 安卓兼容与资源更新
+
+- 补充安卓现有页面所需的宠物、商城、活动、图鉴与牧场接口，并兼容策略、好友操作间隔与自动化设置保存；保留网页返回字段，未适配操作明确提示。
+- 新增管理员资源更新，支持检查、手动安装和回滚配置表及图片；每 6 小时自动检查仅提示，不自动安装。校验成功后切换版本，失败保留原资源，同一操作读取一致资源版本。
+- 资源更新入口位于管理后台的好友号池与全局设置之间，兼容旧链接。
+- 以薯换福增加活动总开关、领取提成间隔、10 点及夜间比价、出售时间、最低好友价差、保留数量和兑换优先级；按账号独立持久化执行状态，售前确认价格与库存，异常回执不自动重复提交。
+- 修复活动执行状态读写未绑定账号的问题，确保各账号的自动化状态独立保存。
+- 区分游戏在线与线程存活，补充连接、重连、离线和停止中状态；连接中的账号仍可手动停止。
+- 安卓安装包尚未联调，节令日历仅提供已确认的赠礼能力。
 
 ### 2026-11-26 · 本地待发布 · 抓包登录与好友比价修复
 

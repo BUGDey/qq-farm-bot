@@ -7,6 +7,7 @@ const path = require('node:path');
 const { getDataFile, ensureDataDir } = require('../config/runtime-paths');
 const { readTextFile, readJsonFile, writeJsonFileAtomic } = require('../services/json-db');
 const { compareBagSeedGameOrder } = require('../utils/bag-seed-order');
+const { getSweetPotatoAutomationRuntime, setSweetPotatoAutomationRuntime, deleteSweetPotatoAutomationRuntime } = require('./sweet-potato-automation-runtime');
 
 // ==================== 文件路径 ====================
 
@@ -205,6 +206,7 @@ function deleteAccountCaches(accountId) {
     deleteFriendListCache(accountId);
     deleteFriendDogInfoCache(accountId);
     deleteKnownFriendGidsCache(accountId);
+    deleteSweetPotatoAutomationRuntime(accountId);
 }
 
 // ==================== 允许的策略 ====================
@@ -264,6 +266,7 @@ const FERTILIZER_LAND_TYPE_SET = new Set(DEFAULT_FERTILIZER_LAND_TYPES);
 
 /** 默认自动化配置 */
 const { SWEET_POTATO_WINDOW, SWEET_POTATO_AUTOMATION_KEYS } = require('../config/sweet-potato');
+const { DEFAULT_SWEET_POTATO_AUTOMATION, normalizeSweetPotatoAutomation } = require('../config/sweet-potato-automation');
 const DEFAULT_AUTOMATION = {
     farm: true,
     farm_push: true,
@@ -525,6 +528,7 @@ function normalizeCapitalMode(value, fallback = DEFAULT_CAPITAL_MODE) {
 /** 默认账号配置 */
 const DEFAULT_ACCOUNT_CONFIG = {
     automation: DEFAULT_AUTOMATION,
+    sweetPotatoAutomation: DEFAULT_SWEET_POTATO_AUTOMATION,
     autoCodeRefresh: {
         enabled: false,
         intervalMinutes: 60
@@ -890,6 +894,7 @@ function cloneAccountConfig(config = DEFAULT_ACCOUNT_CONFIG) {
     return {
         ...cleanConfig,
         automation: auto,
+        sweetPotatoAutomation: normalizeSweetPotatoAutomation(config.sweetPotatoAutomation),
         autoCodeRefresh: {
             enabled: config.autoCodeRefresh && config.autoCodeRefresh.enabled === true,
             intervalMinutes: Math.max(1, Math.min(1440, Number(config.autoCodeRefresh && config.autoCodeRefresh.intervalMinutes) || 60))
@@ -1036,6 +1041,8 @@ function normalizeAccountConfig(raw, fallbackConfig = accountFallbackConfig) {
         cfg.petAutoFeed = normalizePetAutoFeed(input.petAutoFeed, cfg.petAutoFeed);
     }
 
+    cfg.sweetPotatoAutomation = normalizeSweetPotatoAutomation(input.sweetPotatoAutomation, cfg.sweetPotatoAutomation);
+
     // 自动刷新 Code
     if (input.autoCodeRefresh && typeof input.autoCodeRefresh === 'object') {
         cfg.autoCodeRefresh = {
@@ -1147,6 +1154,7 @@ function pickDefaultPlanConfig(raw) {
     const cfg = normalizeAccountConfig(raw, DEFAULT_ACCOUNT_CONFIG);
     return {
         automation: { ...cfg.automation, ranch_policy: normalizeRanchPolicy(cfg.automation.ranch_policy) },
+        sweetPotatoAutomation: normalizeSweetPotatoAutomation(cfg.sweetPotatoAutomation),
         autoCodeRefresh: { ...cfg.autoCodeRefresh },
         plantingStrategy: cfg.plantingStrategy,
         prioritize2x2Crops: cfg.prioritize2x2Crops === true,
@@ -1529,12 +1537,17 @@ function getNoPlantSeeds(accountId) {
     return Array.isArray(value) ? value.map(Number).filter(n => Number.isSafeInteger(n) && n > 0) : [];
 }
 
+function getSweetPotatoAutomation(accountId) {
+    return normalizeSweetPotatoAutomation(getAccountConfigSnapshot(accountId).sweetPotatoAutomation);
+}
+
 function getConfigSnapshot(accountId) {
     const cfg = getAccountConfigSnapshot(accountId);
     const auto = { ...cfg.automation, ranch_policy: normalizeRanchPolicy(cfg.automation.ranch_policy) };
     const ui = { ...globalConfig.ui };
     return {
         automation: auto,
+        sweetPotatoAutomation: normalizeSweetPotatoAutomation(cfg.sweetPotatoAutomation),
         autoCodeRefresh: { ...cfg.autoCodeRefresh },
         plantingStrategy: cfg.plantingStrategy,
         prioritize2x2Crops: cfg.prioritize2x2Crops === true,
@@ -1606,6 +1619,8 @@ function applyConfigSnapshot(patch = {}, opts = {}) {
         }
     }
     disableHiddenActivityAutomation(cfg.automation);
+
+    cfg.sweetPotatoAutomation = normalizeSweetPotatoAutomation(patch.sweetPotatoAutomation, cfg.sweetPotatoAutomation);
 
     if (patch.autoCodeRefresh && typeof patch.autoCodeRefresh === 'object') {
         cfg.autoCodeRefresh = {
@@ -2495,6 +2510,9 @@ function setAntiResaleConfig(config) {
 
 module.exports = {
     getConfigSnapshot,
+    getSweetPotatoAutomation,
+    getSweetPotatoAutomationRuntime,
+    setSweetPotatoAutomationRuntime,
     applyConfigSnapshot,
     getAutomation,
     getSellFruitExcludes,

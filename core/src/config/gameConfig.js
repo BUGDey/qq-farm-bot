@@ -2,6 +2,8 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { filterInvalidPlants, isInvalidPlant, isInvalidSeedId } = require('./invalidPlants');
 const { getResourcePath } = require('./runtime-paths');
+const { getActiveVersion, resourceFile, imageUrl, readResourceJson } = require('./game-resources');
+let loadedVersion;
 
 // 等级经验配置
 let roleLevelConfig = null;
@@ -131,12 +133,12 @@ function mutantIconKey(value) {
 }
 
 /** 加载所有游戏配置文件 */
-function loadConfigs() {
+function loadConfigs(version = getActiveVersion()) {
     const basePath = getResourcePath('gameConfig');
 
     // 1. 加载等级经验表
     try {
-        const roleLevelPath = path.join(basePath, 'RoleLevel.json');
+        const roleLevelPath = resourceFile('RoleLevel.json', version);
         if (fs.existsSync(roleLevelPath)) {
             roleLevelConfig = JSON.parse(fs.readFileSync(roleLevelPath, 'utf8'));
             levelExpTable = [];
@@ -151,7 +153,7 @@ function loadConfigs() {
 
     // 2. 加载植物配置
     try {
-        const plantPath = path.join(basePath, 'Plant.json');
+        const plantPath = resourceFile('Plant.json', version);
         if (fs.existsSync(plantPath)) {
             plantConfig = filterInvalidPlants(JSON.parse(fs.readFileSync(plantPath, 'utf8')));
             plantMap.clear();
@@ -237,7 +239,7 @@ function loadConfigs() {
 
     // 3. 加载物品配置
     try {
-        const itemInfoPath = path.join(basePath, 'ItemInfo.json');
+        const itemInfoPath = resourceFile('ItemInfo.json', version);
         if (fs.existsSync(itemInfoPath)) {
             itemInfoConfig = JSON.parse(fs.readFileSync(itemInfoPath, 'utf8'));
             itemInfoMap.clear();
@@ -372,6 +374,7 @@ function loadConfigs() {
                 }
             }
         }
+        indexSeedImageDir(resourceFile('seed_images_named', version), '/game-config');
         indexSeedImageDir(path.join(basePath, 'seed_images_named'), '/game-config');
         for (const provider of externalGameConfigProviders) {
             indexSeedImageDir(path.join(provider.dir, 'assets', 'seed_images_named'), provider.urlPrefix || '/game-config');
@@ -382,7 +385,7 @@ function loadConfigs() {
     }
 
     // 5. 加载从官方 plant Bundle 导出的阶段图片
-    plantPhaseManifestPath = path.join(basePath, 'plant_images', 'manifest.json');
+    plantPhaseManifestPath = resourceFile('plant_images/manifest.json', version);
     plantPhaseManifestMtimeMs = -1;
     loadPlantPhaseManifest(true);
 
@@ -416,7 +419,7 @@ function loadConfigs() {
 
     // 6. 加载变异效果配置
     try {
-        const mutantPath = path.join(basePath, 'MutantEffect.json');
+        const mutantPath = resourceFile('MutantEffect.json', version);
         if (fs.existsSync(mutantPath)) {
             mutantEffectConfig = JSON.parse(fs.readFileSync(mutantPath, 'utf8'));
             mutantEffectMap.clear();
@@ -440,6 +443,8 @@ function loadConfigs() {
     } catch (err) {
         console.warn('[配置] 加载 MutantEffect.json 失败:', err.message);
     }
+    loadedVersion = version;
+    mutantDisplaySourceMap = null;
 }
 
 /** 获取等级经验表 */
@@ -679,7 +684,8 @@ function getMappedSeedImage(id) {
 
 /** 根据种子ID获取图片 */
 function getSeedImageBySeedId(seedId) {
-    return getMappedSeedImage(seedId);
+    const mapped = readResourceJson('ItemImages.json', loadedVersion)[String(seedId)];
+    return imageUrl(mapped || getMappedSeedImage(seedId), loadedVersion);
 }
 
 /**
@@ -870,7 +876,9 @@ function getItemImageById(itemId) {
     const numericId = Number(itemId) || 0;
     if (numericId <= 0) return '';
 
-    const ranchImage = ranchItemIcons[String(numericId)];
+    const mappedImage = readResourceJson('ItemImages.json', loadedVersion)[String(numericId)];
+    if (mappedImage) return imageUrl(mappedImage, loadedVersion);
+    const ranchImage = readResourceJson('RanchItemIcons.json', loadedVersion)[String(numericId)] || ranchItemIcons[String(numericId)];
     if (ranchImage) return ranchImage;
 
     const staticImage = staticItemImageMap.get(numericId);
@@ -1111,3 +1119,14 @@ module.exports = {
     getAllMutantEffects,
     getMutantEffectsByIds
 };
+
+// Resolve the active snapshot at each public read, including long-lived workers.
+for (const [name, action] of Object.entries(module.exports)) {
+    if (!name.startsWith("get") && !name.startsWith("is")) continue;
+    module.exports[name] = (...args) => {
+        const version = getActiveVersion();
+        if (version !== loadedVersion) loadConfigs(version);
+        const result = action(...args);
+        return typeof result === "string" ? imageUrl(result, version) : result;
+    };
+}

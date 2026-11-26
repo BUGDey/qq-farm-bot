@@ -1,9 +1,11 @@
 <script setup lang="ts">
 import type { LoginLog, Redemption } from '@/stores/user'
 import { onMounted, ref, watch } from 'vue'
+import { useRoute } from 'vue-router'
 import AdminAnnouncementPanel from '@/components/admin/AdminAnnouncementPanel.vue'
 import AdminCardPanel from '@/components/admin/AdminCardPanel.vue'
 import AdminFriendPoolPanel from '@/components/admin/AdminFriendPoolPanel.vue'
+import AdminGameResourcesPanel from '@/components/admin/AdminGameResourcesPanel.vue'
 import AdminSystemLogsPanel from '@/components/admin/AdminSystemLogsPanel.vue'
 import AdminGlobalSettingsPanel from '@/components/admin/AdminGlobalSettingsPanel.vue'
 import AdminMailPanel from '@/components/admin/AdminMailPanel.vue'
@@ -17,7 +19,9 @@ import { useUserStore } from '@/stores/user'
 const userStore = useUserStore()
 const toast = useToastStore()
 
-type TabKey = 'users' | 'cards' | 'redemptions' | 'logs' | 'settings' | 'announcement' | 'mail' | 'friend-pool' | 'system-logs' | 'plugins'
+type TabKey = 'users' | 'cards' | 'redemptions' | 'logs' | 'settings' | 'announcement' | 'mail' | 'friend-pool' | 'resources' | 'system-logs' | 'plugins'
+const props = defineProps<{ initialTab?: TabKey }>()
+const route = useRoute()
 const tab = ref<TabKey>('users')
 const tabs: { key: TabKey, label: string, icon: string }[] = [
   { key: 'users', label: '用户管理', icon: 'i-carbon-user-multiple' },
@@ -27,6 +31,7 @@ const tabs: { key: TabKey, label: string, icon: string }[] = [
   { key: 'announcement', label: '公告', icon: 'i-carbon-notification' },
   { key: 'mail', label: '邮件通知', icon: 'i-carbon-send-alt' },
   { key: 'friend-pool', label: '好友号池', icon: 'i-carbon-data-base' },
+  { key: 'resources', label: '资源更新', icon: 'i-carbon-renew' },
   { key: 'settings', label: '全局设置', icon: 'i-carbon-settings' },
   { key: 'system-logs', label: '系统日志', icon: 'i-carbon-terminal' },
   // 插件系统暂时关闭：导航入口注释保留（PLUGIN_SYSTEM_ENABLED=false）
@@ -120,6 +125,13 @@ watch(tab, (value) => {
   if (value === 'logs')
     loadLogs()
 })
+
+// 支持新的后台子页链接，同时兼容原设置页 ?tab=resources。
+watch([() => route.query.adminTab, () => route.query.tab, () => props.initialTab], () => {
+  const requested = String(route.query.tab === 'resources' ? 'resources' : route.query.adminTab || props.initialTab || '')
+  if (tabs.some(item => item.key === requested))
+    tab.value = requested as TabKey
+}, { immediate: true })
 
 onMounted(() => {
   if (!userStore.isAdmin)
@@ -299,6 +311,7 @@ onMounted(() => {
     <AdminAnnouncementPanel v-else-if="tab === 'announcement'" />
     <AdminMailPanel v-else-if="tab === 'mail'" />
     <AdminFriendPoolPanel v-else-if="tab === 'friend-pool'" />
+    <AdminGameResourcesPanel v-else-if="tab === 'resources' && userStore.isAdmin" />
     <AdminSystemLogsPanel v-else-if="tab === 'system-logs'" />
     <!-- 插件管理（活动插件 / 素材插件）：插件系统暂时关闭，恢复时取消注释 -->
     <!-- <AdminPluginsPanel v-else-if="tab === 'plugins'" /> -->

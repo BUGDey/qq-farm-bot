@@ -422,6 +422,7 @@ function createWorkerManager(deps) {
             accountKey: accountSessionKey(account),
             generation,
             status: null,
+            connectionState: 'connecting',
             logs: [],
             requests: new Map(),
             reqId: 1,
@@ -572,7 +573,7 @@ function createWorkerManager(deps) {
      * 托管模式下这个位置注入的是 stopAccountWorker(account)，
      * 面板停止传的是 id —— 两边都要能接住，否则托管模式会静默什么都不做。
      */
-    function stopWorker(accountOrId) {
+    function stopWorker(accountOrId, { closeSession = true } = {}) {
         const accountId = accountOrId && typeof accountOrId === 'object'
             ? accountOrId.id
             : accountOrId;
@@ -581,6 +582,9 @@ function createWorkerManager(deps) {
 
         const targetProc = wrk.process;
         wrk.stopping = true;
+        wrk.connectionState = 'stopping';
+        wrk.status = normalizeStatusForPanel({ ...wrk.status,
+            connection: { ...wrk.status?.connection, connected: false } }, accountId, wrk.name);
         wrk.codeConsumedAt = 0;
 
         // 发送停止指令（fork 模式下通道已关闭时 send 会同步抛错，走强制杀死兜底）
@@ -589,7 +593,7 @@ function createWorkerManager(deps) {
         } catch { }
 
         // 显式停止账号：托管模式下连宿主会话一起关掉（重启 worker 只 detach）
-        if (managed) {
+        if (managed && closeSession) {
             const key = wrk.accountKey || accountSessionKey(findAccount(accountId) || { id: accountId });
             // 宿主会话没关掉等于没停：Worker 已 detach，但游戏连接仍留在宿主进程里，
             // 面板会继续显示运行中，手动停止也看起来无效。失败必须留日志，不能静默吞。
@@ -770,7 +774,29 @@ function createWorkerManager(deps) {
         } else if (msg.type === 'qq_code_consumed') {
             if (wrk) wrk.codeConsumedAt = Date.now();
             maybeReleaseNapcatQq();
+        } else if (msg.type === 'connection_state') {
+            if (wrk.stopping) return;
+            const connected = msg.connected === true;
+            wrk.connectionState = connected ? 'online' : (msg.terminal ? 'offline' : 'reconnecting');
+            wrk.status = normalizeStatusForPanel({ ...wrk.status,
+                connection: { ...wrk.status?.connection, connected } }, accountId, wrk.name);
+            if (typeof onStatusSync === 'function') onStatusSync(accountId, wrk.status, wrk.name);
+            if (connected) {
+                cancelPendingOfflineReminder(accountId, wrk);
+                wrk.disconnectedSince = 0;
+                wrk.offlineReminderTriggered = false;
+            } else {
+                if (!wrk.disconnectedSince) wrk.disconnectedSince = Date.now();
+                if (msg.terminal) {
+                    notifyAbnormalOffline(accountId, wrk, `session_closed:${cleanText(msg.reason) || '游戏会话已结束'}`);
+                    // The old host session is already closed. Never stop an account by key here:
+                    // a credential refresh may already be opening a replacement host session.
+                    stopWorker(accountId, { closeSession: false });
+                }
+            }
         } else if (msg.type === 'status_sync') {
+            // A queued online snapshot cannot revive a worker already being stopped.
+            if (wrk.stopping) return;
             // 状态同步
             wrk.status = normalizeStatusForPanel(msg.data, accountId, wrk.name);
             if (typeof onStatusSync === 'function') {
@@ -799,6 +825,7 @@ function createWorkerManager(deps) {
             // 连接状态追踪和离线提醒
             const isConnected = msg.data?.connection?.connected;
             if (isConnected === true) {
+                wrk.connectionState = 'online';
                 if (cancelPendingOfflineReminder(accountId, wrk)) {
                     addAccountLog('offline_reminder_cancelled', `账号 ${wrk.name} 已恢复在线，撤销下线提醒`,
                         accountId, wrk.name);
@@ -808,6 +835,7 @@ function createWorkerManager(deps) {
                 wrk.autoDeleteTriggered = false;
                 wrk.wsError = null;
             } else if (isConnected === false && !wrk.stopping) {
+                if (wrk.connectionState === 'online') wrk.connectionState = 'reconnecting';
                 const now = Date.now();
                 if (!wrk.disconnectedSince) wrk.disconnectedSince = now;
 
@@ -896,6 +924,9 @@ function createWorkerManager(deps) {
 
             // Code 400 = 登录失效
             if (code === 400) {
+                wrk.connectionState = 'offline';
+                wrk.status = normalizeStatusForPanel({ ...wrk.status,
+                    connection: { ...wrk.status?.connection, connected: false } }, accountId, wrk.name);
                 notifyAbnormalOffline(accountId, wrk, `ws_400:${message || '登录失效'}`,
                     'offline_reminder', `账号 ${wrk.name} 登录失效，已发送下线提醒`);
                 addAccountLog('ws_400', `账号 ${  wrk.name  } 登录失效，请更新 Code`,

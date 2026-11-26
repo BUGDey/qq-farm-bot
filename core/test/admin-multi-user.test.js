@@ -614,6 +614,21 @@ test('默认版本号快捷设置：格式校验 + 只改版本号其它字段�
   });
 });
 
+test('mobile compatibility routes are registered behind authentication and account validation', async () => {
+  for (const [method, pathname] of [
+    ['GET', '/api/pets'], ['GET', '/api/game-mall'],
+    ['GET', '/api/solar-calendar'], ['GET', '/api/activity-center/activities'],
+    ['GET', '/api/ranch?view=bag'], ['POST', '/api/ranch/sell/quote'],
+    ['POST', '/api/illustrated/claim'],
+  ]) {
+    const anonymous = await api(pathname, { method });
+    assert.equal(anonymous.status, 401, pathname);
+    const missingAccount = await api(pathname, { method, token: adminToken });
+    assert.equal(missingAccount.status, 400, pathname);
+    assert.equal(missingAccount.body.ok, false, pathname);
+  }
+});
+
 test('退出登录后 token 失效', async () => {
   await api('/api/logout', { method: 'POST', token: bobToken });
   const res = await api('/api/user/me', { token: bobToken });

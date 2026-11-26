@@ -64,7 +64,7 @@ export function useAccountSettings(showAlert: (message: string, type?: AlertType
   })
 
   // 一键清理只作用于当前用户可控制的账号（超管=全部，其他人=本人添加的）
-  const stoppedAccounts = computed(() => accounts.value.filter((acc: any) => !acc.running && isAccountOwnedByCurrentUser(acc)))
+  const stoppedAccounts = computed(() => accounts.value.filter((acc: any) => !acc.running && !acc.workerAlive && isAccountOwnedByCurrentUser(acc)))
   const stoppedAccountsCount = computed(() => stoppedAccounts.value.length)
   const currentAccountName = computed(() => {
     const acc = accounts.value.find((item: any) => item.id === currentAccountId.value)
@@ -120,7 +120,7 @@ export function useAccountSettings(showAlert: (message: string, type?: AlertType
   }
 
   async function toggleAccount(account: any) {
-    if (account.running) {
+    if (account.running || account.workerAlive) {
       await accountStore.stopAccount(account.id)
     }
     else {

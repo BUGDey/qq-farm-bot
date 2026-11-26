@@ -269,7 +269,7 @@ function createDataProvider(deps) {
         removePlant: (ref, landId) => callWorkerApi(resolveAccountId(ref), 'removePlant', landId),
         removeAllPlants: (ref) => callWorkerApi(resolveAccountId(ref), 'removeAllPlants'),
         getShopInfo: (ref, shopId) => callWorkerApi(resolveAccountId(ref), 'getShopInfo', shopId),
-        buyGoods: (ref, shopId, goodsId, count) => callWorkerApi(resolveAccountId(ref), 'buyGoods', shopId, goodsId, count),
+        buyGoods: (ref, goodsId, count, price) => callWorkerApi(resolveAccountId(ref), 'buyGoods', goodsId, count, price),
         doAnalytics: (ref, days) => callWorkerApi(resolveAccountId(ref), 'getAnalytics', days),
 
         // ========== Friend API ==========
@@ -302,7 +302,7 @@ function createDataProvider(deps) {
 
         // ========== Mall ==========
         getMallGoods: (ref) => callWorkerApi(resolveAccountId(ref), 'getMallGoods'),
-        buyMallGoods: (ref, goodsId, count) => callWorkerApi(resolveAccountId(ref), 'buyMallGoods', goodsId, count),
+        buyMallGoods: (ref, goodsId, count, options) => callWorkerApi(resolveAccountId(ref), 'buyMallGoods', goodsId, count, options),
         getMysteryShop: (ref) => callWorkerApi(resolveAccountId(ref), 'getMysteryShop'),
         buyMysteryShopGoods: (ref, npcId) => callWorkerApi(resolveAccountId(ref), 'buyMysteryShopGoods', npcId),
         abandonMysteryShop: (ref) => callWorkerApi(resolveAccountId(ref), 'abandonMysteryShop'),
@@ -391,12 +391,15 @@ function createDataProvider(deps) {
         saveSettings: async (ref, settings) => {
             const id = resolveAccountId(ref);
             if (!id) throw new Error('Missing x-account-id');
-            const s = settings && typeof settings === 'object' ? settings : {};
+            const { normalizeMobileSettings } = require('../controllers/mobile-settings');
+            const s = normalizeMobileSettings(settings, store, id);
             const patch = {
                 plantingStrategy: s.plantingStrategy !== undefined ? s.plantingStrategy : s.strategy,
                 prioritize2x2Crops: s.prioritize2x2Crops,
                 prioritizeGrowthTasks: s.prioritizeGrowthTasks,
                 intervals: s.intervals,
+                automation: s.automation,
+                sweetPotatoAutomation: s.sweetPotatoAutomation,
                 friendQuietHours: s.friendQuietHours,
                 autoCodeRefresh: s.autoCodeRefresh,
                 fertilizerBuyOrganicCount: s.fertilizerBuyOrganicCount,
@@ -419,6 +422,9 @@ function createDataProvider(deps) {
             }
             return {
                 strategy: store.getPlantingStrategy(id),
+                plantingStrategy: store.getPlantingStrategy(id),
+                automation: store.getAutomation(id),
+                sweetPotatoAutomation: store.getConfigSnapshot(id).sweetPotatoAutomation,
                 prioritize2x2Crops: store.getPrioritize2x2Crops(id),
                 prioritizeGrowthTasks: store.getPrioritizeGrowthTasks(id),
                 intervals: store.getIntervals(id),
@@ -494,9 +500,14 @@ function createDataProvider(deps) {
             const validityMs = validityHours * 3600 * 1000;
             data.accounts.forEach(acc => {
                 const worker = workers[acc.id];
-                acc.running = !!worker;
-                acc.online = !!(worker && worker.status && worker.status.connection
-                    && worker.status.connection.connected);
+                const connected = worker?.status?.connection?.connected;
+                acc.online = !!worker && !worker.stopping && connected === true;
+                acc.running = acc.online;
+                acc.workerAlive = !!worker;
+                acc.connectionState = !worker ? 'offline' : worker.stopping ? 'stopping'
+                    : acc.online ? 'online' : worker.connectionState || (connected === false ? 'offline' : 'connecting');
+                acc.connecting = acc.connectionState === 'connecting';
+                acc.reconnecting = acc.connectionState === 'reconnecting';
                 acc.hasWxCredential = acc.platform === 'wx' && !!acc.loginBuffer;
                 delete acc.loginBuffer;
                 delete acc.refreshtoken;

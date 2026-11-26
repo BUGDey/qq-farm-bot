@@ -84,10 +84,28 @@ test('online reflects confirmed connection state rather than worker existence', 
 
   assert.equal(listed[0].running, true);
   assert.equal(listed[0].online, true);
-  assert.equal(listed[1].running, true);
+  assert.equal(listed[1].running, false);
   assert.equal(listed[1].online, false);
-  assert.equal(listed[2].running, true);
+  assert.equal(listed[2].running, false);
   assert.equal(listed[2].online, false);
+  assert.equal(listed[2].connectionState, 'connecting');
+  assert.equal(listed[2].connecting, true);
+});
+
+test('connecting, reconnecting and stopping never claim an online running account', () => {
+  const accounts = ['connecting', 'reconnecting', 'stopping', 'offline'].map(id => ({ id }));
+  const workers = {
+    connecting: { connectionState: 'connecting' },
+    reconnecting: { connectionState: 'reconnecting', status: { connection: { connected: false } } },
+    stopping: { stopping: true, status: { connection: { connected: true } } },
+  };
+  const listed = createProvider(accounts, workers).getAccounts().accounts;
+  assert.deepEqual(listed.map(a => a.running), [false, false, false, false]);
+  assert.deepEqual(listed.map(a => a.online), [false, false, false, false]);
+  assert.deepEqual(listed.map(a => a.workerAlive), [true, true, true, false]);
+  assert.deepEqual(listed.map(a => a.connectionState), ['connecting', 'reconnecting', 'stopping', 'offline']);
+  assert.equal(listed[0].connecting, true);
+  assert.equal(listed[1].reconnecting, true);
 });
 
 test('accounts without a WeChat credential or any timestamp have no expiry estimate', () => {

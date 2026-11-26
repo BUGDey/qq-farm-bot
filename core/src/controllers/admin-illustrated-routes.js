@@ -9,6 +9,7 @@ const {
   registerAdminIllustratedPurchaseRoutes,
 } = require("./admin-illustrated-purchase-routes");
 const { getNongmePlantData } = require("../services/nongme-plant-data");
+const { buildMobileIllustratedBook, registerMobileIllustratedClaimRoute } = require('./mobile-illustrated-compat');
 
 function getAuthorizedAccountId(req, res, { getAccountIdFromRequest, canAccessAccount }) {
   const accountId = getAccountIdFromRequest(req);
@@ -51,6 +52,7 @@ function registerAdminIllustratedRoutes({
     app,
     ...routeContext,
   });
+  registerMobileIllustratedClaimRoute({ app, ...routeContext });
 
   // 蓝晶藏品：读取当前账号的藏品快照（需要账号在线）
   app.get("/api/collections", async (req, res) => {
@@ -162,17 +164,20 @@ function registerAdminIllustratedRoutes({
         userLevel,
       });
 
-      res.json({
-        ok: true,
-        data: {
-          items,
-          summary,
-          userLevel,
-          level: Number(illustratedList?.level) || 0,
-          currentScore: Number(illustratedList?.current_score) || 0,
-          nextScore: Number(illustratedList?.next_score) || 0,
-        },
-      });
+      const data = {
+        items, summary, userLevel,
+        level: Number(illustratedList?.level) || 0,
+        currentScore: Number(illustratedList?.current_score) || 0,
+        nextScore: Number(illustratedList?.next_score) || 0,
+      };
+      if (req.query.illustrated_type === undefined) {
+        const mutant = await provider.getIllustratedList(accountId, refresh, 2);
+        const context = { seedGoodsMap, userLevel, adminLogger, nongmeFruitMap: nongmeData.byFruitId };
+        data.crop = buildMobileIllustratedBook(illustratedList, 1, context);
+        data.mutant = buildMobileIllustratedBook(mutant, 2, context);
+        data.updatedAt = Date.now();
+      }
+      res.json({ ok: true, data });
     } catch (err) {
       adminLogger.error("获取图鉴列表失败", {
         error: err.message,

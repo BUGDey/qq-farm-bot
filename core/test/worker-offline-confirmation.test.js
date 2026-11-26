@@ -159,7 +159,8 @@ test('online sync during in-flight confirmation invalidates its late offline res
     h.status(true); h.drop();
     h.processes[0].emit('message', { type: 'api_response', id: call.id, result: { connection: { connected: false } } });
     await pending;
-    assert.equal(h.workers.a.status.connection.connected, true);
+    // A second explicit 400 invalidates the old online cache immediately.
+    assert.equal(h.workers.a.status.connection.connected, false);
     await h.advance(5000);
     assert.equal(h.reminders.length, 0);
 });
@@ -213,6 +214,36 @@ test('dispose cancels pending confirmation', async t => {
     h.drop(); h.manager.dispose(); await h.advance(60000);
     assert.equal(h.reminders.length, 0);
     assert.equal([...h.timers.keys()].filter(key => key.startsWith('offline_reminder_')).length, 0);
+});
+
+test('terminal host disconnect marks offline before delayed exit; stale online sync cannot revive it', t => {
+    const h = harness(t);
+    h.status(true);
+    const proc = h.processes[0];
+    proc.emit('message', { type: 'connection_state', connected: false, terminal: true, reason: 'attach failed' });
+    assert.equal(h.workers.a.status.connection.connected, false);
+    assert.equal(h.workers.a.stopping, true);
+    assert.ok(proc.sent.some(msg => msg.type === 'stop'));
+    h.status(true);
+    assert.equal(h.workers.a.status.connection.connected, false);
+    proc.exitCode = 0;
+    h.manager.restartWorker(h.account);
+    h.status(true);
+    proc.emit('message', { type: 'connection_state', connected: false, terminal: true });
+    proc.emit('exit', 0, null);
+    assert.equal(h.workers.a.process, h.processes[1]);
+    assert.equal(h.workers.a.status.connection.connected, true);
+});
+
+test('transient disconnect tracks reconnecting without stopping and recovers online', t => {
+    const h = harness(t);
+    h.status(true);
+    h.processes[0].emit('message', { type: 'connection_state', connected: false });
+    assert.equal(h.workers.a.connectionState, 'reconnecting');
+    assert.equal(h.workers.a.stopping, false);
+    h.processes[0].emit('message', { type: 'connection_state', connected: true });
+    assert.equal(h.workers.a.connectionState, 'online');
+    assert.equal(h.workers.a.status.connection.connected, true);
 });
 
 test('QQ abnormal exit still immediately reminds, stopped exit does not', t => {

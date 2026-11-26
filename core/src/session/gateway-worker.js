@@ -6,7 +6,7 @@
  * 由 core/src/session/host.js 以 worker_threads 启动（env FARM_GATEWAY_WORKER=1）。
  */
 const { parentPort, threadId } = require('node:worker_threads');
-const process = require('node:process');
+const { readThreadMemory } = require('../runtime/memory-diagnostics');
 const network = require('../utils/network');
 const { loadProto, types } = require('../utils/proto');
 const { updateRuntimeConfig } = require('../config/config');
@@ -174,9 +174,9 @@ port.on('message', message => {
     if (op === 'memoryDiagnostics') {
         // Bypass request/resume, inFlight and scene locks, including during handover.
         try {
-            const { heapUsed, heapTotal, external, arrayBuffers } = process.memoryUsage();
+            const memory = readThreadMemory();
             port.postMessage({ id, ok: true, result: {
-                schemaVersion: 1, threadId, memory: { heapUsed, heapTotal, external, arrayBuffers },
+                schemaVersion: 2, threadId, memory,
                 jobs: jobs.size, inFlight: inFlight.size, network: network.getMemoryDiagnostics(),
             } });
         } catch { port.postMessage({ id, ok: false, error: { code: 'MEMORY_UNAVAILABLE', message: 'memory diagnostics unavailable' } }); }

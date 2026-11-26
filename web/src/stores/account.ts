@@ -20,6 +20,10 @@ export interface Account {
   platform?: string
   running?: boolean
   online?: boolean
+  workerAlive?: boolean
+  connectionState?: 'connecting' | 'online' | 'reconnecting' | 'offline' | 'stopping'
+  connecting?: boolean
+  reconnecting?: boolean
   hasWxCredential?: boolean
   credentialExpireAt?: number
   credentialValidityHours?: number

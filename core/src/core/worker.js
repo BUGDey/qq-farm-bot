@@ -128,6 +128,7 @@ const {
 } = require('../utils/network');
 const { nextBusinessBackoffMs } = require('../utils/gateway-health');
 const { runWithRequestPriority } = require('../utils/request-priority');
+const { withResourceVersion } = require('../config/game-resources');
 const { loadProto } = require('../utils/proto');
 const { setLogHook, log, toNum } = require('../utils/utils');
 const { resourcePolicy, createResourceMonitor } = require('../runtime/resource-policy');
@@ -617,6 +618,9 @@ async function runStarActivityAutoClaimsInternal() {
     const { runSweetPotatoAutomation } = require('../services/sweet-potato');
     void runSweetPotatoAutomation({
         getSettings: getAutomation,
+        getConfig: () => require('../models/store').getSweetPotatoAutomation(),
+        getRuntime: () => require('../models/store').getSweetPotatoAutomationRuntime(process.env.FARM_ACCOUNT_ID),
+        setRuntime: value => require('../models/store').setSweetPotatoAutomationRuntime(value, process.env.FARM_ACCOUNT_ID),
         canRun: () => loginReady && !friendSyncPaused,
         report: (action, message, failed) => log('活动', `以薯换福 · ${action}：${message}`, {
             module: 'activity', result: failed ? 'error' : 'success',
@@ -1840,10 +1844,19 @@ async function startBot(config) {
 
     // 断线监听
     if (onDisconnectHandler) networkEvents.off('disconnect', onDisconnectHandler);
-    onDisconnectHandler = () => {
-        if (!loginReady) return;
+    onDisconnectHandler = (info) => {
+        const wasReady = loginReady;
         loginReady = false;
-        log('系统', '连接断开，暂停自动化任务，等待重连...');
+        const terminal = info?.terminal === true;
+        // Send lifecycle state before cleanup or periodic business status collection.
+        sendToMaster({ type: 'connection_state', connected: false,
+            state: terminal ? 'offline' : 'reconnecting', reason: info?.reason || '', terminal });
+        if (terminal) {
+            log('系统', '游戏会话已结束，停止账号 Worker');
+            stopBot().catch(() => exitWorker(0));
+        } else if (wasReady) {
+            log('系统', '连接断开，暂停自动化任务，等待重连...');
+        }
     };
     networkEvents.on('disconnect', onDisconnectHandler);
 
@@ -1853,7 +1866,9 @@ async function startBot(config) {
 
     // 登录成功回调
     const onReady = async () => {
+        if (!isRunning) return;
         loginReady = true;
+        sendToMaster({ type: 'connection_state', connected: true, state: 'online' });
         if (!accountRunStartedAt) accountRunStartedAt = Date.now();
 
         // 出售收益监听
@@ -2332,13 +2347,13 @@ async function handleApiCallInternal(msg) {
                             assertAutoReadWindow(batchArgs[1]);
                             if (soonestOneShotTaskMs(2000) > 0) throw new AutomationBusyError('自动任务即将执行，本轮跳过读取等级');
                         }
-                        return runWithRequestPriority('foreground', () => handleApiCallInScene(msg));
+                        return withResourceVersion(() => runWithRequestPriority('foreground', () => handleApiCallInScene(msg)));
                     }, { manual: true }
                 ));
             }, { lockTimeoutMs: 5000, taskTimeoutMs: 120000 });
         }
         return await session.detached(() => enter(
-            () => runWithRequestPriority('foreground', () => handleApiCallInScene(msg)), { manual: true }
+            () => withResourceVersion(() => runWithRequestPriority('foreground', () => handleApiCallInScene(msg))), { manual: true }
         ));
     } catch (err) {
         sendToMaster({ type: 'api_response', id, result: null, error: err.message, errorDetails: serializeWorkerError(err) });
@@ -2537,7 +2552,7 @@ async function handleApiCallInScene(msg) {
             }
             case 'buyMallGoods': {
                 const { purchaseMallGoods } = require('../services/mall');
-                result = await purchaseMallGoods(args[0], args[1]);
+                result = await purchaseMallGoods(args[0], args[1], args[2]);
                 break;
             }
             case 'getMysteryShop': {

@@ -1,3 +1,5 @@
+const { mobileSettingsPayload } = require('./mobile-settings');
+
 function requireAccountAccess(req, res, { getAccountIdFromRequest, canAccessAccount }) {
   const accountId = getAccountIdFromRequest(req);
   if (!accountId) {
@@ -101,7 +103,7 @@ function buildSettingsPayload(store, accountId, currentUser) {
     emailContent: "",
   };
 
-  return {
+  return mobileSettingsPayload({
     intervals: accountId ? store.getIntervals(accountId) : {},
     plantingStrategy: accountId ? store.getPlantingStrategy(accountId) : null,
     prioritizeGrowthTasks: accountId ? store.getPrioritizeGrowthTasks(accountId) : false,
@@ -111,6 +113,7 @@ function buildSettingsPayload(store, accountId, currentUser) {
         : true,
     friendQuietHours: accountId ? store.getFriendQuietHours(accountId) : null,
     automation: accountId ? store.getAutomation(accountId) : {},
+    sweetPotatoAutomation: accountConfig.sweetPotatoAutomation,
     autoCodeRefresh:
       accountId && typeof store.getAutoCodeRefresh === "function"
         ? store.getAutoCodeRefresh(accountId)
@@ -164,7 +167,7 @@ function buildSettingsPayload(store, accountId, currentUser) {
       store.getOfflineReminder && currentUser
         ? store.getOfflineReminder(currentUser.username)
         : offlineReminderDefault,
-  };
+  });
 }
 
 function registerAdminSettingsRoutes({
@@ -283,7 +286,7 @@ function registerAdminSettingsRoutes({
       const data = await provider.saveSettings(accountId, req.body || {});
       res.json({ ok: true, data: data || {} });
     } catch (error) {
-      res.status(500).json({ ok: false, error: error.message });
+      res.status(error.statusCode === 400 ? 400 : 500).json({ ok: false, error: error.message });
     }
   });
 

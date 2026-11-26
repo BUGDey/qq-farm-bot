@@ -170,6 +170,20 @@ test('same backend replaces its IPC owner and HostedNetwork is ready before resu
             await new Promise(resolve => rejected.close(resolve));
         }
     });
+    await t.test('stale session attachment reports terminal offline without invoking login ready', async () => {
+        const events = new EventEmitter();
+        const received = [];
+        events.on('disconnect', info => received.push(info));
+        const network = new HostedNetwork({ ...config, sessionId: 'missing-session-fixture' }, events, () => {}, () => {});
+        networks.push(network);
+        let ready = false;
+        await network.connect('FAKE-UNUSED-CODE', () => { ready = true; });
+        assert.equal(ready, false);
+        assert.equal(network.socket, null);
+        assert.equal(received.length, 1);
+        assert.equal(received[0].terminal, true);
+        assert.equal(received[0].source, 'session_attach');
+    });
     const backend = await SessionClient.open('backend');
     try {
         await backend.call('stopAccount', { accountId: 'fixture', accountKey: 'fixture-key' });

@@ -5,6 +5,7 @@ const { compareBagSeedGameOrder } = require('../utils/bag-seed-order');
 const { getPlantNameBySeedId, getPlantGrowTime, formatGrowTime, getAllSeeds, getPlantBySeedId, getPlantById, isEventSeedId } = require('../config/gameConfig');
 const {
   getAutomation,
+  getSweetPotatoAutomation,
   getPlantingStrategy,
   syncBagSeedPriority,
   getBagSeedFallbackStrategy,
@@ -928,7 +929,8 @@ async function getAvailableSeeds() {
  * @param {number[]} emptyLandIds - 空地
  */
 async function plantPrioritySweetPotato(landIds, userLevel, accountId) {
-  const allowed = () => isSweetPotatoActive() && getAutomation(accountId).sweet_potato_plant_priority === true
+  const allowed = () => isSweetPotatoActive() && getSweetPotatoAutomation(accountId).enabled !== false
+    && getAutomation(accountId).sweet_potato_plant_priority === true
     && !getNoPlantSeeds(accountId).includes(SWEET_POTATO_SEED_ID);
   if (!landIds.length || !allowed()
     || isSeedLockedByLevel({ requiredLevel: getPlantBySeedId(SWEET_POTATO_SEED_ID)?.land_level_need, seedId: SWEET_POTATO_SEED_ID }, userLevel)) return null;

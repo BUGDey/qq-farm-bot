@@ -1,0 +1,20 @@
+'use strict';
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const network = require('../src/utils/network');
+const originalSend = network.sendMsgAsync;
+const { types } = require('../src/utils/proto');
+const originalRequest = types.PurchaseRequest;
+types.PurchaseRequest = { create: value => value, encode: () => ({ finish: () => Buffer.alloc(0) }) };
+let calls = 0;
+network.sendMsgAsync = async () => { calls++; throw new Error('103012 你还没有完成分享！'); };
+const modulePath = require.resolve('../src/services/mall');
+delete require.cache[modulePath];
+const mall = require(modulePath);
+network.sendMsgAsync = originalSend;
+test('mobile purchase share-required reply never retries or invokes share bridge', async () => {
+  calls = 0;
+  await assert.rejects(mall.purchaseMallGoods(9, 1, { allowShareFallback: false }), error => error.errorType === 'share_required' && error.code === '103012');
+  assert.equal(calls, 1);
+  types.PurchaseRequest = originalRequest;
+});

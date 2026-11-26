@@ -1,7 +1,8 @@
+const { readResourceJson, resourceObject, resourceMap, imageUrl } = require('../config/game-resources');
 const { ACTION_SWITCH } = require('./ranch-settings');
 const benefitSchedule = require('./ranch-benefit-schedule');
 const { selectCub, feedTypes, quietNow, purchasableCubs } = require('./ranch-strategy');
-const CONFIG = require('../gameConfig/RanchConfig.json');
+const CONFIG = resourceObject('RanchConfig.json');
 // 没有已知好友 GID 时官方 GetAll 会稳定返回 1000020：这是名单缺失而不是故障，
 // 自动任务按「本轮跳过」处理，最多每 30 分钟提示一次，避免巡查日志被同一条错误刷屏。
 const ROSTER_MISSING_WARN_MS = 30 * 60 * 1000;
@@ -38,7 +39,7 @@ const stock = (items, id, usable = false) => (items || []).filter(i => String(i.
 const cap = (...values) => Number(values.map(BigInt).reduce((a, b) => a < b ? a : b));
 // 兑换货币余额：与真实兑换校验保持一致，只排除锁定物品（松果本身是牧场产物，不能再按产物标记排除）。
 const currencyStock = (items, id) => (items || []).filter(i => String(i.id) === String(id) && !i.locked && !i.is_locked && !i.isLocked).reduce((n, i) => n + BigInt(i.count || 0), 0n);
-const canConfig = new Map(CONFIG.MCCanConfig.map(c => [String(c.id), c]));
+const canConfig = resourceMap('RanchConfig.json', value => new Map(value.MCCanConfig.map(c => [String(c.id), c])));
 const bucketId = can => can.feed_type === '有机罐头' ? '7004' : '7003';
 function maxGrassRefill(state, facility, policy) {
     if (!facility?.feedMachine || state.sectionErrors?.warehouse) return 0;

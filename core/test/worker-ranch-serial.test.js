@@ -278,7 +278,7 @@ for (const hosted of [false, true]) test(`ranch timer and event handlers are res
     const h = harness({
         loginReady: false, isRunning: false, CONFIG: {},
         loadProto: noop, applyRuntimeConfig: noop, getConfigSnapshot: noop,
-        initStatusBar: noop, setStatusPlatform: noop,
+        initStatusBar: noop, setStatusPlatform: noop, sendToMaster: noop,
         hostedSessionAttached: hosted,
         networkEvents: { on: (name, fn) => listeners.set(name, fn), off: name => listeners.delete(name) },
         onWsError: null, onReconnectFailed: noop, onKickout: noop, onClientVersionUpdate: null,
@@ -334,6 +334,7 @@ function manualHarness(overrides = {}) {
         inRanch: async (run, options) => { events.push(`ranch:${options.manual}`); return run(); },
     };
     const h = harness({
+        withResourceVersion: run => run(),
         runWithRequestPriority: async (priority, run) => { events.push(priority); return run(); },
         handleApiCallInScene: async msg => { events.push(`business:${msg.method}`); return msg.method; },
         sendToMaster: response => responses.push(response),

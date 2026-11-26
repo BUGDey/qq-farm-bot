@@ -22,6 +22,8 @@ const {
   getDefaultSystemConfig,
 } = require("../config/config");
 const { getDataFile, getResourcePath } = require("../config/runtime-paths");
+const { registerAdminGameResourceRoutes } = require('./admin-game-resource-routes');
+const { BUILTIN, getActiveVersion, VERSION_PATTERN, imageFile, withResourceVersion } = require('../config/game-resources');
 const store = require("../models/store");
 const { addOrUpdateAccount, deleteAccount } = store;
 const { findAccountByRef } = require("../services/account-resolver");
@@ -56,6 +58,8 @@ const {
 const { registerAdminFriendRoutes } = require("./admin-friend-routes");
 const { registerAdminIllustratedRoutes } = require("./admin-illustrated-routes");
 const { registerAdminRanchRoutes } = require("./admin-ranch-routes");
+const { registerMobileRanchCompatRoutes } = require("./mobile-ranch-compat");
+const { registerMobileCatalogCompatRoutes } = require("./mobile-catalog-compat");
 const { registerAdminPetRoutes } = require("./admin-pet-routes");
 const {
   registerAdminPlantBlacklistRoutes,
@@ -434,6 +438,21 @@ function startAdminServer(dataProvider) {
 
   const webDist = path.join(__dirname, "../../../web/dist");
   configureCorsMiddleware(app);
+  app.get('/game-config/v/:version/*', (req, res) => {
+    const { version, 0: name } = req.params;
+    const file = VERSION_PATTERN.test(version) && imageFile(name, version);
+    if (!file || !fs.existsSync(file)) return res.sendStatus(404);
+    return res.sendFile(file, { immutable: true, maxAge: '1y' });
+  });
+  app.use('/game-config', (req, res, next) => {
+    if (req.method !== 'GET' && req.method !== 'HEAD') return next();
+    let name;
+    try { name = decodeURIComponent(req.path.slice(1)); } catch { return res.sendStatus(400); }
+    const file = imageFile(name, getActiveVersion()) || imageFile(name, BUILTIN);
+    if (!file || !fs.existsSync(file)) return next();
+    res.setHeader('Cache-Control', 'no-cache');
+    return res.sendFile(file);
+  });
   configureStaticAssets(app, webDist);
   app.use(
     "/game-config",
@@ -503,6 +522,12 @@ function startAdminServer(dataProvider) {
   });
   registerHealthRoute(app);
   registerAuthGate(app, requireAdminToken);
+  app.use('/api', (req, res, next) => withResourceVersion(next));
+  app.get('/api/game-resources/version', (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({ resourceVersion: getActiveVersion() });
+  });
+  const stopGameResourcePolling = registerAdminGameResourceRoutes({ app, requireAdminRole, logger: adminLogger });
   registerRequestTimeoutGuard(app);
   registerAdminPublicInfoRoutes({
     app,
@@ -597,6 +622,20 @@ function startAdminServer(dataProvider) {
     app,
     provider,
     adminLogger,
+    getAccountIdFromRequest,
+    canAccessAccount,
+    sendProviderError,
+  });
+  registerMobileCatalogCompatRoutes({
+    app,
+    provider,
+    getAccountIdFromRequest,
+    canAccessAccount,
+    sendProviderError,
+  });
+  registerMobileRanchCompatRoutes({
+    app,
+    provider,
     getAccountIdFromRequest,
     canAccessAccount,
     sendProviderError,
@@ -939,6 +978,7 @@ function startAdminServer(dataProvider) {
   const { startNapcatBusyReporter, stopNapcatBusyReporter } = require("../services/napcat-maintenance");
   startNapcatBusyReporter(napcatLogin);
   server.once("close", stopNapcatBusyReporter);
+  server.once("close", stopGameResourcePolling);
   configureHttpServerTimeouts(server);
   trackHttpConnections(server);
 

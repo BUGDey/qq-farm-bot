@@ -37,7 +37,7 @@ function deferred() {
   return { promise, resolve }
 }
 
-const report = { schemaVersion: 1, samples: [{ sampledAt: '2026-11-26T10:00:00.000Z', backend: { main: { rss: 1048576 } } }], intervalMs: 300000, maxSamples: 288, notes: ['diagnostic samples'] }
+const report = { schemaVersion: 2, samples: [{ sampledAt: '2026-11-26T10:00:00.000Z', backend: { main: { rss: 1048576, v8HeapSpaces: [{ spaceName: 'old_space', spaceUsedSize: 512 }], gc: { cumulative: { count: 3 } } }, system: { supported: true, cgroup: { currentBytes: 2097152 } } } }], intervalMs: 300000, maxSamples: 288, notes: ['diagnostic samples'] }
 
 test('sampling is guarded and loads the bounded server history', async () => {
   const pending = deferred()

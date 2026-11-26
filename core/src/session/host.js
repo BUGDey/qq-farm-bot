@@ -9,6 +9,7 @@ const { Worker } = require('node:worker_threads');
 const { getContract } = require('./contract');
 const { getRuntimePaths } = require('./runtime-paths');
 const { wireError } = require('./ipc');
+const { readThreadMemory } = require('../runtime/memory-diagnostics');
 
 const {
     acquireExclusiveLock,
@@ -27,9 +28,64 @@ let memorySample;
 const MEMORY_TIMEOUT_MS = 800;
 const MEMORY_CONCURRENCY = 4;
 const memoryFields = ['heapUsed', 'heapTotal', 'external', 'arrayBuffers'];
-const count = value => Number.isFinite(value) && value >= 0 ? value : 0;
-function isolateMemory(value) {
-    return Object.fromEntries(memoryFields.map(key => [key, count(value && value[key])]));
+const count = value => Number.isFinite(value) && value >= 0 ? Math.min(value, Number.MAX_SAFE_INTEGER) : 0;
+const heapFields = ['total_heap_size', 'total_heap_size_executable', 'total_physical_size', 'total_available_size',
+    'used_heap_size', 'heap_size_limit', 'malloced_memory', 'peak_malloced_memory', 'does_zap_garbage',
+    'number_of_native_contexts', 'number_of_detached_contexts'];
+const heapSpaceNames = new Set(['read_only_space', 'new_space', 'old_space', 'code_space', 'map_space',
+    'large_object_space', 'code_large_object_space', 'new_large_object_space', 'shared_space', 'shared_large_object_space',
+    'trusted_space', 'trusted_large_object_space', 'shared_trusted_space', 'shared_trusted_large_object_space']);
+// Resource names are a closed Node diagnostic vocabulary, never arbitrary worker strings.
+const resourceNames = new Set(['Timeout', 'Immediate', 'MessagePort', 'TCPServerWrap', 'TCPSocketWrap', 'TCPConnectWrap',
+    'PipeWrap', 'PipeServerWrap', 'PipeConnectWrap', 'UDPWrap', 'TTYWrap', 'ProcessWrap', 'SignalWrap', 'FSEventWrap',
+    'FSReqCallback', 'FSReqPromise', 'FileHandle', 'FileHandleCloseReq', 'GetAddrInfoReqWrap', 'GetNameInfoReqWrap',
+    'ShutdownWrap', 'WriteWrap', 'TLSWrap', 'JSStream', 'StatWatcher', 'Zlib', 'Worker', 'CryptoJob', 'QueryWrap']);
+function numericFields(value, fields) {
+    return Object.fromEntries(fields.map(key => [key, count(value && value[key])]));
+}
+function gcSummary(value) {
+    const result = numericFields(value, ['count', 'durationMs']);
+    result.byKind = {};
+    for (const kind of ['minor', 'major', 'incremental', 'weakcb', 'unknown']) {
+        if (value && value.byKind && value.byKind[kind]) result.byKind[kind] = numericFields(value.byKind[kind], ['count', 'durationMs']);
+    }
+    return result;
+}
+function isolateMemory(value = {}) {
+    const result = numericFields(value, memoryFields);
+    for (const key of ['pid', 'threadId', 'processUptimeSeconds', 'threadUptimeSeconds', 'processStartedAt', 'diagnosticsStartedAt']) {
+        if (Number.isFinite(value[key]) && value[key] >= 0) result[key] = count(value[key]);
+    }
+    for (const key of ['nodeVersion', 'v8Version']) {
+        if (typeof value[key] === 'string' && /^v?\d{1,3}(?:\.\d{1,10}){1,3}(?:-node\.\d{1,10})?$/.test(value[key])) result[key] = value[key];
+    }
+    if (value.v8HeapStatistics && typeof value.v8HeapStatistics === 'object') result.v8HeapStatistics = numericFields(value.v8HeapStatistics, heapFields);
+    if (Array.isArray(value.v8HeapSpaces)) result.v8HeapSpaces = value.v8HeapSpaces.slice(0, 32)
+        .filter(space => space && heapSpaceNames.has(space.name)).map(space => ({ name: space.name,
+            ...numericFields(space, ['space_size', 'space_used_size', 'space_available_size', 'physical_space_size']) }));
+    if (value.gc && typeof value.gc === 'object') {
+        const gc = value.gc;
+        result.gc = { available: gc.available === true, observingSince: Number.isFinite(gc.observingSince) ? count(gc.observingSince) : null,
+            cumulative: gcSummary(gc.cumulative), recent: gcSummary(gc.recent),
+            ...numericFields(gc, ['windowMs', 'bucketMs', 'bucketCount']), lastMajorGc: gc.lastMajorGc && typeof gc.lastMajorGc === 'object'
+                ? numericFields(gc.lastMajorGc, ['sampledAt', 'startTimeMs', 'durationMs', 'observerDelayMs', ...memoryFields]) : null };
+    }
+    if (value.activeResources && typeof value.activeResources === 'object') {
+        const resources = value.activeResources;
+        const byType = {};
+        let otherCount = count(resources.otherCount);
+        for (const [name, amount] of Object.entries(resources.byType || {}).slice(0, 64)) {
+            if (resourceNames.has(name)) byType[name] = count(amount);
+            else otherCount = count(otherCount + count(amount));
+        }
+        result.activeResources = { available: resources.available === true, byType, otherCount, maxTypes: 64 };
+    }
+    if (value.listeners && typeof value.listeners === 'object') result.listeners = numericFields(value.listeners,
+        ['warning', 'unhandledRejection', 'uncaughtException', 'uncaughtExceptionMonitor', 'beforeExit', 'exit']);
+    return result;
+}
+function hasEnhancedMetrics(memory) {
+    return !!(memory.v8HeapStatistics && Array.isArray(memory.v8HeapSpaces) && memory.gc && memory.activeResources && memory.listeners);
 }
 
 function send(peer, frame) {
@@ -210,11 +266,12 @@ function memoryDiagnostics() {
     if (memorySample) return memorySample;
     memorySample = (async () => {
         const sampledAt = Date.now();
-        const usage = process.memoryUsage(); // RSS is process-wide: report it only here.
+        const usage = readThreadMemory({ includeRss: true }); // RSS is process-wide: report it only here.
+        const main = { ...isolateMemory(usage), pid: process.pid, rss: count(usage.rss) };
         const entries = [...sessions.values()];
         const result = {
-            schemaVersion: 1, sampledAt, partial: false,
-            main: { pid: process.pid, rss: usage.rss, ...isolateMemory(usage) },
+            schemaVersion: 2, sampledAt, partial: !hasEnhancedMetrics(main),
+            main,
             counts: {
                 sessions: entries.length, peers: peers.size,
                 pending: entries.reduce((sum, session) => sum + session.pending.size, 0),
@@ -235,10 +292,14 @@ function memoryDiagnostics() {
                     const remaining = deadline - Date.now();
                     if (remaining <= 0) throw Object.assign(new Error('deadline'), { code: 'MEMORY_TIMEOUT' });
                     const data = await session.memoryDiagnostics(remaining);
-                    if (!data || data.schemaVersion !== 1 || !data.memory || !data.network) {
+                    if (!data || ![1, 2].includes(data.schemaVersion) || !data.memory || !data.network) {
                         throw Object.assign(new Error('unsupported'), { code: 'MEMORY_UNSUPPORTED' });
                     }
                     row.memory = isolateMemory(data.memory);
+                    if (data.schemaVersion === 1 || !hasEnhancedMetrics(row.memory)) {
+                        row.partial = result.partial = true;
+                        row.reason = 'enhanced_metrics_unavailable';
+                    }
                     row.jobs = count(data.jobs);
                     row.inFlight = count(data.inFlight);
                     row.network = Object.fromEntries(['pending', 'pendingStartedAt', 'requestTrace', 'wasmMemoryBytes']

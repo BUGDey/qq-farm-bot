@@ -43,7 +43,7 @@ test('automatic comparison yields to a manual waiter without submitting any sale
     const network = require('../src/utils/network');
     const friend = require('../src/services/friend');
     const warehouse = require('../src/services/warehouse');
-    t.mock.method(Date, 'now', () => window.startTime * 1000);
+    t.mock.method(Date, 'now', () => Date.parse('2026-11-26T23:00:00+08:00'));
     t.mock.method(network, 'isConnected', () => true);
     t.mock.method(network, 'getUserState', () => ({ gid: 100 }));
     t.mock.method(warehouse, 'getBag', async () => ({ items: [{ id: 1032, count: 10 }] }));
@@ -68,7 +68,7 @@ test('automatic comparison yields to a manual waiter without submitting any sale
     delete require.cache[modulePath];
     t.after(() => delete require.cache[modulePath]);
     const { runSweetPotatoAutomation } = require(modulePath);
-    const background = runSweetPotatoAutomation({ getSettings: () => ({ sweet_potato_auto_sell: true }), canRun: () => true, report: (_title, message, failed) => { assert.equal(failed, undefined, message); } });
+    const background = runSweetPotatoAutomation({ getSettings: () => ({ sweet_potato_auto_sell: true }), getConfig: () => ({ compareAtNight: true }), canRun: () => true, report: (_title, message, failed) => { assert.equal(failed, undefined, message); } });
     await Promise.race([entered.promise, background.then(() => { throw new Error(`automation ended before friend query: ${JSON.stringify(calls)}`); })]);
     let manualRan = false;
     const manual = withAutomationLock('manual.quotes', () => ranchSession.inFarm(() => { manualRan = true; }));
@@ -77,5 +77,5 @@ test('automatic comparison yields to a manual waiter without submitting any sale
     finish.resolve();
     await Promise.all([background, manual]);
     assert.equal(manualRan, true);
-    assert.deepEqual(calls, [100, 200], 'remaining friends should wait for a later timer');
+    assert.deepEqual(calls, [200], 'remaining friends should wait for a later timer');
 });

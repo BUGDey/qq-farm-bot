@@ -1,11 +1,11 @@
-const levels = require('../gameConfig/RanchLevel.json');
+const { readResourceJson } = require('../config/game-resources');
 
 // 1102 is cumulative ranch experience, not farm experience or a facility level.
 function ranchLevel(items) {
     const rows = items.filter(i => String(i.id) === '1102');
     if (!rows.length || rows.some(i => !/^\d+$/.test(String(i.count)))) return null;
     const exp = rows.reduce((sum, i) => sum + BigInt(i.count), 0n);
-    return levels.reduce((level, row) => exp >= BigInt(row.exp) ? Math.max(level, row.level) : level, 1);
+    return readResourceJson('RanchLevel.json').reduce((level, row) => exp >= BigInt(row.exp) ? Math.max(level, row.level) : level, 1);
 }
 
 function upgradeBlockReason(facility, state, farmLevel) {

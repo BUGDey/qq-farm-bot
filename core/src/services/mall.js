@@ -117,11 +117,18 @@ async function ensureShareBeforePurchase() {
   }
 }
 
-async function purchaseMallGoods(goodsId, count = 1) {
+async function purchaseMallGoods(goodsId, count = 1, options = {}) {
   try {
     return await sendPurchase(goodsId, count);
   } catch (error) {
     if (!isShareRequiredError(error)) throw error;
+    // 移动兼容接口只能要求用户在 QQ 中真实分享，不补造分享上报。
+    if (options?.allowShareFallback === false) {
+      const friendly = new Error('该商品需要在 QQ 中分享商城后才能领取，请完成真实分享后重试');
+      friendly.errorType = 'share_required';
+      friendly.code = SHARE_REQUIRED_CODE;
+      throw friendly;
+    }
     await ensureShareBeforePurchase();
     try {
       return await sendPurchase(goodsId, count);

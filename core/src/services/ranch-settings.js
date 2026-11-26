@@ -1,3 +1,4 @@
+const { readResourceJson, resourceObject, resourceMap, imageUrl } = require('../config/game-resources');
 // Shared persistence/API/scheduler contract. Invalid legacy policies fail closed.
 const SWITCHES = Object.freeze({
     autoClaimTasks: 'claimTask',
@@ -62,9 +63,9 @@ function normalizePolicy(value = {}, strict = false) {
 const normalizeSettings = automation => Object.fromEntries(Object.entries(SETTINGS_KEYS).map(([key, stored]) => [key, automation?.[stored] === true]));
 module.exports = { SETTINGS_KEYS, ACTION_SWITCH, LIMITS, normalizePolicy, normalizeSettings };
 module.exports.getPolicyOptions = () => {
-    const config = require('../gameConfig/RanchConfig.json');
-    const shop = require('../gameConfig/RanchShopConfig.json');
-    const names = new Map(config.MCItemInfo.map(i => [String(i.id), i.name]));
+    const config = resourceObject('RanchConfig.json');
+    const shop = resourceObject('RanchShopConfig.json');
+    const names = resourceMap('RanchConfig.json', value => new Map(value.MCItemInfo.map(i => [String(i.id), i.name])));
     const item = id => ({ id: String(id), name: names.get(String(id)) || `物品 ${id}` });
     return {
         sellItems: config.MCItemInfo.filter(i => [106, 107].includes(i.type) && /^1007:[1-9]\d*$/.test(String(i.sells)) && !i.sell_cond && !i.cond_sells).map(i => item(i.id)),

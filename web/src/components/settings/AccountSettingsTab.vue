@@ -235,20 +235,20 @@ function accountAvatar(acc: any) {
           </div>
           <div class="flex shrink-0 flex-col items-end gap-1.5 sm:gap-2">
             <span class="flex items-center gap-1 text-sm text-gray-500 sm:text-xs">
-              <div class="h-2 w-2 rounded-full" :class="acc.running ? 'bg-green-500' : 'bg-gray-300'" />
-              {{ acc.running ? '服务运行中' : '已停止' }}
+              <div class="h-2 w-2 rounded-full" :class="acc.running ? 'bg-green-500' : acc.workerAlive ? 'bg-amber-500' : 'bg-gray-300'" />
+              {{ acc.running ? '游戏运行中' : acc.connectionState === 'connecting' ? '正在连接' : acc.connectionState === 'reconnecting' ? '正在重连' : acc.connectionState === 'stopping' ? '正在停止' : '已离线' }}
             </span>
             <BaseButton
               variant="secondary"
               size="sm"
               class="border rounded-full px-4 shadow-sm transition-all duration-500 ease-in-out sm:w-20 active:scale-95 sm:px-2"
-              :class="acc.running ? 'border-red-200 bg-red-50 text-red-600 hover:bg-red-100 focus:ring-red-500 active:border-red-300 dark:border-red-800 dark:bg-red-900/20 dark:text-red-400 dark:hover:bg-red-900/30 dark:focus:ring-red-500 dark:active:border-red-700' : 'border-green-200 bg-green-50 text-green-600 hover:bg-green-100 focus:ring-green-500 active:border-green-300 dark:border-green-800 dark:bg-green-900/20 dark:text-green-400 dark:hover:bg-green-900/30 dark:focus:ring-green-500 dark:active:border-green-700'"
-              :disabled="!isOwnedAccount(acc) || (!acc.running && isAccountOpsDisabled)"
-              :title="!isOwnedAccount(acc) ? '仅账号归属用户或超级管理员可以操作' : (!acc.running && isAccountOpsDisabled ? '账号已到期，无法启动账号' : '')"
+              :class="(acc.running || acc.workerAlive) ? 'border-red-200 bg-red-50 text-red-600 hover:bg-red-100 focus:ring-red-500 active:border-red-300 dark:border-red-800 dark:bg-red-900/20 dark:text-red-400 dark:hover:bg-red-900/30 dark:focus:ring-red-500 dark:active:border-red-700' : 'border-green-200 bg-green-50 text-green-600 hover:bg-green-100 focus:ring-green-500 active:border-green-300 dark:border-green-800 dark:bg-green-900/20 dark:text-green-400 dark:hover:bg-green-900/30 dark:focus:ring-green-500 dark:active:border-green-700'"
+              :disabled="!isOwnedAccount(acc) || (!acc.running && !acc.workerAlive && isAccountOpsDisabled)"
+              :title="!isOwnedAccount(acc) ? '仅账号归属用户或超级管理员可以操作' : (!acc.running && !acc.workerAlive && isAccountOpsDisabled ? '账号已到期，无法启动账号' : '')"
               @click="emit('toggle', acc)"
             >
-              <div :class="acc.running ? 'i-carbon-stop-filled' : 'i-carbon-play-filled'" class="mr-1" />
-              {{ acc.running ? '停止' : '启动' }}
+              <div :class="(acc.running || acc.workerAlive) ? 'i-carbon-stop-filled' : 'i-carbon-play-filled'" class="mr-1" />
+              {{ (acc.running || acc.workerAlive) ? '停止' : '启动' }}
             </BaseButton>
           </div>
         </div>
@@ -256,8 +256,8 @@ function accountAvatar(acc: any) {
         <div class="mt-4 flex items-center justify-between border-t border-gray-100 pt-4 dark:border-gray-700">
           <div class="hidden shrink-0 items-center gap-2 whitespace-nowrap text-sm text-gray-500 sm:flex">
             <span class="flex items-center gap-1">
-              <div class="h-2 w-2 rounded-full" :class="!acc.running ? 'bg-gray-300' : acc.online === true ? 'bg-green-500' : 'bg-amber-500'" />
-              {{ !acc.running ? '已停止' : acc.online === true ? '游戏已连接' : acc.online === false ? '游戏未连接' : '连接状态待确认' }}
+              <div class="h-2 w-2 rounded-full" :class="!(acc.running || acc.workerAlive) ? 'bg-gray-300' : acc.online === true ? 'bg-green-500' : 'bg-amber-500'" />
+              {{ !(acc.running || acc.workerAlive) ? '已停止' : acc.online === true ? '游戏已连接' : acc.online === false ? '游戏未连接' : '连接状态待确认' }}
             </span>
           </div>
 

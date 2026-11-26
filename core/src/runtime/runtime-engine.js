@@ -206,6 +206,7 @@ function createRuntimeEngine(options = {}) {
     const { createMemoryDiagnostics, readThreadMemory, mapLimited } = require('./memory-diagnostics');
     const memoryDiagnostics = createMemoryDiagnostics({ collect: async () => {
         const main = readThreadMemory({ includeRss: true });
+        const system = await require('./system-memory-diagnostics').collectSystemMemoryDiagnostics();
         const entries = Object.entries(workers);
         const workerSamples = await mapLimited(entries, 4, async ([accountId, worker]) => {
             const base = { accountId, generation: worker.generation,
@@ -223,8 +224,8 @@ function createRuntimeEngine(options = {}) {
         const host = managed
             ? await require('../session/ipc').getHostedMemoryDiagnostics({ timeoutMs: 5000 })
             : { enabled: false };
-        return { partial: workerSamples.some(item => item.partial) || host.partial === true,
-            backend: { main, workers: workerSamples,
+        return { partial: workerSamples.some(item => item.partial) || host.partial === true || system.partial === true,
+            backend: { main, system, workers: workerSamples,
                 counts: { workers: entries.length, globalLogs: globalLogs.length,
                     accountLogs: accountLogs.length } }, host };
     } });

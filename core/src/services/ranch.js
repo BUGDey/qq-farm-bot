@@ -1,14 +1,15 @@
+const { readResourceJson, resourceObject, resourceMap, imageUrl } = require('../config/game-resources');
 const path = require('node:path');
 const { readJsonFile, writeJsonFileAtomic } = require('./json-db');
 const { ranchOperationDetails, ranchOperationModule } = require('./ranch-operation-log');
 const { ranchLevel, upgradeBlockReason } = require('./ranch-upgrade');
 const { createRanchProtocol, ANIMAL_STAGE_LABELS } = require('./ranch-protocol');
 const { ranchSession } = require('./ranch-session');
-const config = require('../gameConfig/RanchConfig.json');
+const config = resourceObject('RanchConfig.json');
 const { getAnimalVisual, getFacilityVisual } = require('./ranch-visuals');
 const { getItemImageById } = require('../config/gameConfig');
-const shopConfig = require('../gameConfig/RanchShopConfig.json');
-const goodsMap = new Map(shopConfig.MCGoods.map(row => [String(row.id), row]));
+const shopConfig = resourceObject('RanchShopConfig.json');
+const goodsMap = resourceMap('RanchShopConfig.json', value => new Map(value.MCGoods.map(row => [String(row.id), row])));
 // 解锁棚是入栏/生产的前置条件：这些开关任一开启都允许自动解锁待解锁的棚。
 const UPGRADE_AUTOMATION_KEYS = Object.freeze(['autoUpgradeRanch', 'autoUpgradeFacilities', 'autoPlace', 'autoProduce']);
 const CAPABILITIES = Object.freeze({ connect: false, disconnect: false, claimTask: true, collect: true, clean: true, place: true, produce: true, harvest: true, addFeed: true, submitOrder: true, refreshOrder: true, claimIllustrated: true, claimWeight: true, dailyBenefit: true, buy: true, exchange: true, friendActions: true, sell: true, useCan: true, visitors: true, feedAnimal: true, activateFacility: true, upgradeBuilding: true, completeUpgrade: true, buildingEdit: false, landUnlock: false });
@@ -18,13 +19,13 @@ const { createRanchScheduler, inGroup, hasEnabledAutomation } = require('./ranch
 const { createRanchDailyBenefit } = require('./ranch-daily-benefit');
 const benefitSchedule = require('./ranch-benefit-schedule');
 const { runRanchExtraAutomation, assertAutomationPolicy, createInteractionQuota } = require('./ranch-automation');
-const itemMap = new Map(config.MCItemInfo.map(row => [String(row.id), row]));
-const animalIcons = require('../gameConfig/RanchAnimalIcons.json');
-const ranchItemImage = id => animalIcons[String(id)]?.[1] || (String(id) === '7002' ? '/game-config/ranch-icons/poop.png' : getItemImageById(id));
+const itemMap = resourceMap('RanchConfig.json', value => new Map(value.MCItemInfo.map(row => [String(row.id), row])));
+const animalIcons = resourceObject('RanchAnimalIcons.json');
+const ranchItemImage = id => imageUrl(animalIcons[String(id)]?.[1]) || (String(id) === '7002' ? '/game-config/ranch-icons/poop.png' : getItemImageById(id));
 const SHOP_RESOURCE_IDS = [1007, 1008, 1002, 1004, 7002];
 const ANIMAL_PHASE_DURATION_FIELDS = Object.freeze({ 1: 'infant_sec', 2: 'grow_sec', 3: 'product_round_sec', 4: 'mature_sec' });
-const animalMap = new Map(config.MCAnimalConfig.map(row => [String(row.id), row]));
-const facilityMap = new Map(config.MCFacilityConfig.map(row => [String(row.facility_id), row]));
+const animalMap = resourceMap('RanchConfig.json', value => new Map(value.MCAnimalConfig.map(row => [String(row.id), row])));
+const facilityMap = resourceMap('RanchConfig.json', value => new Map(value.MCFacilityConfig.map(row => [String(row.facility_id), row])));
 const ACTION_NAMES = Object.freeze({ claimTask: '领取牧场任务奖励', visitFriend: '查看好友牧场', steal: '偷取好友产物', friendProduce: '帮好友生产', help: '帮助清理', stroke: '照料好友动物', putHazard: '放蚊子', sell: '出售牧场产物', useCan: '装填罐头', collect: '收集产物', clean: '清理灾害', place: '放入幼崽', produce: '开始生产', harvest: '收获动物', addFeed: '补充牧草', submitOrder: '提交订单', refreshOrder: '刷新订单', claimIllustrated: '图鉴领奖', claimWeight: '重量积分领奖', dailyBenefit: '领取每日福利', buy: '购买商品', exchange: '兑换商品', feedAnimal: '使用罐头容器', activateFacility: '解锁棚', upgradeBuilding: '升级设施', completeUpgrade: '完成设施升级' });
 const camel = key => key.replace(/_([a-z])/g, (_, c) => c.toUpperCase());
 function camelize(value) {
@@ -804,7 +805,7 @@ function createRanchService({ rpc, send, session = ranchSession, getUserState, g
                 }
                 const exp = items.filter(i => String(i.id) === '1102').reduce((sum, i) => sum + BigInt(i.count), 0n);
                 if (exp > BigInt(Number.MAX_SAFE_INTEGER)) throw new Error('牧场经验超出安全计算范围');
-                const levels = require('../gameConfig/RanchLevel.json');
+                const levels = readResourceJson('RanchLevel.json');
                 const current = levels.find(row => row.level === level);
                 const next = levels.find(row => row.level === level + 1);
                 return { name: user.name, avatar: user.avatar, level, exp: String(exp),

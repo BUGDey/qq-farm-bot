@@ -54,7 +54,8 @@ class HostedNetwork {
         this.released = true;
         this.socket = null;
         this.client && this.client.close();
-        this.events.emit('disconnect', data || { source: 'session', reason: '会话已断开' });
+        // Hosted sessions are destroyed on disconnect; this adapter cannot reconnect.
+        this.events.emit('disconnect', { ...(data || { source: 'session', reason: '会话已断开' }), terminal: true });
     }
 
     async request(service, method, body, options, hooks) {
@@ -84,7 +85,7 @@ class HostedNetwork {
 
     invalidate(reason) {
         void this.release('close').catch(() => {}).finally(() => {
-            this.events.emit('disconnect', { source: 'game_scene_unknown', reason });
+            this.events.emit('disconnect', { source: 'game_scene_unknown', reason, terminal: true });
         });
     }
 }

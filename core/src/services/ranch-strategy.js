@@ -1,6 +1,7 @@
-const config = require('../gameConfig/RanchConfig.json');
-const animals = new Map(config.MCAnimalConfig.map(a => [String(a.cub_item_id), a]));
-const items = new Map(config.MCItemInfo.map(i => [String(i.id), i]));
+const { readResourceJson, resourceObject, resourceMap, imageUrl } = require('../config/game-resources');
+const config = resourceObject('RanchConfig.json');
+const animals = resourceMap('RanchConfig.json', value => new Map(value.MCAnimalConfig.map(a => [String(a.cub_item_id), a])));
+const items = resourceMap('RanchConfig.json', value => new Map(value.MCItemInfo.map(i => [String(i.id), i])));
 function cubScore(cub, strategy) {
     const a = animals.get(String(cub.itemId));
     if (!a) return -Infinity;

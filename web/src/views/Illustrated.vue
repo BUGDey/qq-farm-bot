@@ -2,6 +2,7 @@
 import { storeToRefs } from 'pinia'
 import { computed, ref, watch } from 'vue'
 import ConfirmModal from '@/components/ConfirmModal.vue'
+import { useGameResourceRefresh } from '@/composables/useGameResourceRefresh'
 import CollectionsPanel from '@/components/illustrated/CollectionsPanel.vue'
 import IllustratedItemCard from '@/components/illustrated/IllustratedItemCard.vue'
 import MutationCatalogPanel from '@/components/illustrated/MutationCatalogPanel.vue'
@@ -143,6 +144,8 @@ async function refreshList(force = true) {
     return
   await illustratedStore.fetchList(currentAccountId.value, force, illustratedType.value)
 }
+
+useGameResourceRefresh(() => refreshList(false), () => !!currentAccountId.value && !isRanchBook.value && isIllustratedMode.value && !loading.value && !buying.value)
 
 async function buySeed(item: any) {
   if (isRanchBook.value || !currentAccountId.value || !item.goodsId)

@@ -3,6 +3,7 @@ import { storeToRefs } from 'pinia'
 import { ref } from 'vue'
 import api from '@/api'
 import { useSettingStore } from '@/stores/setting'
+import { createDefaultSweetPotatoAutomation } from '@/constants/sweet-potato-automation'
 
 type AlertType = 'primary' | 'danger'
 
@@ -108,6 +109,7 @@ export function useAutomationSettings({
       ...defaultAutomation,
       fertilizer: 'normal',
     },
+    sweetPotatoAutomation: createDefaultSweetPotatoAutomation(),
     autoAcceptFriendMinLevel: 0,
     fertilizerBuyOrganicCount: 10,
     fertilizerBuyOrganicThresholdHours: 10,
@@ -177,6 +179,11 @@ export function useAutomationSettings({
       if (localAutomationSettings.value.automation.fertilizer_smart_seconds === undefined) {
         localAutomationSettings.value.automation.fertilizer_smart_seconds = 300
       }
+      localAutomationSettings.value.sweetPotatoAutomation = {
+        ...createDefaultSweetPotatoAutomation(),
+        ...settings.value.sweetPotatoAutomation,
+        exchangePriority: settings.value.sweetPotatoAutomation?.exchangePriority?.slice() ?? null,
+      }
       localAutomationSettings.value.autoAcceptFriendMinLevel = settings.value.autoAcceptFriendMinLevel ?? 0
       localAutomationSettings.value.fertilizerBuyOrganicCount = settings.value.fertilizerBuyOrganicCount ?? 10
       localAutomationSettings.value.fertilizerBuyOrganicThresholdHours = settings.value.fertilizerBuyOrganicThresholdHours ?? 10
@@ -218,6 +225,7 @@ export function useAutomationSettings({
       const fullSettings = {
         ...settings.value,
         automation: localAutomationSettings.value.automation,
+        sweetPotatoAutomation: localAutomationSettings.value.sweetPotatoAutomation,
         autoCodeRefresh: localAutoCodeRefresh.value,
         autoAcceptFriendMinLevel: localAutomationSettings.value.autoAcceptFriendMinLevel,
         fertilizerBuyOrganicCount: localAutomationSettings.value.fertilizerBuyOrganicCount,

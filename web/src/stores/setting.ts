@@ -1,9 +1,17 @@
+import type { SweetPotatoAutomationConfig } from '@/constants/sweet-potato-automation'
+import { createDefaultSweetPotatoAutomation } from '@/constants/sweet-potato-automation'
 import { defineStore } from 'pinia'
 import { ref } from 'vue'
 import api from '@/api'
 import { useAccountStore } from '@/stores/account'
 
 export interface AutomationConfig {
+  sweet_potato_seed_claim?: boolean
+  sweet_potato_commission_claim?: boolean
+  sweet_potato_auto_share?: boolean
+  sweet_potato_plant_priority?: boolean
+  sweet_potato_auto_sell?: boolean
+  sweet_potato_auto_exchange?: boolean
   farm?: boolean
   farm_push?: boolean
   land_upgrade?: boolean
@@ -150,6 +158,7 @@ export interface SettingsState {
   intervals: IntervalsConfig
   friendQuietHours: FriendQuietHoursConfig
   automation: AutomationConfig
+  sweetPotatoAutomation: SweetPotatoAutomationConfig
   autoCodeRefresh: AutoCodeRefreshConfig
   ui: UIConfig
   offlineReminder: OfflineConfig
@@ -209,6 +218,7 @@ export const useSettingStore = defineStore('setting', () => {
     intervals: {},
     friendQuietHours: { enabled: false, start: '23:00', end: '07:00' },
     automation: {},
+    sweetPotatoAutomation: createDefaultSweetPotatoAutomation(),
     autoCodeRefresh: createDefaultAutoCodeRefresh(),
     ui: {},
     offlineReminder: createDefaultOfflineReminder(),
@@ -242,6 +252,7 @@ export const useSettingStore = defineStore('setting', () => {
       intervals: {},
       friendQuietHours: { enabled: false, start: '23:00', end: '07:00' },
       automation: {},
+      sweetPotatoAutomation: createDefaultSweetPotatoAutomation(),
       autoCodeRefresh: createDefaultAutoCodeRefresh(),
       ui: {},
       offlineReminder: createDefaultOfflineReminder(),
@@ -282,6 +293,7 @@ export const useSettingStore = defineStore('setting', () => {
         settings.value.intervals = d.intervals || {}
         settings.value.friendQuietHours = d.friendQuietHours || { enabled: false, start: '23:00', end: '07:00' }
         settings.value.automation = d.automation || {}
+        settings.value.sweetPotatoAutomation = { ...createDefaultSweetPotatoAutomation(), ...(d.sweetPotatoAutomation || {}) }
         settings.value.autoCodeRefresh = {
           ...createDefaultAutoCodeRefresh(),
           ...(d.autoCodeRefresh || {}),
@@ -326,6 +338,7 @@ export const useSettingStore = defineStore('setting', () => {
         bagSeedFallbackStrategy: newSettings.bagSeedFallbackStrategy ?? 'level',
         autoAcceptFriendMinLevel: newSettings.autoAcceptFriendMinLevel ?? 0,
         autoCodeRefresh: newSettings.autoCodeRefresh,
+        sweetPotatoAutomation: newSettings.sweetPotatoAutomation,
         intervals: newSettings.intervals,
         friendQuietHours: newSettings.friendQuietHours,
         fertilizerBuyOrganicCount: newSettings.fertilizerBuyOrganicCount ?? 10,

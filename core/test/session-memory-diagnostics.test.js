@@ -19,7 +19,19 @@ function load(relative, stubs = {}, appendix = '', globals = {}) {
     return module.exports;
 }
 
-function hostFixture({ silent = false } = {}) {
+function enhancedMemory(overrides = {}) {
+    return { heapUsed: 11, heapTotal: 22, external: 33, arrayBuffers: 44,
+        pid: 123, threadId: 7, processUptimeSeconds: 10, threadUptimeSeconds: 2,
+        nodeVersion: 'v22.14.0', v8Version: '12.4.254.21-node.22', processStartedAt: 1000, diagnosticsStartedAt: 2000,
+        v8HeapStatistics: { heap_size_limit: 999, used_heap_size: 11 },
+        v8HeapSpaces: [{ name: 'old_space', space_size: 100, space_used_size: 50 }],
+        gc: { available: true, observingSince: 2000, cumulative: { count: 2, durationMs: 3, byKind: { major: { count: 1, durationMs: 2 } } },
+            recent: { count: 1, durationMs: 2 }, lastMajorGc: { sampledAt: 3000, heapUsed: 9 }, windowMs: 300000, bucketMs: 10000, bucketCount: 30 },
+        activeResources: { available: true, byType: { Timeout: 2 }, otherCount: 0, maxTypes: 64 },
+        listeners: { warning: 1, exit: 2 }, ...overrides };
+}
+
+function hostFixture({ silent = false, schemaVersion = 2, memory = enhancedMemory() } = {}) {
     let active = 0;
     let maxActive = 0;
     let samples = 0;
@@ -31,7 +43,7 @@ function hostFixture({ silent = false } = {}) {
             if (!silent) setTimeout(() => {
                 active--;
                 this.emit('message', { id: message.id, ok: true, result: {
-                    schemaVersion: 1, memory: { rss: 999, heapUsed: 11, heapTotal: 22, external: 33, arrayBuffers: 44 },
+                    schemaVersion, memory: { rss: 999, ...memory },
                     jobs: 2, inFlight: 3, network: { pending: 4, wasmMemoryBytes: 65536, secret: 'FAKE-TOKEN' },
                     accountKey: 'FAKE-KEY',
                 } });
@@ -42,7 +54,11 @@ function hostFixture({ silent = false } = {}) {
         'node:worker_threads': { Worker },
         './runtime-paths': { getRuntimePaths: () => ({ hostDataDir: 'synthetic' }) },
         './contract': { getContract: () => ({ SESSION_IPC_VERSION: 1 }) },
-        'node:process': { env: {}, pid: 123, memoryUsage: () => ({ rss: 100, heapUsed: 10, heapTotal: 20, external: 30, arrayBuffers: 40 }) },
+        'node:process': { env: {}, pid: 123 },
+        '../runtime/memory-diagnostics': { readThreadMemory: options => {
+            assert.equal(options.includeRss, true);
+            return enhancedMemory({ rss: 100, heapUsed: 10, heapTotal: 20, external: 30, arrayBuffers: 40 });
+        } },
     }, '\nmodule.exports.fixture = { dispatch, sessions, GatewaySession };');
     return { ...api.fixture, stats: () => ({ maxActive, samples }) };
 }
@@ -54,7 +70,14 @@ test('host samples main RSS once, coalesces requests and limits worker concurren
     const [a, b] = await Promise.all([f.dispatch({ role: 'control' }, frame), f.dispatch({ role: 'control' }, frame)]);
     assert.equal(a, b);
     assert.equal(a.partial, false);
+    assert.equal(a.schemaVersion, 2);
     assert.equal(a.main.rss, 100);
+    assert.equal(a.main.v8HeapStatistics.heap_size_limit, 999);
+    assert.equal(a.main.gc.cumulative.byKind.major.count, 1);
+    assert.equal(a.sessions[0].memory.v8HeapSpaces[0].name, 'old_space');
+    assert.equal(a.sessions[0].memory.activeResources.byType.Timeout, 2);
+    assert.equal(a.sessions[0].memory.nodeVersion, 'v22.14.0');
+    assert.equal(a.sessions[0].memory.listeners.exit, 2);
     assert.equal(a.sessions.length, 12);
     assert.ok(f.stats().maxActive <= 4);
     assert.equal(f.stats().samples, 12);
@@ -65,6 +88,44 @@ test('host samples main RSS once, coalesces requests and limits worker concurren
     assert.equal(JSON.stringify(a).match(/"rss"/g).length, 1);
     assert.doesNotMatch(JSON.stringify(a), /FAKE|secret|accountKey/);
     for (const session of f.sessions.values()) assert.equal(session.pending.size, 0);
+});
+
+test('host preserves legacy metrics but marks schema 1 or missing enhanced metrics partial', async () => {
+    for (const schemaVersion of [1, 2]) {
+        const f = hostFixture({ schemaVersion, memory: { heapUsed: 11, heapTotal: 22, external: 33, arrayBuffers: 44 } });
+        f.sessions.set('legacy', new f.GatewaySession('FAKE-KEY', 'legacy', 'qq'));
+        const result = await f.dispatch({ role: 'control' }, { op: 'memoryDiagnostics' });
+        assert.equal(result.schemaVersion, 2);
+        assert.equal(result.partial, true);
+        assert.equal(result.sessions[0].reason, 'enhanced_metrics_unavailable');
+        assert.equal(result.sessions[0].memory.heapUsed, 11);
+        assert.equal(result.sessions[0].network.pending, 4);
+        assert.equal(result.sessions[0].memory.gc, undefined);
+    }
+});
+
+test('host bounds enhanced diagnostic containers and rejects arbitrary credential-bearing strings', async () => {
+    const memory = enhancedMemory({ rss: 999, nodeVersion: 'FAKE-TOKEN', secret: 'FAKE-TOKEN',
+        v8HeapStatistics: { heap_size_limit: Infinity, secret: 'FAKE-TOKEN' },
+        v8HeapSpaces: Array.from({ length: 100 }, (_, i) => ({ name: i ? 'old_space' : 'FAKE-TOKEN', space_size: -1, secret: 'FAKE-TOKEN' })),
+        activeResources: { available: true, byType: { Timeout: 2, 'FAKE-TOKEN': 7 }, secret: 'FAKE-TOKEN' },
+        listeners: { exit: NaN, warning: -2, secret: 'FAKE-TOKEN' } });
+    memory.gc.secret = 'FAKE-TOKEN';
+    memory.gc.cumulative.byKind['FAKE-TOKEN'] = { count: 5 };
+    memory.gc.lastMajorGc.rss = 999;
+    memory.gc.lastMajorGc.secret = 'FAKE-TOKEN';
+    const f = hostFixture({ memory });
+    f.sessions.set('test', new f.GatewaySession('FAKE-KEY', 'test', 'qq'));
+    const result = await f.dispatch({ role: 'control' }, { op: 'memoryDiagnostics' });
+    const safe = result.sessions[0].memory;
+    assert.equal(safe.v8HeapStatistics.heap_size_limit, 0);
+    assert.ok(safe.v8HeapSpaces.length <= 32);
+    assert.equal(safe.activeResources.otherCount, 7);
+    assert.equal(safe.listeners.warning, 0);
+    assert.equal(safe.listeners.exit, 0);
+    assert.equal(safe.nodeVersion, undefined);
+    assert.equal(JSON.stringify(result).match(/"rss"/g).length, 1);
+    assert.doesNotMatch(JSON.stringify(result), /FAKE|secret|accountKey/);
 });
 
 test('unresponsive workers return explicit partial within one global deadline and clear pending', async () => {
@@ -110,7 +171,10 @@ test('gateway diagnostics bypass an unresolved business request and omit RSS', a
         '../utils/network': { networkEvents: new EventEmitter(), sendMsgAsync: () => { calls++; return new Promise(() => {}); },
             getMemoryDiagnostics: () => ({ pending: 1, wasmMemoryBytes: 65536 }) },
         '../utils/proto': { types: {} }, '../config/config': {},
-        'node:process': { memoryUsage: () => ({ rss: 999, heapUsed: 1, heapTotal: 2, external: 3, arrayBuffers: 4 }) },
+        '../runtime/memory-diagnostics': { readThreadMemory: options => {
+            assert.equal(options, undefined);
+            return enhancedMemory({ threadId: 17 });
+        } },
     });
     port.emit('message', { id: 1, op: 'request', epoch: 0, params: { service: 'fixture', method: 'blocked', body: '' } });
     port.emit('message', { id: 2, op: 'memoryDiagnostics' });
@@ -120,6 +184,9 @@ test('gateway diagnostics bypass an unresolved business request and omit RSS', a
     assert.equal(replies[0].result.inFlight, 1);
     assert.equal(replies[0].result.jobs, 1);
     assert.equal(replies[0].result.threadId, 17);
+    assert.equal(replies[0].result.schemaVersion, 2);
+    assert.equal(replies[0].result.memory.v8HeapStatistics.heap_size_limit, 999);
+    assert.equal(replies[0].result.memory.gc.available, true);
     assert.equal(Object.hasOwn(replies[0].result.memory, 'rss'), false);
 });
 

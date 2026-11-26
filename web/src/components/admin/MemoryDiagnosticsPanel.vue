@@ -127,6 +127,12 @@ onMounted(load)
     <p class="mb-3 text-sm text-gray-600 dark:text-gray-300">
       每 5 分钟自动采样，最多保留 288 份，后端重启后清空。单次采样或数值变化不能直接判定内存泄漏。
     </p>
+    <p class="mb-3 text-sm text-gray-600 dark:text-gray-300">
+      新版报告包含各线程 V8 堆空间、自然 GC 次数与耗时、最近大 GC 后的近似占用、活动资源计数，以及 Linux 进程与容器内存分类。不会主动触发 GC 或生成堆快照；旧版会话宿主可能缺少新增指标。
+    </p>
+    <p class="mb-3 text-sm text-gray-600 dark:text-gray-300">
+      建议账号数量稳定后持续运行 2–6 小时，再导出 JSON；同时记录启动、增减账号和异常操作的大致时间。自然 GC 后占用需结合多次采样比较，不能单凭一次读数确定泄漏。
+    </p>
     <div class="mb-3 flex flex-wrap gap-x-6 gap-y-2 text-sm text-gray-700 dark:text-gray-200" aria-live="polite">
       <span>样本数：{{ history.samples.length }}</span>
       <span>最新时间：{{ latestTime }}</span>

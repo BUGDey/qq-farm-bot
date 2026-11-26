@@ -198,114 +198,63 @@ test('market validates active phase, inventory locks, quote, quota, exchange lim
     await background;
     assert.ok(SWEET_POTATO_AUTOMATION_KEYS.includes('sweet_potato_auto_share'));
     assert.ok(!fs.readFileSync(modulePath, 'utf8').includes('ReportArkClick'));
-    assert.deepEqual(writes, [93, 96, 99, 93, 96]);
+    assert.deepEqual(writes, [93, 96, 99], 'automatic sale/exchange cannot run outside the evening schedule');
 
     now.mock.mockImplementation(() => (endTime + 1) * 1000);
     await assert.rejects(operate('exchange', { goodsId: 1, count: 1, expectedUnitPrice: 80 }), /当前不可用/);
     await assert.rejects(operate('commission'), /当前不可用/);
     await runSweetPotatoAutomation(automation);
-    assert.deepEqual(writes, [93, 96, 99, 93, 96]);
+    assert.deepEqual(writes, [93, 96, 99], 'automatic sale/exchange cannot run outside the evening schedule');
 });
 
-test('automatic sweet potato sharing uses mocked RPCs and respects completion, settings and retry guards', async t => {
+test('sharing only reads real completion, respects switches and cancels read RPCs', async t => {
     await proto.loadProto();
     const { types } = proto;
     const network = require('../src/utils/network');
     const { ranchSession } = require('../src/services/ranch-session');
     const modulePath = require.resolve('../src/services/sweet-potato');
-    for (const scenario of ['success', 'disabled', 'completed', 'cannot share', 'precondition error', 'report error', 'unconfirmed result']) {
+    for (const scenario of ['real share completes', 'disabled', 'completed', 'unshared', 'read error', 'cancelled']) {
         await t.test(scenario, async t => {
-            let clock = startTime * 1000;
+            let clock = startTime * 1000, allowed = true;
             t.mock.method(Date, 'now', () => clock);
             t.mock.method(network, 'isConnected', () => true);
-            const calls = [];
-            const reports = [];
+            const calls = [], reports = [];
             let shared = scenario === 'completed';
-            let reported = false;
-            const node = () => ({
-                activity,
-                sweet_potato: {
-                    claims: { shared }, red_dots: { share_unclaimed: !shared },
-                    bonus_price: reported && scenario !== 'unconfirmed result' ? 19 : 0,
-                },
-            });
-            t.mock.method(network, 'sendMsgAsync', async (service, method, request, _timeout, options) => {
+            t.mock.method(network, 'sendMsgAsync', async (service, method, request, timeout, options) => {
                 ranchSession.assertAllowed();
-                calls.push(method);
-                if (service === 'gamepb.activitypb.ActivityService') {
-                    if (method === 'GetGroup') {
-                        return { body: types.ActivityGetGroupReply.encode({ group: {
-                            activity: { id: 2026111707 }, children: [node()],
-                        } }).finish() };
-                    }
-                    assert.equal(method, 'Operate');
-                    assert.equal(Buffer.from(request).toString('hex'), '08dc8590c6071062b20c00');
-                    const decoded = types.MapleMarketOperateRequest.decode(request);
-                    assert.equal(Number(decoded.cmd), 98);
-                    assert.ok(decoded.maple_market_share);
-                    assert.equal(options.isCancelled(), false);
-                    if (scenario === 'precondition error') throw new Error('mock precondition timeout');
-                    shared = true;
-                    return { body: types.ActivityOperateReply.encode({
-                        id: 2026111708, cmd: 98, group: node(), maple_market_share: { rewards: [] },
-                    }).finish() };
-                }
-                assert.equal(service, 'gamepb.sharepb.ShareService');
+                assert.equal(service, 'gamepb.activitypb.ActivityService');
+                assert.equal(method, 'GetGroup', 'sharing must never manufacture any mutation or share report');
+                assert.equal(timeout, undefined);
                 assert.equal(options.isCancelled(), false);
-                if (method === 'CheckCanShare') {
-                    assert.equal(Buffer.from(request).length, 0);
-                    return { body: types.CheckCanShareReply.encode({ can_share: scenario !== 'cannot share' }).finish() };
-                }
-                assert.equal(method, 'ReportShare');
-                assert.equal(Buffer.from(request).toString('hex'), '081c20e10f');
-                const decoded = types.SweetPotatoReportShareRequest.decode(request);
-                assert.equal(decoded.field_1, 28);
-                assert.equal(decoded.field_4, 2017);
-                if (scenario === 'report error') throw new Error('mock report timeout');
-                reported = true;
-                return { body: types.ReportShareReply.encode({}).finish() };
+                calls.push(method);
+                if (scenario === 'read error') throw new Error('mock read timeout');
+                if (scenario === 'cancelled') { allowed = false; assert.equal(options.isCancelled(), true); }
+                return { body: types.ActivityGetGroupReply.encode({ group: {
+                    activity: { id: 2026111707 }, children: [{ activity, sweet_potato: { claims: { shared }, red_dots: { share_unclaimed: !shared } } }],
+                } }).finish() };
             });
             delete require.cache[modulePath];
+            t.after(() => delete require.cache[modulePath]);
             const { runSweetPotatoAutomation } = require(modulePath);
-            const options = {
-                getSettings: () => ({ sweet_potato_auto_share: scenario !== 'disabled' }),
-                canRun: () => true,
-                report: (...args) => reports.push(args),
-            };
+            const options = { getSettings: () => ({ sweet_potato_auto_share: scenario !== 'disabled' }), canRun: () => allowed, report: (...args) => reports.push(args) };
             const run = async () => {
                 let background;
                 await ranchSession.inFarm(() => { background = runSweetPotatoAutomation(options); });
                 await background;
             };
             await run();
-            const initialCalls = [...calls];
-            clock += 61_000; // Let the automation timer elapse while the mutation retry guard remains active.
+            if (scenario === 'real share completes') shared = true;
+            clock += 61_000;
             await run();
-            if (scenario === 'disabled') {
-                assert.deepEqual(calls, []);
-                assert.deepEqual(reports, []);
-            } else if (scenario === 'completed') {
+            if (scenario === 'disabled') { assert.deepEqual(calls, []); assert.deepEqual(reports, []); }
+            else if (scenario === 'cancelled') { assert.deepEqual(calls, ['GetGroup']); assert.deepEqual(reports, []); }
+            else if (scenario === 'completed' || scenario === 'real share completes') {
+                assert.equal(calls.length, scenario === 'completed' ? 1 : 2);
+                assert.deepEqual(reports, [['分享暴击状态', '已确认真实分享状态；无需自动上报，请在游戏内完成分享暴击']]);
+            } else if (scenario === 'read error') {
                 assert.deepEqual(calls, ['GetGroup', 'GetGroup']);
-                assert.deepEqual(reports, []);
-            } else if (scenario === 'success') {
-                assert.deepEqual(initialCalls, ['GetGroup', 'Operate', 'CheckCanShare', 'ReportShare', 'GetGroup']);
-                assert.deepEqual(calls, [...initialCalls, 'GetGroup']);
-                assert.deepEqual(reports, [['自动分享', '已确认游戏内分享加价或奖励']]);
-            } else {
-                assert.deepEqual(calls, initialCalls, 'an uncertain write must not be resent during the five-minute guard');
-                if (scenario === 'cannot share') {
-                    assert.deepEqual(calls, ['GetGroup', 'Operate', 'CheckCanShare']);
-                    assert.deepEqual(reports, []);
-                } else {
-                    assert.deepEqual(reports, [['自动分享', {
-                        'precondition error': 'mock precondition timeout',
-                        'report error': 'mock report timeout',
-                        'unconfirmed result': '分享加价或奖励待核对',
-                    }[scenario], true]]);
-                    assert.equal(calls.filter(method => method === 'Operate').length, 1);
-                    assert.equal(calls.filter(method => method === 'ReportShare').length, scenario === 'precondition error' ? 0 : 1);
-                }
-            }
+                assert.deepEqual(reports, [['分享暴击状态', 'mock read timeout', true], ['分享暴击状态', 'mock read timeout', true]]);
+            } else { assert.deepEqual(calls, ['GetGroup', 'GetGroup']); assert.deepEqual(reports, []); }
         });
     }
 });
