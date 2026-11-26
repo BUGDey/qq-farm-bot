@@ -125,12 +125,13 @@ message MapleMarketClaimCommissionRsp {
     int64 activity_coin = 4;
 }
 
-message MapleMarketShareReq {}
-message MapleMarketShareRsp {
-    repeated corepb.Item rewards = 1;
-    int64 bonus_price = 2;
-    int64 price = 3;
-    bytes share_payload = 4;
+message MapleMarketShareBoostReq {}
+message MapleMarketShareBoostRsp {
+    corepb.Item seed = 1;
+    int64 boost_value = 2;
+    int64 final_price = 3;
+    int64 price_rate_bp = 5;
+    bool boosted = 6;
 }
 
 message MapleMarketOperateRequest {
@@ -142,5 +143,5 @@ message MapleMarketOperateRequest {
     MapleMarketGetPurchaseLogReq maple_market_get_purchase_log = 195;
     MapleMarketExchangeReq maple_market_exchange = 196;
     MapleMarketGetGoodsListReq maple_market_get_goods_list = 197;
-    MapleMarketShareReq maple_market_share = 198;
+    MapleMarketShareBoostReq maple_market_share_boost = 198;
 }

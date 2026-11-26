@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import type { Redemption } from '@/stores/user'
+import { useStorage } from '@vueuse/core'
 import { computed, onMounted, ref } from 'vue'
 import { useRouter } from 'vue-router'
 import { useAccountStore } from '@/stores/account'
@@ -19,6 +20,55 @@ const router = useRouter()
 const cardCode = ref('')
 const submitting = ref(false)
 const redemptions = ref<Redemption[]>([])
+const tokenVisible = ref(false)
+
+// 当前登录凭证：与请求头 x-admin-token 同源，重新登录后自动更新
+const tokenStorage = useStorage('admin_token', '')
+const loginToken = computed(() => String(tokenStorage.value || ''))
+// 默认只显示「Token」占位，点眼睛后才展开完整凭证，避免旁人一眼看到
+const tokenDisplay = computed(() => {
+  if (!loginToken.value)
+    return '未登录'
+  return tokenVisible.value ? loginToken.value : 'Token'
+})
+
+async function copyToken() {
+  const token = loginToken.value
+  if (!token) {
+    toast.warning('当前没有登录凭证')
+    return
+  }
+  let copied = false
+  if (window.isSecureContext && navigator.clipboard?.writeText) {
+    try {
+      await navigator.clipboard.writeText(token)
+      copied = true
+    }
+    catch {}
+  }
+  // HTTP 或局域网地址下 Clipboard API 不可用，退回 execCommand
+  if (!copied) {
+    try {
+      const textarea = document.createElement('textarea')
+      textarea.value = token
+      textarea.setAttribute('readonly', '')
+      textarea.style.position = 'fixed'
+      textarea.style.top = '0'
+      textarea.style.left = '0'
+      textarea.style.opacity = '0'
+      document.body.appendChild(textarea)
+      textarea.select()
+      textarea.setSelectionRange(0, token.length)
+      copied = document.execCommand('copy')
+      textarea.remove()
+    }
+    catch {}
+  }
+  if (copied)
+    toast.success('登录凭证已复制')
+  else
+    toast.error('复制失败，请手动选择复制')
+}
 
 const accounts = computed(() => accountStore.accounts)
 // 账号列表对所有登录用户可见，但额度与「我的农场账号」只统计/展示本人添加的账号
@@ -90,6 +140,25 @@ onMounted(load)
           </p>
         </div>
         <div class="flex items-center gap-2">
+          <div
+            class="flex items-center gap-2 border rounded-full px-3 py-1 text-xs"
+            style="border-color: var(--surface-border); background: var(--surface-2);"
+          >
+            <div class="i-carbon-password text-gray-400" />
+            <span class="max-w-64 truncate text-gray-600 font-mono dark:text-gray-300">
+              {{ tokenDisplay }}
+            </span>
+            <button
+              class="hover:text-primary text-gray-400 transition-colors"
+              :title="tokenVisible ? '隐藏登录凭证' : '显示登录凭证'"
+              @click="tokenVisible = !tokenVisible"
+            >
+              <div :class="tokenVisible ? 'i-carbon-view-off' : 'i-carbon-view'" />
+            </button>
+            <button class="text-primary hover:underline" @click="copyToken">
+              复制
+            </button>
+          </div>
           <span
             class="rounded-full px-3 py-1 text-xs font-medium"
             :class="userStore.isExpired

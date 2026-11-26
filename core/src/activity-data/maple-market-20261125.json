@@ -5,9 +5,9 @@
   "cropItemId": 1032,
   "coinItemId": 1033,
   "priceTiers": [
-    { "name": "普通", "min": 80, "max": 120 },
-    { "name": "高价", "min": 130, "max": 170 },
-    { "name": "超高价", "min": 180, "max": 220 }
+    { "name": "普通", "min": 80, "max": 235 },
+    { "name": "高价", "min": 236, "max": 395 },
+    { "name": "超高价", "min": 396, "max": 550 }
   ],
   "goods": [
     {

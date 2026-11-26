@@ -268,6 +268,7 @@ async function performDailyShare(force = false) {
 }
 
 module.exports = {
+  checkCanShare,
   performDailyShare,
   claimDailyShareRewardIfAvailable,
   reportShare,

@@ -15,6 +15,21 @@ const HONEY_ID = 1032;
 const CLAIM_CMD = 91;
 const SERVICE = 'gamepb.activitypb.ActivityService';
 
+// 价格档位按实际到手价（基础价 + 暴击）落档；超出区间时归入最近的较低档。
+const sortedPriceTiers = [...priceTiers].sort((a, b) => a.min - b.min);
+const resolvePriceTier = price => {
+    const value = toNum(price);
+    if (!(value > 0) || !sortedPriceTiers.length) return null;
+    const exact = sortedPriceTiers.find(({ min, max }) => min <= value && value <= max);
+    if (exact) return exact.name;
+    let fallback = sortedPriceTiers[0];
+    for (const tier of sortedPriceTiers) {
+        if (value < tier.min) break;
+        fallback = tier;
+    }
+    return fallback?.name || null;
+};
+
 let pendingClaim;
 let retryAfter = 0;
 let marketWritePending = false;
@@ -33,19 +48,24 @@ function normalizeSweetPotato(node, now = getServerTimeSec()) {
     const endTime = toNum(activity.end_time);
     const settleTime = toNum(activity.settle_start_time);
     const settlement = settleTime >= startTime && settleTime <= endTime && now >= settleTime;
+    const active = isSweetPotatoActive(now) && (activity.visible === true || settlement)
+        && startTime === SWEET_POTATO_WINDOW.startTime && endTime === SWEET_POTATO_WINDOW.endTime;
     return {
-        active: isSweetPotatoActive(now) && (activity.visible === true || settlement)
-            && startTime === SWEET_POTATO_WINDOW.startTime && endTime === SWEET_POTATO_WINDOW.endTime,
+        active,
         settlement,
+        startTime: startTime * 1000,
+        endTime: endTime * 1000,
+        phase: settlement ? 'settlement' : active ? 'active' : now < startTime ? 'upcoming' : 'ended',
         seedClaimed: state.claims.seed_claimed === true,
-        canClaimSeed: state.red_dots?.seed_unclaimed === true && !state.claims.seed_claimed,
+        canClaimSeed: active && state.red_dots?.seed_unclaimed === true && !state.claims.seed_claimed,
         shared: state.claims.shared === true,
-        canShare: state.red_dots?.share_unclaimed === true,
+        canShare: active && state.red_dots?.share_unclaimed === true && state.claims.shared !== true,
         boost: toNum(state.bonus_price),
         commission: toNum(state.pending_commission_coin),
         commissionCount: toNum(state.pending_commission_count),
         purchaseLogUnread: state.red_dots?.purchase_log_unread === true,
         coins: toNum(state.coins),
+        priceRateBp: toNum(state.price_rate_bp),
         price: toNum(state.base_price) + toNum(state.bonus_price),
     };
 }
@@ -76,7 +96,8 @@ async function getSweetPotatoActivity() {
     ]);
     const items = getBagItems(bag);
     return {
-        ...activity, ...catalog, quote, serverTime: getServerTimeSec() * 1000,
+        ...activity, ...catalog, quote, priceRateBp: quote?.priceRateBp ?? activity.priceRateBp,
+        serverTime: getServerTimeSec() * 1000,
         seeds: stock(items, SEED_ID),
         honey: stock(items, HONEY_ID),
         sellableHoney: stock(items.filter(item => !item.locked), HONEY_ID),
@@ -120,7 +141,7 @@ const marketOperations = {
     records: [95, 'maple_market_get_purchase_log'],
     exchange: [96, 'maple_market_exchange'],
     catalog: [97, 'maple_market_get_goods_list'],
-    share: [98, 'maple_market_share'],
+    share: [98, 'maple_market_share_boost'],
     commission: [99, 'maple_market_claim_commission'],
 };
 
@@ -150,7 +171,7 @@ function stock(items, id) {
 
 async function getQuote(gid, canContinue = () => true) {
     if (!positiveInteger(gid)) throw new Error('铺主无效');
-    const { result } = await operateMarket('shop', { target_gid: gid }, false, canContinue);
+    const { result, state } = await operateMarket('shop', { target_gid: gid }, false, canContinue);
     if (!result.shop) return null;
     const { shop } = result;
     if (toNum(shop.owner?.gid) !== gid) throw new Error('报价回包中的铺主不一致');
@@ -158,8 +179,9 @@ async function getQuote(gid, canContinue = () => true) {
     const boost = toNum(shop.boost_value);
     return {
         gid, basePrice, boost, unitPrice: basePrice + boost,
+        priceRateBp: toNum(state?.price_rate_bp),
         complete: basePrice > 0 && boost > 0,
-        tier: priceTiers.find(({ min, max }) => basePrice >= min && basePrice <= max)?.name || null,
+        tier: resolvePriceTier(basePrice + boost),
         ownerName: shop.owner?.name || '',
         remaining: toNum(shop.remain_quota), canSell: result.can_sell === true,
     };
@@ -200,7 +222,10 @@ async function trade(action, input, canContinue = () => true) {
             const coins = toNum(result.claimed_coin);
             if (!positiveInteger(coins) || !state || toNum(state.coins) !== toNum(result.activity_coin)
                 || toNum(state.pending_commission_coin) !== 0) throw new Error('提成领取结果待核对');
-            outcome = { message: `已领取 ${coins} 福气币` };
+            outcome = {
+                claimedCoin: coins, claimedCount: toNum(result.claimed_count),
+                coinBalance: toNum(state.coins), message: `已领取 ${coins} 福气币`,
+            };
         } else {
             if (typeof input === 'function') input = await input(progress);
             if (!input) return { ok: true, changed: false };
@@ -243,7 +268,11 @@ async function sell({ gid, count, expectedUnitPrice, beforeSubmit, keepCount = 0
         || income !== count * expectedUnitPrice || toNum(result.activity_coin) !== toNum(state.coins)) {
         throw new Error('出售结果待核对，请刷新活动状态');
     }
-    return { sold: count, income, remainingQuota: toNum(result.remain_quota), message: `已出售 ${count} 个蜜薯，获得 ${income} 福气币` };
+    return {
+        sold: count, unitPrice: expectedUnitPrice, income,
+        coinBalance: toNum(state.coins), remainingQuota: toNum(result.remain_quota),
+        message: `已出售 ${count} 个蜜薯，获得 ${income} 福气币`,
+    };
 }
 
 async function exchange({ goodsId, count, expectedUnitPrice, beforeSubmit }, canContinue) {
@@ -260,16 +289,28 @@ async function exchange({ goodsId, count, expectedUnitPrice, beforeSubmit }, can
         || !offer.items.every(item => stock(result.items, item.id) === item.count * count)) {
         throw new Error('兑换结果待核对，请刷新活动状态');
     }
-    return { count, cost, message: `已兑换 ${offer.name} × ${count}` };
+    const purchased = toNum(offer.limitType === 1 ? result.purchased_daily : result.purchased_total);
+    const remaining = offer.remaining === null ? null
+        : purchased > 0 ? Math.max(0, (offer.limitTimes ?? 0) - purchased)
+            : Math.max(0, offer.remaining - count);
+    return {
+        goodsId, count, cost, coinBalance: toNum(state.coins), remaining,
+        items: offer.items.map(item => ({ ...item, count: toNum(item.count) * count })),
+        message: `已兑换 ${offer.name} × ${count}`,
+    };
 }
 
 async function getRecords() {
     const { result } = await operateMarket('records');
-    return result.records.map(row => ({
-        timestamp: toNum(row.timestamp) * 1000, sellerGid: toNum(row.seller_gid),
-        sellerName: row.seller_name || '好友', sellerLevel: toNum(row.seller_level),
-        soldCount: toNum(row.sold_count), income: toNum(row.income), commission: toNum(row.commission),
-    })).sort((a, b) => b.timestamp - a.timestamp);
+    return result.records.map(row => {
+        const sellerGid = toNum(row.seller_gid);
+        return {
+            timestamp: toNum(row.timestamp) * 1000, sellerGid,
+            sellerName: row.seller_name || `GID:${sellerGid}`,
+            sellerAvatar: row.seller_avatar || '', sellerLevel: toNum(row.seller_level),
+            soldCount: toNum(row.sold_count), income: toNum(row.income), commission: toNum(row.commission),
+        };
+    }).sort((a, b) => b.timestamp - a.timestamp);
 }
 
 async function getFriendQuotes(offset, canContinue = () => true, fresh = false, deadline = Date.now() + 5_000) {
@@ -302,6 +343,36 @@ async function getFriendQuotes(offset, canContinue = () => true, fresh = false, 
     return { rows, total: friends.length, nextOffset: next < friends.length ? next : null };
 }
 
+async function shareBoost(progress) {
+    if (!progress.active || progress.settlement) throw new Error('以薯换福当前不可用');
+    if (!progress.canShare) {
+        return { ok: true, changed: false, message: progress.shared ? '今日分享暴击已触发' : '当前不可触发分享暴击' };
+    }
+    const { result, state } = await operateMarket('share', {}, true);
+    const boost = toNum(result.boost_value);
+    const finalPrice = toNum(result.final_price);
+    // 回执里的 price_rate_bp 可能不下发，缺省时用状态值兜底，不据此判定失败。
+    const priceRateBp = toNum(result.price_rate_bp) || toNum(state?.price_rate_bp);
+    const seed = toNum(result.seed?.count) > 0
+        ? { id: toNum(result.seed.id), count: toNum(result.seed.count), name: '红薯种子' }
+        : null;
+    if (!(boost > 0) || !(finalPrice > 0) || !state || state.claims?.shared !== true
+        || toNum(state.bonus_price) !== boost) {
+        throw new Error('分享暴击结果待核对');
+    }
+    try {
+        const share = require('./share');
+        // 分享暴击成功即代表已在游戏内分享；检查能力缺失时按可上报处理。
+        const check = typeof share.checkCanShare === 'function' ? await share.checkCanShare() : null;
+        if (check?.can_share !== false && typeof share.reportActivityShare === 'function') await share.reportActivityShare(28, 2017);
+    } catch { /* The protocol result is already authoritative; share analytics are best-effort. */ }
+    return {
+        ok: true, changed: true, boost, finalPrice, priceRateBp, seed,
+        price: toNum(state.base_price) + boost,
+        message: `分享暴击成功，收购价 +${boost} 福气币`,
+    };
+}
+
 async function operateSweetPotato(action, input = {}) {
     if (action === 'claim') return { ok: true, ...await claimSweetPotatoSeeds() };
     if (!isSweetPotatoActive() || !isConnected()) throw new Error('以薯换福当前不可用');
@@ -309,6 +380,7 @@ async function operateSweetPotato(action, input = {}) {
     const quoteDeadline = Date.now() + 5_000;
     const progress = await readGroup();
     if (!progress.active) throw new Error('以薯换福当前不可用');
+    if (action === 'share') return shareBoost(progress);
     if (action === 'records') return { ok: true, records: await getRecords() };
     if (action === 'quotes' && !progress.settlement) return { ok: true, ...await getFriendQuotes(input.offset ?? 0, undefined, false, quoteDeadline) };
     throw new Error('当前阶段无法执行此操作');

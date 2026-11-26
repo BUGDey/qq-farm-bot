@@ -3,6 +3,13 @@
 const { getItemById, getItemImageById } = require('../config/gameConfig');
 const { parseMallPriceInfo, parseMallLimitInfo, parseMallRewardItem } = require('../services/mall');
 
+// 以薯换福（红薯小铺）活动契约常量：活动/物品 ID 固定，缺失字段一律不伪造。
+const MAPLE_ACTIVITY_ID = '2026111707';
+const MAPLE_CROP_ITEM_ID = 1032;
+const MAPLE_COIN_ITEM_ID = 1033;
+const MAPLE_SEED_NAME = '红薯种子';
+const MAPLE_PHASES = ['upcoming', 'active', 'settlement', 'ended', 'unavailable'];
+
 const list = value => Array.isArray(value) ? value : [];
 const number = value => { const n = Number(value); return Number.isFinite(n) ? n : 0; };
 function fail(message, status = 400) { const error = new Error(message); error.status = status; throw error; }
@@ -84,7 +91,8 @@ function registerMobileCatalogCompatRoutes({ app, provider, accountAccess, getAc
       const data = await operation(id, req.body || {}, req);
       res.json({ ok: true, data });
     } catch (error) {
-      if (error.status) return res.status(error.status).json({ ok: false, error: error.message });
+      // 客户端按 errorCode/errorMessage 展示可读原因，error 保持兼容旧字段。
+      if (error.status) return res.status(error.status).json({ ok: false, error: error.message, errorMessage: error.message, errorCode: error.code || `HTTP_${error.status}` });
       sendProviderError(res, error);
     }
   });
@@ -138,35 +146,152 @@ function registerMobileCatalogCompatRoutes({ app, provider, accountAccess, getAc
     if (!Array.isArray(raw?.activities)) fail('牧场活动目录未下发', 502);
     return { ...raw, serverTime: Date.now() };
   });
+  // 以薯换福：服务层错误按语义映射状态码，绝不吞掉原始错误信息。
+  const mapleMs = value => { const n = number(value); return n > 0 ? (n < 1e12 ? n * 1000 : n) : 0; };
+  const mapleErrorStatus = message => /已变化|待核对|超过|不足|限购|余额/.test(message) ? 409
+    : /无效/.test(message) ? 400
+      : /不可用/.test(message) ? 503
+        : /无法/.test(message) ? 409 : null;
+  const mapleCall = async operation => {
+    try { return await operation(); } catch (error) {
+      const message = String(error?.message || '');
+      if (error?.status || !message) throw error;
+      const status = mapleErrorStatus(message);
+      if (!status) throw error;
+      const mapped = new Error(message); mapped.status = status; throw mapped;
+    }
+  };
+  const mapleRoute = (method, path, operation) => route(method, path, (id, body, req) => mapleCall(() => operation(id, body, req)));
+  const mapleReceipt = raw => { if (!raw || raw.ok === false) fail(raw?.error || '游戏操作未确认成功', 502); return raw; };
+  const { SWEET_POTATO_WINDOW, SWEET_POTATO_SEED_ID } = require('../config/sweet-potato');
   const mapleState = async id => {
     const raw = await provider.getSweetPotatoActivity(id);
     if (!raw || typeof raw.active !== 'boolean') fail('小铺活动数据未下发', 502);
-    const { SWEET_POTATO_WINDOW, SWEET_POTATO_SEED_ID } = require('../config/sweet-potato');
-    return { activityId: '2026111708', startTime: SWEET_POTATO_WINDOW.startTime, endTime: SWEET_POTATO_WINDOW.endTime, ...raw, phase: !raw.active ? 'unavailable' : raw.settlement ? 'settlement' : 'active', seedItemId: SWEET_POTATO_SEED_ID, cropItemId: 1032, coinItemId: 1033, coinBalance: raw.coins, pendingCommissionCoin: raw.commission, pendingCommissionCount: raw.commissionCount, canClaimCommission: false, canShare: false, goods: list(raw.offers).map(g => ({ ...g, exchangeable: false })), seedStock: raw.seeds, cropStock: raw.honey, sellableCropStock: raw.sellableHoney };
+    // 服务层直接下发 phase；仅在缺失/未知时才回退推断，不覆盖真实阶段。
+    const phase = MAPLE_PHASES.includes(raw.phase) ? raw.phase
+      : raw.settlement === true ? 'settlement'
+        : raw.active === true ? 'active' : 'unavailable';
+    const pendingCommissionCoin = number(raw.commission);
+    const quote = raw.quote || null;
+    const goods = list(raw.offers).map(g => {
+      const remaining = g.remaining == null ? null : number(g.remaining);
+      return {
+        id: number(g.id),
+        name: String(g.name || `商品${number(g.id)}`),
+        items: list(g.items).map(item),
+        ...(g.description ? { description: String(g.description) } : {}),
+        price: number(g.price),
+        limitType: number(g.limitType),
+        limitTimes: g.limitTimes == null ? null : number(g.limitTimes),
+        remaining,
+        // 售罄或服务层明确不可兑换时不冒充可兑换。
+        exchangeable: g.exchangeable === true && (remaining == null || remaining > 0),
+      };
+    });
+    return {
+      activityId: MAPLE_ACTIVITY_ID,
+      serverTime: number(raw.serverTime) || Date.now(),
+      startTime: mapleMs(raw.startTime ?? raw.start_time ?? SWEET_POTATO_WINDOW.startTime),
+      endTime: mapleMs(raw.endTime ?? raw.end_time ?? SWEET_POTATO_WINDOW.endTime),
+      phase,
+      seedClaimed: raw.seedClaimed === true,
+      canClaimSeed: raw.canClaimSeed === true,
+      seedItemId: SWEET_POTATO_SEED_ID,
+      cropItemId: MAPLE_CROP_ITEM_ID,
+      coinItemId: MAPLE_COIN_ITEM_ID,
+      shared: raw.shared === true,
+      canShare: raw.canShare === true,
+      coinBalance: number(raw.coins),
+      pendingCommissionCoin,
+      pendingCommissionCount: number(raw.commissionCount),
+      canClaimCommission: (phase === 'active' || phase === 'settlement') && pendingCommissionCoin > 0,
+      purchaseLogUnread: raw.purchaseLogUnread === true,
+      rules: Array.isArray(raw.rules) ? raw.rules.map(String) : [],
+      quote: quote ? {
+        basePrice: number(quote.basePrice),
+        boost: number(quote.boost),
+        unitPrice: number(quote.unitPrice),
+        priceRateBp: number(quote.priceRateBp),
+        complete: quote.complete === true,
+        tier: quote.tier ?? null,
+        canSell: quote.canSell === true,
+        remainingQuota: number(quote.remainingQuota ?? quote.remaining),
+        ownerName: String(quote.ownerName || ''),
+      } : null,
+      goods,
+      seedStock: number(raw.seeds),
+      cropStock: number(raw.honey),
+      sellableCropStock: number(raw.sellableHoney),
+    };
   };
-  route('get', '/api/activities/maple-market', mapleState);
-  route('post', '/api/activities/maple-market/claim-seed', async id => {
-    const raw = result(await provider.operateSweetPotato(id, 'claim', {}));
-    return { status: raw.changed ? 'success' : 'skipped', message: raw.changed ? '种子已领取' : '当前无可领取种子', data: raw.changed ? { seed: item({ id: require('../config/sweet-potato').SWEET_POTATO_SEED_ID, count: raw.count }) } : {} };
+  mapleRoute('get', '/api/activities/maple-market', mapleState);
+  mapleRoute('post', '/api/activities/maple-market/claim-seed', async id => {
+    const raw = mapleReceipt(await provider.operateSweetPotato(id, 'claim', {}));
+    const changed = raw.changed === true;
+    return {
+      status: changed ? 'confirmed' : 'skipped',
+      data: changed ? { activityId: MAPLE_ACTIVITY_ID, seed: { id: SWEET_POTATO_SEED_ID, count: number(raw.count), name: MAPLE_SEED_NAME } } : null,
+      ...(raw.message ? { message: String(raw.message) } : {}),
+    };
   });
-  route('get', '/api/activities/maple-market/purchase-log', async id => result(await provider.operateSweetPotato(id, 'records', {})));
-  for (const method of ['get', 'post']) route(method, '/api/activities/maple-market/friend-quotes', async (id, b, req) => {
+  mapleRoute('post', '/api/activities/maple-market/share-boost', async id => {
+    const raw = mapleReceipt(await provider.operateSweetPotato(id, 'share', {}));
+    const changed = raw.changed === true;
+    const seed = raw.seed && typeof raw.seed === 'object' ? { id: number(raw.seed.id), count: number(raw.seed.count) } : null;
+    return {
+      status: changed ? 'confirmed' : 'skipped',
+      data: changed ? { activityId: MAPLE_ACTIVITY_ID, boost: number(raw.boost), finalPrice: number(raw.finalPrice), priceRateBp: number(raw.priceRateBp), seed } : null,
+      ...(raw.message ? { message: String(raw.message) } : {}),
+    };
+  });
+  mapleRoute('post', '/api/activities/maple-market/claim-commission', async id => {
+    const raw = mapleReceipt(await provider.operateSweetPotato(id, 'commission', {}));
+    const changed = raw.changed === true;
+    return {
+      status: changed ? 'confirmed' : 'skipped',
+      data: changed ? { activityId: MAPLE_ACTIVITY_ID, claimedCoin: number(raw.claimedCoin), claimedCount: number(raw.claimedCount), coinBalance: number(raw.coinBalance) } : null,
+      ...(raw.message ? { message: String(raw.message) } : {}),
+    };
+  });
+  mapleRoute('post', '/api/activities/maple-market/exchange', async (id, b) => {
+    const goodsId = positive(b.goodsId, '商品ID');
+    const count = positive(b.count, '数量');
+    const expectedUnitPrice = positive(b.expectedUnitPrice, '单价');
+    const raw = mapleReceipt(await provider.operateSweetPotato(id, 'exchange', { goodsId, count, expectedUnitPrice }));
+    return {
+      goodsId: number(raw.goodsId ?? goodsId),
+      count: number(raw.count ?? count),
+      cost: number(raw.cost),
+      coinBalance: number(raw.coinBalance),
+      remaining: raw.remaining == null ? null : number(raw.remaining),
+      items: list(raw.items).map(item),
+      refreshRequired: true,
+    };
+  });
+  mapleRoute('get', '/api/activities/maple-market/purchase-log', async id => {
+    const raw = mapleReceipt(await provider.operateSweetPotato(id, 'records', {}));
+    // 服务层已按时间排好序，这里只做字段归一化，不重排。
+    return { records: list(raw.records).map(record => ({ timestamp: number(record.timestamp), sellerGid: record.sellerGid ?? null, sellerName: String(record.sellerName || ''), sellerAvatar: String(record.sellerAvatar || ''), sellerLevel: number(record.sellerLevel), soldCount: number(record.soldCount), income: number(record.income), commission: number(record.commission) })) };
+  });
+  for (const method of ['get', 'post']) mapleRoute(method, '/api/activities/maple-market/friend-quotes', async (id, b, req) => {
     const offset = Number(req.query?.offset ?? 0); if (!Number.isSafeInteger(offset) || offset < 0) fail('页码无效');
-    const raw = result(await provider.operateSweetPotato(id, 'quotes', { offset }));
+    const raw = mapleReceipt(await provider.operateSweetPotato(id, 'quotes', { offset }));
     return { ...raw, status: raw.nextOffset == null ? 'complete' : 'partial', partial: raw.nextOffset != null, checked: offset + list(raw.rows).length, queried: list(raw.rows).filter(x => !x.reused).length, reused: list(raw.rows).filter(x => x.reused).length, updatedAt: Date.now() };
   });
-  for (const path of ['sell', 'friend-quotes/sell']) route('post', `/api/activities/maple-market/${path}`, async (id, b) => {
+  for (const path of ['sell', 'friend-quotes/sell']) mapleRoute('post', `/api/activities/maple-market/${path}`, async (id, b) => {
     const count = positive(b.count, '数量'); const expectedUnitPrice = positive(b.expectedUnitPrice, '单价');
     const params = { count, expectedUnitPrice };
     if (path !== 'sell') params.gid = positive(b.gid, '好友ID');
-    const raw = result(await provider.operateSweetPotato(id, 'sell', params));
-    const after = await provider.getSweetPotatoActivity(id);
-    if (!Number.isFinite(Number(after?.coins))) fail('出售后余额未确认，请刷新活动', 502);
-    return { ...raw, unitPrice: expectedUnitPrice, coinBalance: Number(after.coins), refreshRequired: true };
+    const raw = mapleReceipt(await provider.operateSweetPotato(id, 'sell', params));
+    // 优先采用服务层回执余额；缺失时二次读取活动确认，仍缺失即视为结果不确定。
+    let coinBalance = raw.coinBalance;
+    if (!Number.isFinite(Number(coinBalance))) {
+      const after = await provider.getSweetPotatoActivity(id);
+      if (!Number.isFinite(Number(after?.coins))) fail('出售后余额未确认，请刷新活动', 502);
+      coinBalance = after.coins;
+    }
+    return { sold: number(raw.sold), unitPrice: number(raw.unitPrice ?? expectedUnitPrice), income: number(raw.income), coinBalance: Number(coinBalance), remainingQuota: number(raw.remainingQuota), refreshRequired: true };
   });
-  // Current worker discards commission/exchange receipt balances and rewarded items.
-  // Do not invent the full receipts expected by the App.
-  for (const path of ['share-boost', 'claim-commission', 'exchange']) route('post', `/api/activities/maple-market/${path}`, unsupported);
   route('get', '/api/activities/muge', id => provider.getMugeActivity(id));
   for (const action of ['claimCelebration', 'claimFriends', 'claimTask', 'claimHandbook', 'saveAnswers', 'settle', 'claimShare']) route('post', `/api/activities/muge/${action}`, async (id, b) => result(await provider.operateMugeActivity(id, action, b)));
   route('get', '/api/activities/milk-tea', async (id, b, req) => {

@@ -53,7 +53,7 @@ test('daily claim matches the decrypted HAR and shares one mutation across calle
     });
     const service = require('../src/services/sweet-potato');
     assert.deepEqual(service.normalizeSweetPotato({ activity, sweet_potato: before }, startTime),
-        { active: true, settlement: false, seedClaimed: false, canClaimSeed: true, shared: false, canShare: true, boost: 0, commission: 0, commissionCount: 0, purchaseLogUnread: false, coins: 0, price: 81 });
+        { active: true, settlement: false, startTime: startTime * 1000, endTime: endTime * 1000, phase: 'active', seedClaimed: false, canClaimSeed: true, shared: false, canShare: true, boost: 0, commission: 0, commissionCount: 0, purchaseLogUnread: false, coins: 0, priceRateBp: 10000, price: 81 });
     const result = await Promise.all([service.claimSweetPotatoSeeds(), service.operateSweetPotato('claim')]);
     assert.deepEqual(result, [{ changed: true, count: 28 }, { ok: true, changed: true, count: 28 }]);
     assert.equal(queries, 1);
