@@ -942,7 +942,10 @@ const DEFAULT_CAPTURE_CONFIG = {
     embedded: true,
     apiBase: 'http://127.0.0.1:8450',
     apiToken: '',
-    autoImportQqGids: true
+    autoImportQqGids: true,
+    displayHost: '',
+    displayPort: '',
+    showAllAddresses: true
 };
 
 let accountFallbackConfig = (() => {
@@ -1348,6 +1351,7 @@ function loadGlobalConfig() {
                 embedded: data.captureConfig.embedded !== false,
                 apiBase: String(data.captureConfig.apiBase || DEFAULT_CAPTURE_CONFIG.apiBase).trim(),
                 apiToken: String(data.captureConfig.apiToken || '').trim(),
+                ...require('../capture/display-config').normalizeDisplayConfig(data.captureConfig),
                 autoImportQqGids: data.captureConfig.autoImportQqGids !== false
             };
         }
@@ -2353,6 +2357,7 @@ function setCaptureConfig(config) {
         apiToken: config.apiToken === undefined || config.apiToken === null || config.apiToken === ''
             ? current.apiToken
             : String(config.apiToken).trim(),
+        ...require('../capture/display-config').normalizeDisplayConfig({ ...current, ...config }),
         autoImportQqGids: config.autoImportQqGids !== false
     };
     saveGlobalConfig();

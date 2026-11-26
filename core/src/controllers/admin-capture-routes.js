@@ -254,7 +254,8 @@ async function refreshFlow(store, flow) {
   return flow;
 }
 
-function serializeFlow(flow) {
+function serializeFlow(flow, store) {
+  const display = store.getCaptureConfig();
   const autoStopSec = Number(flow.publicInfo?.mitmProxyAutoStopSec) || 0;
   const startedAt = Date.parse(flow.proxy?.startedAt || "");
   const elapsedSec = Number.isFinite(startedAt) ? Math.floor((Date.now() - startedAt) / 1000) : 0;
@@ -271,9 +272,10 @@ function serializeFlow(flow) {
       error: String(flow.proxy?.error || ""),
     },
     publicInfo: {
-      host: String(flow.publicInfo?.host || ""),
-      addresses: Array.isArray(flow.publicInfo?.addresses) ? flow.publicInfo.addresses : [],
-      mitmPort: Number(flow.publicInfo?.mitmPort) || 0,
+      host: display.displayHost || String(flow.publicInfo?.host || ""),
+      showAllAddresses: display.showAllAddresses !== false,
+      addresses: display.showAllAddresses === false ? [] : (flow.publicInfo?.addresses || []).map(item => ({ ...item, port: Number(flow.publicInfo?.mitmPort) || 0 })),
+      mitmPort: Number(display.displayPort) || Number(flow.publicInfo?.mitmPort) || 0,
       mitmProxyAutoStopSec: autoStopSec,
       remainingSec: autoStopSec ? Math.max(0, autoStopSec - elapsedSec) : 0,
       certificateUrl: `/api/public/capture-certificate/${encodeURIComponent(flow.id)}/${encodeURIComponent(flow.certificateToken)}`,
@@ -516,6 +518,7 @@ function registerAdminCaptureRoutes({
           running,
           apiBase: config.apiBase,
           apiToken: "",
+          ...require('../capture/display-config').normalizeDisplayConfig(config),
           tokenConfigured: !!config.apiToken,
           autoImportQqGids: config.autoImportQqGids !== false,
         },
@@ -577,6 +580,7 @@ function registerAdminCaptureRoutes({
           running: isEmbeddedMode(),
           apiBase: data.apiBase,
           apiToken: "",
+          ...require('../capture/display-config').normalizeDisplayConfig(data),
           tokenConfigured: !!data.apiToken,
           autoImportQqGids: data.autoImportQqGids,
         },
@@ -670,7 +674,7 @@ function registerAdminCaptureRoutes({
         await stopRemoteFlow(store, flow);
         throw error;
       }
-      res.json({ ok: true, data: serializeFlow(flow) });
+      res.json({ ok: true, data: serializeFlow(flow, store) });
     } catch (error) {
       logger.warn("启动抓包登录失败", { owner, platform, error: error.message });
       res.status(502).json({ ok: false, error: error.message });
@@ -682,9 +686,9 @@ function registerAdminCaptureRoutes({
     if (!flow) return res.status(404).json({ ok: false, error: "抓取任务不存在或已过期" });
     try {
       if (!flow.completed) await refreshFlow(store, flow);
-      res.json({ ok: true, data: serializeFlow(flow) });
+      res.json({ ok: true, data: serializeFlow(flow, store) });
     } catch (error) {
-      res.status(502).json({ ok: false, error: error.message, data: serializeFlow(flow) });
+      res.status(502).json({ ok: false, error: error.message, data: serializeFlow(flow, store) });
     }
   });
 
@@ -889,5 +893,6 @@ module.exports = {
   normalizeApiBase,
   registerAdminCaptureRoutes,
   scheduleCapturedAccountStart,
+  serializeFlow,
   setEmbeddedCapture,
 };

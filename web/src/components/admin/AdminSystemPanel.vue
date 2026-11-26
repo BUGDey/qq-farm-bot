@@ -243,6 +243,14 @@ const localCaptureConfig = defineModel<CaptureConfig>('localCaptureConfig', { re
           </div>
         </div>
 
+        <div class="mt-4 grid gap-3 sm:grid-cols-2">
+          <BaseInput v-model="localCaptureConfig.displayHost" label="展示 IP / 域名" placeholder="留空使用自动获取的地址" />
+          <BaseInput v-model="localCaptureConfig.displayPort" label="展示端口" placeholder="留空使用实际代理端口" />
+          <div class="text-xs opacity-70 sm:col-span-2">仅修改抓包登录弹窗的显示和复制内容，不改变实际监听地址、端口或连接配置。</div>
+          <div class="sm:col-span-2">
+            <BaseSwitch v-model="localCaptureConfig.showAllAddresses" label="显示全部可用地址" />
+          </div>
+        </div>
         <div class="mt-3 flex flex-wrap justify-end gap-2">
           <BaseButton
             variant="secondary"

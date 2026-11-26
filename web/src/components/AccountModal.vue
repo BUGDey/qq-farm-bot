@@ -38,7 +38,8 @@ interface CaptureFlowState {
   }
   publicInfo: {
     host: string
-    addresses: { address: string, kind: string }[]
+    showAllAddresses?: boolean
+    addresses: { address: string, kind: string, port?: number }[]
     mitmPort: number
     remainingSec: number
     certificateUrl: string
@@ -958,7 +959,7 @@ useModalFocus(() => props.show, modalSurface, close)
                 </div>
               </div>
 
-              <div v-if="captureFlow.publicInfo.addresses?.length > 1" class="border border-gray-200 rounded-lg p-3 text-sm dark:border-gray-700">
+              <div v-if="captureFlow.publicInfo.showAllAddresses !== false && captureFlow.publicInfo.addresses?.length > 1" class="border border-gray-200 rounded-lg p-3 text-sm dark:border-gray-700">
                 <div class="mb-2 text-xs opacity-60" :style="{ color: 'var(--theme-text)' }">
                   全部可用地址（按当前网络环境选择，代理端口相同）
                 </div>
@@ -969,7 +970,7 @@ useModalFocus(() => props.show, modalSurface, close)
                     class="flex items-center justify-between gap-2"
                   >
                     <span class="min-w-0 break-all text-xs font-mono" :style="{ color: 'var(--theme-text)' }">
-                      {{ item.address }}:{{ captureFlow.publicInfo.mitmPort }}
+                      {{ item.address }}:{{ item.port || captureFlow.publicInfo.mitmPort }}
                     </span>
                     <span
                       class="flex-none rounded px-1.5 py-0.5 text-[10px] font-medium"

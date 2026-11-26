@@ -18,6 +18,9 @@ export interface CaptureConfig {
   apiBase: string
   apiToken: string
   tokenConfigured: boolean
+  displayHost: string
+  displayPort: string
+  showAllAddresses: boolean
   autoImportQqGids: boolean
 }
 
@@ -49,6 +52,9 @@ const defaultCaptureConfig: CaptureConfig = {
   apiBase: 'http://127.0.0.1:8450',
   apiToken: '',
   tokenConfigured: false,
+  displayHost: '',
+  displayPort: '',
+  showAllAddresses: true,
   autoImportQqGids: true,
 }
 
