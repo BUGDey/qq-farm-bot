@@ -500,3 +500,37 @@ test('manual scene failure responds once and releases account lock for the next 
     await h.state.handleApiCall({ id: 9, method: 'sellItems', args: [] });
     assert.equal(h.events.at(-1), 'business:sellItems');
 });
+
+
+test('manual quote read keeps the account mutex and grants a longer bounded wait without retry', async () => {
+    const h = manualHarness();
+    let calls = 0;
+    h.state.withAutomationLock = async (_name, _run, options) => {
+        calls++;
+        assert.equal(options.lockTimeoutMs, 30000);
+        throw new h.state.AutomationBusyError('等待自动任务锁超时（30s），本轮跳过');
+    };
+    await h.state.handleApiCall({ id: 20, method: 'operateSweetPotato', args: ['quotes', { offset: 4 }] });
+    assert.equal(calls, 1);
+    assert.equal(h.events.length, 0, 'no scene or RPC before account-lock acquisition');
+    assert.equal(h.responses.length, 1);
+    assert.match(h.responses[0].error, /30 秒.*未读取报价、未提交出售/);
+});
+
+test('manual quote read takes account lock before scene and preserves the requested cursor', async () => {
+    const entered = deferred();
+    const finish = deferred();
+    const h = manualHarness({ runFarmTick: async () => { entered.resolve(); await finish.promise; } });
+    const automatic = h.state.runUnifiedTick();
+    await entered.promise;
+    h.events.length = 0;
+    let cursor;
+    h.state.handleApiCallInScene = async msg => { cursor = msg.args[1].offset; };
+    const manual = h.state.handleApiCall({ id: 21, method: 'operateSweetPotato', args: ['quotes', { offset: 4 }] });
+    await flush();
+    assert.deepEqual(h.events, []);
+    finish.resolve();
+    await Promise.all([automatic, manual]);
+    assert.equal(cursor, 4);
+    assert.deepEqual(h.events, ['lock:manual.operateSweetPotato', 'detached', 'farm:true', 'foreground']);
+});

@@ -213,6 +213,8 @@ function resetAutomationLocks() {
 module.exports = {
     AutomationBusyError,
     withAutomationLock,
+    // Fire-and-forget work must queue independently, never borrow its creator's lease.
+    detachedAutomation: task => heldStore.exit(task),
     isAutomationBusy,
     getAutomationLockStats,
     resetAutomationLocks,

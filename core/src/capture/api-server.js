@@ -101,6 +101,7 @@ function createCaptureApi({ config, ca, sessionStore, proxyManager, log = () => 
           bypassHosts: started.bypassHosts,
           running: true,
           status: 'running',
+          stop: () => proxyManager.stopForSession(session),
         });
         return { status: 200, body: { ok: true, data: sessionStore.buildSnapshot(session) } };
       }
@@ -125,7 +126,7 @@ function createCaptureApi({ config, ca, sessionStore, proxyManager, log = () => 
         const session = sessionStore.getSession(sessionId);
         if (session) {
           await proxyManager.stopForSession(session);
-          sessionStore.deleteSession(session.id);
+          await sessionStore.deleteSession(session.id);
         }
         return { status: 200, body: { ok: true, data: {} } };
       }
@@ -211,17 +212,29 @@ function createCaptureApi({ config, ca, sessionStore, proxyManager, log = () => 
   app.get('/api/info', wrap(req => handleApiRequest('GET', '/api/info', {}, { sessionId: getSessionIdFromReq(req) })));
   app.get('/cert/mitmproxy-ca-cert.cer', wrap(() => ({ status: 200, buffer: getCaCertDer() })));
 
+  let apiServer = null;
   function start() {
     return new Promise((resolve, reject) => {
       const server = app.listen(config.apiPort, config.apiHost, () => {
         log('info', `抓包服务 API 已启动: http://${config.apiHost}:${config.apiPort}`);
         resolve(server);
       });
+      apiServer = server;
       server.on('error', reject);
     });
   }
 
-  return { app, start, handleApiRequest, getCaCertDer };
+  function stop() {
+    if (!apiServer) return Promise.resolve();
+    const server = apiServer;
+    apiServer = null;
+    return new Promise((resolve, reject) => {
+      server.close(error => error ? reject(error) : resolve());
+      server.closeAllConnections?.();
+    });
+  }
+
+  return { app, start, stop, handleApiRequest, getCaCertDer };
 }
 
 module.exports = { createCaptureApi };

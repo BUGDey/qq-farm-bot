@@ -52,15 +52,13 @@ function createSessionStore({ config } = {}) {
     return sessions.has(String(id || ''));
   }
 
-  function deleteSession(id) {
+  async function deleteSession(id) {
     const key = String(id || '');
     const session = sessions.get(key);
     if (session && session.proxy && typeof session.proxy.stop === 'function') {
-      try {
-        session.proxy.stop();
-      } catch { /* 忽略 */ }
+      await session.proxy.stop();
     }
-    sessions.delete(key);
+    if (sessions.get(key) === session) sessions.delete(key);
   }
 
   function markUpdated(session) {
@@ -167,11 +165,11 @@ function createSessionStore({ config } = {}) {
   }
 
   /** 清理过期会话 */
-  function cleanupExpired() {
+  async function cleanupExpired() {
     const cutoff = Date.now() - (config.sessionTtlMs || 60 * 60 * 1000);
     for (const [id, session] of sessions) {
       if (session.updatedAt < cutoff && !session.completed) {
-        deleteSession(id);
+        await deleteSession(id);
       }
     }
   }

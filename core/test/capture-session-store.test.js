@@ -69,11 +69,11 @@ test('setProxyError surfaces the error in snapshot', () => {
   assert.equal(snapshot.proxy.error, '证书签发失败');
 });
 
-test('cleanupExpired removes stale sessions', () => {
+test('cleanupExpired removes stale sessions', async () => {
   const store = createSessionStore({ config: { ...config, sessionTtlMs: 1000 } });
   const session = store.createSession('s1', 'qq');
   session.updatedAt = Date.now() - 5000;
-  store.cleanupExpired();
+  await store.cleanupExpired();
   assert.equal(store.getSession('s1'), null);
 });
 

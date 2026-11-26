@@ -2237,10 +2237,16 @@ async function handleApiCall(msg) {
         return handleApiCallInternal(msg);
     }
     const method = String(msg.method);
+    const comparing = method === 'operateSweetPotato' && msg.args?.[0] === 'quotes';
     try {
-        return await withAutomationLock(`manual.${method}`, () => handleApiCallInternal(msg), { lockTimeoutMs: 5000, taskTimeoutMs: 120000 });
+        // Read-only comparison still shares the account mutex and takes it BEFORE
+        // the scene lease. A slow automatic RPC can legitimately take 20 seconds.
+        return await withAutomationLock(`manual.${method}`, () => handleApiCallInternal(msg), { lockTimeoutMs: comparing ? 30000 : 5000, taskTimeoutMs: 120000 });
     } catch (err) {
         if (err && err.errorType === 'automation_busy') {
+            if (comparing) err.message = /等待自动任务锁超时/.test(err.message)
+                ? '好友比价等待账号空闲超时（最多 30 秒），本次未读取报价、未提交出售，请稍后继续查询'
+                : `好友比价未开始：${err.message}；本次未提交出售，请稍后继续查询`;
             sendToMaster({ type: 'api_response', id: msg.id, result: null, error: err.message, errorType: classifyError(err, { phase: 'manual' }).errorType, errorDetails: serializeWorkerError(err) });
             return;
         }

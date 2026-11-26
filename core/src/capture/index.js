@@ -52,6 +52,7 @@ function createCaptureCore(options = {}) {
   let proxyManager = null;
   let cleanupTimer = null;
   let stopRequested = false;
+  let stopPromise = null;
 
   const ready = (async () => {
     const friendExtractor = await createFriendExtractor();
@@ -74,20 +75,24 @@ function createCaptureCore(options = {}) {
   });
 
   cleanupTimer = setInterval(() => {
-    sessionStore.cleanupExpired();
+    void sessionStore.cleanupExpired().catch(error => log('warn', `过期抓包会话释放失败: ${error.message}`));
   }, 60_000);
   if (cleanupTimer.unref) cleanupTimer.unref();
 
-  async function stop() {
-    if (stopRequested) return;
+  function stop() {
+    if (stopPromise) return stopPromise;
     stopRequested = true;
     if (cleanupTimer) clearInterval(cleanupTimer);
-    await ready;
-    for (const id of sessionStore.listSessions()) {
-      const session = sessionStore.getSession(id);
-      if (session) await proxyManager.stopForSession(session);
-    }
-    log('info', '抓包服务核心已停止');
+    stopPromise = (async () => {
+      await ready;
+      for (const id of sessionStore.listSessions()) {
+        const session = sessionStore.getSession(id);
+        if (session) await proxyManager.stopForSession(session);
+      }
+      await api.stop();
+      log('info', '抓包服务核心已停止');
+    })();
+    return stopPromise;
   }
 
   return {
@@ -100,6 +105,7 @@ function createCaptureCore(options = {}) {
     api,
     handleApiRequest: async (method, path, body, context) => {
       await ready;
+      if (stopRequested) return { status: 503, body: { ok: false, error: '抓包服务已停止' } };
       return api.handleApiRequest(method, path, body, context);
     },
     getCaCertDer: () => api.getCaCertDer(),

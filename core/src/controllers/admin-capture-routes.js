@@ -404,7 +404,6 @@ async function collectQqFriendGids({
     return importedFriendCount;
   } finally {
     await stop(store, flow);
-    if (captureFlows.get(flow.id) === flow) captureFlows.delete(flow.id);
     if (
       typeof afterStop === "function"
       && !flow.cancelled
@@ -420,6 +419,10 @@ function scheduleQqFriendCollection(options) {
   if (flow.friendCollectionScheduled) return;
   flow.friendCollectionScheduled = true;
   void collectQqFriendGids(options).catch((error) => {
+    if (flow.result?.startStatus === "waiting_proxy") {
+      flow.result.startStatus = "failed";
+      flow.result.startError = `代理释放或好友同步失败：${error.message}`;
+    }
     logger.warn("抓包登录账号已添加，但好友 GID 后台同步失败", {
       owner: flow.owner,
       accountId: options.accountId,
@@ -438,16 +441,21 @@ function scheduleCapturedAccountStart({
   delayMs = CAPTURE_ACCOUNT_START_DELAY_MS,
   schedule = setTimeout,
 }) {
-  const timer = schedule(() => {
+  if (flow.result) flow.result.startStatus = "scheduled";
+  const timer = schedule(async () => {
     try {
-      if (isUpdate) {
-        if (wasRunning) provider.restartAccount(account.id);
-      } else {
-        provider.startAccount(account.id);
-      }
+      if (flow.result) flow.result.startStatus = "starting";
+      const started = isUpdate && wasRunning
+        ? await provider.restartAccount(account.id)
+        : await provider.startAccount(account.id);
+      if (started === false) throw new Error("账号启动请求未被接受，请检查账号是否仍存在");
+      if (flow.result) flow.result.startStatus = "started";
     } catch (error) {
       const startError = error.message || "账号启动失败";
-      if (flow.result) flow.result.startError = startError;
+      if (flow.result) {
+        flow.result.startError = startError;
+        flow.result.startStatus = "failed";
+      }
       logger.warn("抓包登录账号已添加，但延迟启动失败", {
         owner: flow.owner,
         accountId: account.id,
@@ -461,7 +469,6 @@ function scheduleCapturedAccountStart({
 
 async function stopCaptureBeforeAccountStart(store, flow, start) {
   await stopRemoteFlow(store, flow);
-  if (captureFlows.get(flow.id) === flow) captureFlows.delete(flow.id);
   start();
 }
 
@@ -784,6 +791,10 @@ function registerAdminCaptureRoutes({
         code: flow.code,
         platform: flow.platform,
         loginType: "capture",
+        // 抓包 Code 是本次登录来源，旧微信扫码凭证会在 startAccount 中优先换 Code。
+        loginBuffer: "",
+        refreshtoken: "",
+        accesstoken: "",
         ...(flow.accountGid ? { gid: flow.accountGid } : {}),
         ...(flow.openId ? { openId: flow.openId } : {}),
       };
@@ -826,6 +837,8 @@ function registerAdminCaptureRoutes({
         importedFriendCount,
         startError: "",
         updated: isUpdate,
+        saved: true,
+        startStatus: "waiting_proxy",
       };
       flow.updatedAt = Date.now();
       res.json({ ok: true, data: flow.result });
@@ -850,6 +863,8 @@ function registerAdminCaptureRoutes({
         });
       } else {
         void stopCaptureBeforeAccountStart(store, flow, startAccount).catch((error) => {
+          flow.result.startStatus = "failed";
+          flow.result.startError = `代理释放失败，账号未启动：${error.message}`;
           logger.warn("抓包服务代理释放失败，账号未启动", {
             owner: flow.owner,
             accountId: created.id,
@@ -873,6 +888,8 @@ function registerAdminCaptureRoutes({
   app.delete("/api/capture/sessions/:flowId", async (req, res) => {
     const flow = findOwnedFlow(req.params.flowId, req.currentUser);
     if (!flow) return res.json({ ok: true });
+    // 保存成功后，关闭弹窗仅退出观察，不取消后台同步和自动启动。
+    if (flow.completed || flow.completing) return res.json({ ok: true, data: flow.result });
     flow.cancelled = true;
     captureFlows.delete(flow.id);
     res.json({ ok: true });

@@ -105,6 +105,39 @@ test('handleApiRequest implements the full session lifecycle in-process', async 
   await core.stop();
 });
 
+test('expiry releases a live proxy and concurrent stop calls share completion', async () => {
+  const { dataDir, port } = await makeDataDirWithProxyPort();
+  const core = createCaptureCore({ dataDir, log: noop });
+  await core.handleApiRequest('POST', '/api/sessions', { sessionId: 'expired' });
+  await core.handleApiRequest('POST', '/api/capture/start', {}, { sessionId: 'expired' });
+  core.sessionStore.getSession('expired').updatedAt = 0;
+  await core.sessionStore.cleanupExpired();
+  assert.equal(core.sessionStore.getSession('expired'), null);
+  const replacement = net.createServer();
+  await new Promise((resolve, reject) => { replacement.once('error', reject); replacement.listen(port, '127.0.0.1', resolve); });
+  await new Promise(resolve => replacement.close(resolve));
+  const first = core.stop();
+  const second = core.stop();
+  assert.equal(first, second);
+  await second;
+  const stopped = await core.handleApiRequest('POST', '/api/sessions', { sessionId: 'late' });
+  assert.equal(stopped.status, 503);
+});
+
+test('core stop closes the standalone API listener before resolving', async () => {
+  const dataDir = makeDataDir();
+  const port = await getFreePort();
+  fs.mkdirSync(path.join(dataDir, 'capture'), { recursive: true });
+  fs.writeFileSync(path.join(dataDir, 'capture', 'config.json'), JSON.stringify({ apiHost: '127.0.0.1', apiPort: port }));
+  const core = createCaptureCore({ dataDir, log: noop });
+  await core.ready;
+  await core.api.start();
+  await core.stop();
+  const replacement = net.createServer();
+  await new Promise((resolve, reject) => { replacement.once('error', reject); replacement.listen(port, '127.0.0.1', resolve); });
+  await new Promise(resolve => replacement.close(resolve));
+});
+
 test('handleApiRequest returns errors for unknown routes and missing sessions', async () => {
   const core = createCaptureCore({ dataDir: makeDataDir(), log: noop });
   await core.ready;

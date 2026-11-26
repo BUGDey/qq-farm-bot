@@ -4,6 +4,7 @@ const { types } = require('../utils/proto');
 const { getServerTimeSec, toNum } = require('../utils/utils');
 const { getBag, getBagItems } = require('./warehouse');
 const { ranchSession } = require('./ranch-session');
+const { withAutomationLock, detachedAutomation, getAutomationLockStats } = require('./automation-lock');
 
 const { getItemById, getItemImageById } = require('../config/gameConfig');
 const { goods, priceTiers } = require('../activity-data/maple-market-20261125.json');
@@ -321,8 +322,10 @@ async function selectAutomaticSale(canContinue) {
     let best = ownSale;
     try {
         let offset = 0;
-        while (offset !== null && canContinue()) {
-            const page = await getFriendQuotes(offset, canContinue, true);
+        const mayCompare = () => canContinue() && !getAutomationLockStats().some(lock =>
+            lock.accountId === String(process.env.FARM_ACCOUNT_ID || 'default') && lock.waiting > 0);
+        while (offset !== null && mayCompare()) {
+            const page = await getFriendQuotes(offset, mayCompare, true);
             for (const { gid, quote } of page.rows) {
                 if (quote?.canSell && quote.tier === '超高价' && quote.remaining > 0 && positiveInteger(quote.unitPrice)
                     && quote.unitPrice > (best?.expectedUnitPrice ?? 0)) {
@@ -334,6 +337,9 @@ async function selectAutomaticSale(canContinue) {
     } catch {
         // The personal shop remains available when the friend directory cannot be read.
     }
+    // A manual request waiting for this account must get its turn before any
+    // sale is submitted. The next timer may compare again; never retry a sale.
+    if (getAutomationLockStats().some(lock => lock.accountId === String(process.env.FARM_ACCOUNT_ID || 'default') && lock.waiting > 0)) return null;
     return { best, ownSale };
 }
 
@@ -373,7 +379,7 @@ async function shareSweetPotato(allowed) {
 
 function runSweetPotatoAutomation(options) {
     // The worker starts this in the background from inside its activity timer lease.
-    return ranchSession.detached(() => runAutomaticActions(options));
+    return detachedAutomation(() => ranchSession.detached(() => runAutomaticActions(options)));
 }
 
 async function runAutomaticActions({ getSettings, canRun, report }) {
@@ -415,9 +421,11 @@ async function runAutomaticActions({ getSettings, canRun, report }) {
             const allowed = () => canRunNow() && getSettings()[key] === true;
             if (!allowed() || pendingClaim || marketWritePending) continue;
             try {
-                const result = await ranchSession.inFarm(() => {
+                // Account lock must precede the scene lease. This runner was
+                // detached from the activity timer and owns a fresh lock per action.
+                const result = await withAutomationLock(`sweet-potato.${key}`, () => ranchSession.inFarm(() => {
                     if (allowed() && !pendingClaim && !marketWritePending) return run(allowed);
-                });
+                }), { lockTimeoutMs: 30000, taskTimeoutMs: 120000 });
                 if (result?.changed) report(title, result.message || `领取红薯种子 ×${result.count}`);
             } catch (error) {
                 if (allowed()) report(title, error.message, true);

@@ -21,7 +21,7 @@ function setup(post) {
     api: { post }, document, SWEET_POTATO_ACTIVITY_WINDOW: {}, isWithinActivityWindowMs: () => true,
     getMapleMarketErrorMessage: cause => cause.message,
   }
-  const state = new Function(...Object.keys(dependencies), `${outputText}\nreturn { loadComparison, result, loading, starting, running, error, queryButtonText };`)(...Object.values(dependencies))
+  const state = new Function(...Object.keys(dependencies), `${outputText}\nreturn { loadComparison, result, loading, starting, running, error, queryButtonText, statusText };`)(...Object.values(dependencies))
   return { ...state, props, document, changeAccount() { props.accountId = 'B'; accountChanged() }, hide() { document.hidden = true; listeners.get('visibilitychange')() }, unmount: () => unmount() }
 }
 const page = (start, nextOffset, total = 512) => ({ data: { ok: true, total, nextOffset, rows: [{ gid: start, name: `Friend ${start}`, quote: { remaining: 10, unitPrice: 100 } }] } })
@@ -45,7 +45,7 @@ test('524 after progress ends loading, retains usable quotes and retries the fai
   assert.equal(state.result.value.partial, true)
   assert.equal(state.error.value, 'HTTP 524')
   assert.equal(state.queryButtonText.value, '继续查询剩余好友')
-  assert.equal(requests[0].options.timeout, 75_000)
+  assert.equal(requests[0].options.timeout, 120_000)
   await state.loadComparison()
   assert.deepEqual(requests.map(row => row.body.offset), [0, 1, 1])
   assert.deepEqual(state.result.value.rows.map(row => row.gid), [200, 201])
@@ -107,4 +107,19 @@ test('non advancing page stops with retry available instead of spinning requests
   await state.loadComparison()
   assert.equal(state.loading.value, false)
   assert.match(state.error.value, /未前进/)
+})
+
+
+test('waiting quote read shows bounded account wait, prevents duplicate scans and preserves timeout cursor', async () => {
+  const pending = deferred()
+  let calls = 0
+  const state = setup(() => { calls++; return pending.promise })
+  const scan = state.loadComparison()
+  assert.match(state.statusText.value, /等待账号空闲.*30 秒/)
+  await state.loadComparison()
+  assert.equal(calls, 1)
+  pending.reject(new Error('好友比价等待账号空闲超时（最多 30 秒），本次未读取报价、未提交出售，请稍后继续查询'))
+  await scan
+  assert.equal(state.running.value, false)
+  assert.match(state.error.value, /未提交出售/)
 })

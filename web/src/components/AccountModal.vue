@@ -30,6 +30,8 @@ interface CaptureFlowState {
   codeCaptured: boolean
   accountGid: string
   friendCount: number
+  completed?: boolean
+  result?: { saved?: boolean, startStatus?: string, startError?: string, importedFriendCount?: number }
   captureStatus: string
   proxy: {
     running: boolean
@@ -120,6 +122,12 @@ const captureDeviceSteps = computed(() => captureHelpDevice.value === 'ios'
 const captureCurrentStep = computed(() => {
   if (!captureFlow.value)
     return '开始新的抓取任务'
+  if (captureFlow.value.completed) {
+    const status = captureFlow.value.result?.startStatus
+    if (status === 'started') return '账号已保存，自动启动请求已完成'
+    if (status === 'failed') return '账号已保存，自动启动失败'
+    return '账号已保存，正在自动启动'
+  }
   if (!captureFlow.value.codeCaptured)
     return `设置 Wi-Fi 代理并打开${captureFlow.value.platform === 'qq' ? ' QQ' : '微信'}农场`
   return '已获取 Code，正在立即完成账号操作'
@@ -128,6 +136,11 @@ const captureCurrentStep = computed(() => {
 const captureNextStep = computed(() => {
   if (!captureFlow.value)
     return '开始后按本次显示的代理信息设置手机 Wi-Fi'
+  if (captureFlow.value.completed) {
+    if (captureFlow.value.result?.startStatus === 'started') return '可关闭窗口，请在账号列表查看连接状态，并关闭手机 Wi-Fi 代理'
+    if (captureFlow.value.result?.startStatus === 'failed') return '请查看错误提示，账号 Code 已保存，可在账号列表手动启动'
+    return captureFlow.value.result?.startStatus === 'waiting_proxy' ? '正在同步好友并释放代理，通常最多约 15 秒' : '正在发送启动请求，请稍候'
+  }
   if (!captureFlow.value.codeCaptured)
     return '重新打开小程序，并保持农场页面打开'
   if (captureFlow.value.platform === 'qq')
@@ -185,12 +198,19 @@ const { pause: stopCaptureCheck, resume: startCaptureCheck } = useIntervalFn(asy
   if (activeTab.value !== 'capture' || !captureFlow.value || captureCompleting.value || captureChecking.value)
     return
   captureChecking.value = true
+  const flowId = captureFlow.value.id
   try {
-    const { data } = await api.get(`/api/capture/sessions/${captureFlow.value.id}`, { timeout: 20000 })
-    if (!data?.ok || !data.data)
+    const { data } = await api.get(`/api/capture/sessions/${flowId}`, { timeout: 20000 })
+    if (captureFlow.value?.id !== flowId || !data?.ok || !data.data)
       return
     captureFlow.value = data.data
-    captureError.value = data.data.proxy?.error || ''
+    captureError.value = data.data.result?.startError || data.data.proxy?.error || ''
+    if (data.data.completed) {
+      if (['started', 'failed'].includes(data.data.result?.startStatus)) {
+        stopCaptureCheck()
+      }
+      return
+    }
     if (data.data.codeCaptured)
       await completeCaptureAccount()
   }
@@ -327,7 +347,7 @@ async function loadCaptureConfig() {
 
 async function cancelCaptureSession() {
   stopCaptureCheck()
-  const flowId = captureFlow.value?.id
+  const flowId = captureFlow.value?.completed ? '' : captureFlow.value?.id
   captureFlow.value = null
   if (flowId) {
     try {
@@ -360,21 +380,22 @@ async function startCaptureSession() {
 }
 
 async function completeCaptureAccount() {
-  if (!captureFlow.value || captureCompleting.value)
+  if (!captureFlow.value || captureFlow.value.completed || captureCompleting.value)
     return
   captureCompleting.value = true
   captureError.value = ''
+  const flowId = captureFlow.value.id
   try {
-    const { data } = await api.post(`/api/capture/sessions/${captureFlow.value.id}/complete`, {
+    const { data } = await api.post(`/api/capture/sessions/${flowId}/complete`, {
       name: captureAccountName.value.trim(),
     }, { timeout: 35000 })
     if (!data?.ok)
       throw new Error(data?.error || (props.editData ? '更新账号失败' : '添加账号失败'))
     localStorage.setItem(CAPTURE_SUCCESS_STORAGE_KEY, '1')
-    stopCaptureCheck()
-    captureFlow.value = null
-    emit('saved')
-    close()
+    if (captureFlow.value?.id !== flowId || !props.show || activeTab.value !== 'capture')
+      return
+    captureFlow.value = { ...captureFlow.value, completed: true, result: data.data }
+    startCaptureCheck()
   }
   catch (e: any) {
     if (e.response?.data?.code === 'DUPLICATE_CAPTURE_ACCOUNT') {
@@ -569,6 +590,8 @@ const wxQrImageSrc = computed(() => {
 })
 
 function close() {
+  if (captureFlow.value?.completed)
+    emit('saved')
   stopWxCheck()
   void cancelQqTask()
   stopCaptureCheck()
@@ -1011,11 +1034,11 @@ useModalFocus(() => props.show, modalSurface, close)
                   <span class="i-carbon-certificate" />
                   打开证书
                 </BaseButton>
-                <BaseButton variant="outline" size="sm" @click="cancelCaptureSession">
-                  取消抓取
+                <BaseButton variant="outline" size="sm" @click="captureFlow.completed ? close() : cancelCaptureSession()">
+                  {{ captureFlow.completed ? '关闭结果' : '取消抓取' }}
                 </BaseButton>
                 <BaseButton
-                  v-if="captureFlow.codeCaptured"
+                  v-if="captureFlow.codeCaptured && !captureFlow.completed"
                   variant="primary"
                   size="sm"
                   :loading="captureCompleting"

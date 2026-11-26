@@ -151,10 +151,10 @@ const statusText = computed(() => {
   const current = result.value
   if (running.value) {
     if (!current?.total)
-      return '正在拉取好友名单并分批获取报价…'
+      return '正在等待账号空闲或读取好友报价；账号排队最多 30 秒，慢请求仍在处理中…'
     if (current.reused > 0)
-      return `已查 ${current.checked} / ${current.total}（复用 ${current.reused} 位当日完整报价，补查 ${current.queried} 位）`
-    return `已查 ${current.checked} / ${current.total}`
+      return `已查 ${current.checked} / ${current.total}（复用 ${current.reused} 位当日完整报价，补查 ${current.queried} 位）· 正在等待账号空闲或读取下一批报价（账号排队最多 30 秒）`
+    return `已查 ${current.checked} / ${current.total} · 正在等待账号空闲或读取下一批报价（账号排队最多 30 秒）`
   }
   if (current?.status !== 'ready')
     return ''
@@ -219,9 +219,9 @@ async function loadComparison(preserveError = false) {
   result.value = previous
   if (!preserveError)
     error.value = ''
-  // Quotes alone may include GetGroup, the friend directory, and one slow 20s
-  // game RPC after the soft page budget. Keep the global/transaction timeout.
-  const options = { headers: { 'x-account-id': accountId }, signal: controller.signal, timeout: 75_000, skipErrorToast: true } as any
+  // Allow the 30s account wait, 20s scene queue, GetGroup/friend directory,
+  // and one slow 20s quote RPC. A page yields between RPCs after its soft budget.
+  const options = { headers: { 'x-account-id': accountId }, signal: controller.signal, timeout: 120_000, skipErrorToast: true } as any
   const rows: QuoteRow[] = previous?.rows.slice() || []
   let offset: number | null = previous ? resumeOffset : 0
   let reused = previous?.reused || 0

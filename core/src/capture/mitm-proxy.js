@@ -83,6 +83,19 @@ function createMitmProxyManager(deps = {}) {
   const { config, ca, friendExtractor, sessionStore, log = () => {} } = deps;
   const activeServers = new Map(); // sessionId -> { port, servers, stop, autoStopTimer }
 
+  let lifecycle = Promise.resolve();
+  function serializeLifecycle(action) {
+    const next = lifecycle.then(action);
+    lifecycle = next.catch(() => {});
+    return next;
+  }
+
+  function closeServers(servers, sockets = new Set()) {
+    const closing = servers.map(server => new Promise(resolve => server.close(() => resolve())));
+    for (const socket of sockets) socket.destroy();
+    return Promise.all(closing);
+  }
+
   async function listenOnConfiguredPort(bindTargets, handler) {
     const port = Number(config.proxyPortFrom) || 18000;
     const servers = [];
@@ -106,7 +119,7 @@ function createMitmProxyManager(deps = {}) {
         });
         servers.push(server);
       } catch (error) {
-        for (const s of servers) s.close();
+        await closeServers(servers);
         throw new Error(`代理端口 ${port} 不可用: ${error.message}`);
       }
     }
@@ -118,8 +131,13 @@ function createMitmProxyManager(deps = {}) {
    * 为一个会话启动 MITM 代理
    * @returns {Promise<{ port: number, startedAt: string, bypassHosts: string[] }>} 代理端口与启动信息
    */
-  async function startForSession(session, { bypassHosts = [] } = {}) {
-    await stopForSession(session);
+  function startForSession(session, options = {}) {
+    return serializeLifecycle(() => startSession(session, options));
+  }
+
+  async function startSession(session, { bypassHosts = [] } = {}) {
+    await stopSession(session);
+    if (activeServers.size) throw new Error('代理端口正在被其他抓包任务使用，请等待其完成或取消后重试');
 
     const bypass = Array.isArray(bypassHosts)
       ? bypassHosts.map(h => String(h || '').toLowerCase().replace(BRACKETED_IP_RE, '')).filter(Boolean)
@@ -129,25 +147,24 @@ function createMitmProxyManager(deps = {}) {
       ? config.proxyBind
       : ['0.0.0.0'];
 
-    const handler = rawSocket => handleClient(rawSocket, session, bypass);
+    const sockets = new Set();
+    const handler = rawSocket => {
+      sockets.add(rawSocket);
+      rawSocket.once('close', () => sockets.delete(rawSocket));
+      handleClient(rawSocket, session, bypass);
+    };
 
     const { port, servers } = await listenOnConfiguredPort(bindTargets, handler);
     const startedAt = new Date().toISOString();
 
-    const entry = { port, servers, startedAt, autoStopTimer: null };
-    const stop = () => {
-      if (entry.autoStopTimer) clearTimeout(entry.autoStopTimer);
-      for (const server of servers) server.close();
-      if (activeServers.get(session.id) === entry) activeServers.delete(session.id);
-    };
-    entry.stop = stop;
+    const entry = { port, servers, sockets, startedAt, autoStopTimer: null };
     activeServers.set(session.id, entry);
 
     // 自动停止兜底
     const autoStopMs = (config.autoStopSec || 900) * 1000;
     entry.autoStopTimer = setTimeout(() => {
       log('info', `抓包代理自动停止: 会话 ${session.id}`, { sessionId: session.id });
-      stop();
+      void stopForSession(session);
     }, autoStopMs);
     if (entry.autoStopTimer.unref) entry.autoStopTimer.unref();
 
@@ -161,18 +178,17 @@ function createMitmProxyManager(deps = {}) {
   }
 
   function stopForSession(session) {
-    return new Promise((resolve) => {
-      const entry = activeServers.get(session.id);
-      if (!entry) {
-        resolve();
-        return;
-      }
-      if (entry.autoStopTimer) clearTimeout(entry.autoStopTimer);
-      for (const server of entry.servers) server.close();
-      activeServers.delete(session.id);
-      log('info', `抓包代理已停止: 会话 ${session.id}`, { sessionId: session.id });
-      resolve();
-    });
+    return serializeLifecycle(() => stopSession(session));
+  }
+
+  async function stopSession(session) {
+    const entry = activeServers.get(session.id);
+    if (!entry) return;
+    if (entry.autoStopTimer) clearTimeout(entry.autoStopTimer);
+    await closeServers(entry.servers, entry.sockets);
+    if (activeServers.get(session.id) === entry) activeServers.delete(session.id);
+    sessionStore.setProxyInfo(session, { running: false, status: 'stopped' });
+    log('info', `抓包代理已停止: 会话 ${session.id}`, { sessionId: session.id });
   }
 
   function handleClient(rawSocket, session, bypassHosts) {
@@ -442,8 +458,8 @@ function createMitmProxyManager(deps = {}) {
       // 重写请求行为 origin-form
       const lines = head.split('\r\n');
       const parts = (lines[0] || '').split(WHITESPACE_RE);
-      const rewritten = [parts[0], path || '/', parts[2] || 'HTTP/1.1', ...lines.slice(1)].join('\r\n');
-      upstream.write(`${rewritten}\r\n\r\n`);
+      lines[0] = [parts[0], path || '/', parts[2] || 'HTTP/1.1'].join(' ');
+      upstream.write(lines.join('\r\n'));
       if (rest.length > 0) upstream.write(rest);
       rawSocket.on('data', chunk => upstream.write(chunk));
       upstream.on('data', chunk => rawSocket.write(chunk));
