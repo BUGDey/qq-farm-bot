@@ -1,4 +1,4 @@
-const { readResourceJson, resourceObject, resourceMap, imageUrl } = require('../config/game-resources');
+const { readResourceJson, withResourceVersion } = require('../config/game-resources');
 // Shared persistence/API/scheduler contract. Invalid legacy policies fail closed.
 const SWITCHES = Object.freeze({
     autoClaimTasks: 'claimTask',
@@ -50,10 +50,10 @@ function normalizePolicy(value = {}, strict = false) {
     }
     if (result.farmMin > result.farmMax || result.helpMin > result.helpMax) { fail('最小间隔不可大于最大间隔'); result.farmMax = Math.max(result.farmMax, result.farmMin); result.helpMax = Math.max(result.helpMax, result.helpMin); }
     if (result.mode === 'simple') {
-        const options = module.exports.getPolicyOptions();
-        result.sellItemIds = options.sellItems.map(i => i.id);
-        result.canItemIds = options.canItems.map(i => i.id);
-        result.cubItemIds = options.cubItems.map(i => i.id);
+        const { ids } = getCachedPolicyOptions();
+        result.sellItemIds = [...ids.sellItemIds];
+        result.canItemIds = [...ids.canItemIds];
+        result.cubItemIds = [...ids.cubItemIds];
         result.sellKeepCount = 0; result.sellMaxPerRun = 99999; result.canReserveCount = 0;
         result.friendIncludeGids = []; result.friendExcludeGids = [];
         result.buyRules = []; result.exchangeRules = [];
@@ -62,15 +62,32 @@ function normalizePolicy(value = {}, strict = false) {
 }
 const normalizeSettings = automation => Object.fromEntries(Object.entries(SETTINGS_KEYS).map(([key, stored]) => [key, automation?.[stored] === true]));
 module.exports = { SETTINGS_KEYS, ACTION_SWITCH, LIMITS, normalizePolicy, normalizeSettings };
+// Retain only the last source pair: an update, rollback or replacement object invalidates it.
+let policyOptionsCache;
+function getCachedPolicyOptions() {
+    return withResourceVersion(() => {
+        const config = readResourceJson('RanchConfig.json');
+        const shop = readResourceJson('RanchShopConfig.json');
+        if (policyOptionsCache?.config === config && policyOptionsCache.shop === shop) return policyOptionsCache;
+        const names = new Map(config.MCItemInfo.map(i => [String(i.id), i.name]));
+        const item = id => ({ id: String(id), name: names.get(String(id)) || `物品 ${id}` });
+        const options = {
+            sellItems: config.MCItemInfo.filter(i => [106, 107].includes(i.type) && /^1007:[1-9]\d*$/.test(String(i.sells)) && !i.sell_cond && !i.cond_sells).map(i => item(i.id)),
+            canItems: config.MCCanConfig.map(i => item(i.id)),
+            cubItems: config.MCAnimalConfig.filter(a => a.enable_flag === true).map(a => item(a.cub_item_id)),
+            buyGoods: shop.MCGoods.filter(g => [5, 6].includes(g.shop_id) && g.price_id === 1007).map(g => ({ id: String(g.id), name: names.get(String(g.item_id)) || `商品 ${g.id}` })),
+        };
+        const ids = {
+            sellItemIds: options.sellItems.map(i => i.id),
+            canItemIds: options.canItems.map(i => i.id),
+            cubItemIds: options.cubItems.map(i => i.id),
+        };
+        policyOptionsCache = { config, shop, options, ids };
+        return policyOptionsCache;
+    });
+}
 module.exports.getPolicyOptions = () => {
-    const config = resourceObject('RanchConfig.json');
-    const shop = resourceObject('RanchShopConfig.json');
-    const names = resourceMap('RanchConfig.json', value => new Map(value.MCItemInfo.map(i => [String(i.id), i.name])));
-    const item = id => ({ id: String(id), name: names.get(String(id)) || `物品 ${id}` });
-    return {
-        sellItems: config.MCItemInfo.filter(i => [106, 107].includes(i.type) && /^1007:[1-9]\d*$/.test(String(i.sells)) && !i.sell_cond && !i.cond_sells).map(i => item(i.id)),
-        canItems: config.MCCanConfig.map(i => item(i.id)),
-        cubItems: config.MCAnimalConfig.filter(a => a.enable_flag === true).map(a => item(a.cub_item_id)),
-        buyGoods: shop.MCGoods.filter(g => [5, 6].includes(g.shop_id) && g.price_id === 1007).map(g => ({ id: String(g.id), name: names.get(String(g.item_id)) || `商品 ${g.id}` })),
-    };
+    const { options } = getCachedPolicyOptions();
+    // Public callers receive mutable copies; the internal rows and IDs never escape.
+    return Object.fromEntries(Object.entries(options).map(([key, rows]) => [key, rows.map(row => ({ ...row }))]));
 };

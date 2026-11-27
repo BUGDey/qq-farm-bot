@@ -258,6 +258,10 @@ let nextFarmRunAt = 0;
 let ranchAutomationRunning = false;
 let ranchAutomationEpoch = 0;
 let nextRanchHealthCheckAt = 0;
+let ranchRetryDelayMs = 0;
+let unifiedRetryAt = 0;
+let unifiedRetryDelayMs = 0;
+let unifiedScheduleEpoch = 0;
 let mugeAutomationRunning = false;
 let mugeAutomationEpoch = 0;
 const mugeSubmitted = new Set();
@@ -1239,6 +1243,7 @@ function randomIntervalMs(minMs, maxMs) {
 // ==================== 统一调度时间重置 ====================
 
 function resetUnifiedSchedule() {
+    unifiedScheduleEpoch += 1;
     const farmDelay = randomIntervalMs(
         CONFIG.farmCheckIntervalMin || CONFIG.farmCheckInterval || 3000,
         CONFIG.farmCheckIntervalMax || CONFIG.farmCheckInterval || 5000
@@ -1256,6 +1261,8 @@ function resetUnifiedSchedule() {
     nextFarmRunAt = now + farmDelay;
     nextHelpRunAt = now + helpDelay;
     nextStealRunAt = now + stealDelay;
+    unifiedRetryAt = 0;
+    unifiedRetryDelayMs = 0;
 }
 
 // ==================== 农场 Tick ====================
@@ -1323,6 +1330,7 @@ function stopRanchAutomationTimer() {
     ranchAutomationEpoch += 1;
     ranchAutomationRunning = false;
     nextRanchHealthCheckAt = 0;
+    ranchRetryDelayMs = 0;
 }
 
 function startRanchAutomationTimer() {
@@ -1331,7 +1339,6 @@ function startRanchAutomationTimer() {
     workerScheduler.setIntervalTask('ranch_automation', 1000, async () => {
         if (!loginReady || friendSyncPaused) return;
         await tickRanchAutomation();
-        syncStatus();
     }, { preventOverlap: true, scene: null });
 }
 
@@ -1353,13 +1360,21 @@ async function tickRanchAutomation() {
                 if (epoch !== ranchAutomationEpoch || !loginReady || friendSyncPaused) return;
                 await require('../services/ranch').getRanchService().tickAutomation();
             }, { lockTimeoutMs: 30000, taskTimeoutMs: 120000 });
+            if (epoch === ranchAutomationEpoch) {
+                ranchRetryDelayMs = 0;
+                nextRanchHealthCheckAt = 0;
+            }
         } finally {
             releaseTaskPermit(permit);
         }
     } catch (err) {
+        if (epoch !== ranchAutomationEpoch) return;
+        ranchRetryDelayMs = Math.min(30000, Math.max(1000, ranchRetryDelayMs * 2));
+        nextRanchHealthCheckAt = Date.now() + ranchRetryDelayMs;
         if (!isTransientNetworkError(err)) {
             log('牧场', `自动任务失败: ${err.message}`, {
                 module: 'ranch', event: '自动任务', result: 'error',
+                accountId: String(process.env.FARM_ACCOUNT_ID || ''), retryInMs: ranchRetryDelayMs,
             });
         }
     } finally {
@@ -1507,13 +1522,15 @@ async function runStealTick(autoConfig) {
 // ==================== 统一调度器 ====================
 
 async function runUnifiedTick() {
-    if (!unifiedSchedulerRunning || !loginReady || friendSyncPaused || unifiedTickRunning) return;
+    if (!unifiedSchedulerRunning || !loginReady || friendSyncPaused || unifiedTickRunning || Date.now() < unifiedRetryAt) return;
+    const scheduleEpoch = unifiedScheduleEpoch;
     unifiedTickRunning = true;
     try {
         const now = Date.now();
-        const shouldFarm = now >= nextFarmRunAt;
-        const shouldHelp = now >= nextHelpRunAt;
-        const shouldSteal = now >= nextStealRunAt;
+        const enabled = getAutomation() || {};
+        const shouldFarm = !!enabled.farm && now >= nextFarmRunAt;
+        const shouldHelp = !!(enabled.friend_help || enabled.friend_golden_bug) && now >= nextHelpRunAt;
+        const shouldSteal = !!enabled.friend_steal && now >= nextStealRunAt;
 
         if (!shouldFarm && !shouldHelp && !shouldSteal) return;
 
@@ -1531,14 +1548,26 @@ async function runUnifiedTick() {
             await withAutomationLock('scheduler.tick', async () => {
                 // 状态可能在等账号锁期间改变（例如批量好友任务开始让路）。
                 if (!unifiedSchedulerRunning || !loginReady || friendSyncPaused) return;
-                const autoConfig = getAutomation();
-                if (shouldFarm) await runFarmTick(autoConfig);
-                if (shouldHelp) await runHelpTick(autoConfig);
-                if (shouldSteal) await runStealTick(autoConfig);
+                const autoConfig = getAutomation() || {};
+                if (shouldFarm && autoConfig.farm) await runFarmTick(autoConfig);
+                if (shouldHelp && (autoConfig.friend_help || autoConfig.friend_golden_bug)) await runHelpTick(autoConfig);
+                if (shouldSteal && autoConfig.friend_steal) await runStealTick(autoConfig);
             }, { lockTimeoutMs: 30000, taskTimeoutMs: 120000 });
+            if (scheduleEpoch === unifiedScheduleEpoch) {
+                unifiedRetryAt = 0;
+                unifiedRetryDelayMs = 0;
+            }
         } finally {
             releaseTaskPermit(permit);
         }
+    } catch (err) {
+        // 等锁或执行失败后保留原业务期限，仅延后重试；未结束的任务继续持有账号锁。
+        // 重连或配置保存已重排时，旧等待不能改写新一轮的退避状态。
+        if (scheduleEpoch === unifiedScheduleEpoch) {
+            unifiedRetryDelayMs = Math.min(30000, Math.max(1000, unifiedRetryDelayMs * 2));
+            unifiedRetryAt = Date.now() + unifiedRetryDelayMs;
+        }
+        throw err;
     } finally {
         unifiedTickRunning = false;
     }
@@ -1561,12 +1590,15 @@ function scheduleUnifiedNextTick() {
     offlinePollDelayMs = resourcePolicy.offlinePollMinMs;
 
     const now = Date.now();
-    const nearest = Math.min(
-        Number(nextFarmRunAt) || now + 3000,
-        Number(nextHelpRunAt) || now + 30000,
-        Number(nextStealRunAt) || now + 25000
-    );
-    const waitMs = Math.max(100, nearest - now);
+    const enabled = getAutomation() || {};
+    const deadlines = [];
+    if (enabled.farm) deadlines.push(Number(nextFarmRunAt) || now + 3000);
+    if (enabled.friend_help || enabled.friend_golden_bug) deadlines.push(Number(nextHelpRunAt) || now + 30000);
+    if (enabled.friend_steal) deadlines.push(Number(nextStealRunAt) || now + 25000);
+    // 关闭的任务和暂停中的旧期限不再把下一轮固定压到 100ms。
+    // 保存开关会主动重排；暂停按秒检查，恢复后仍沿用原业务间隔。
+    const nearest = friendSyncPaused ? now + 1000 : deadlines.length ? Math.min(...deadlines) : now + 30000;
+    const waitMs = Math.max(100, Math.max(nearest, unifiedRetryAt) - now);
 
     workerScheduler.setTimeoutTask('unified_next_tick', waitMs, async () => {
         try { await runUnifiedTick(); } finally { scheduleUnifiedNextTick(); }
@@ -3078,7 +3110,10 @@ function syncStatus() {
     stats.levelProgress = levelProgress;
     stats.configRevision = appliedConfigRevision;
 
-    const stableStats = { ...stats };
+    const stableStats = { ...stats, status: { ...stats.status } };
+    // 时长、观察时间和倒计时由完整心跳刷新，不为逐秒变化重复发送整份业务状态。
+    delete stableStats.uptime;
+    delete stableStats.status.diamondCachedAt;
     delete stableStats.nextChecks;
     const hash = JSON.stringify(stableStats);
     const now2 = Date.now();

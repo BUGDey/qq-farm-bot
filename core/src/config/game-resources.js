@@ -33,8 +33,10 @@ function getActiveVersion() {
     return operationVersion.getStore() ?? readActiveVersion();
 }
 
-function withResourceVersion(action) {
-    return operationVersion.run(getActiveVersion(), action);
+function withResourceVersion(action, { fresh = false } = {}) {
+    // Timers outlive the operation that created them. A new tick must observe
+    // the current pointer, while nested reads keep their transaction snapshot.
+    return operationVersion.run(fresh ? readActiveVersion() : getActiveVersion(), action);
 }
 
 function readResourcePointer() {

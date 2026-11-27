@@ -1,4 +1,5 @@
 const { createModuleLogger } = require('./logger');
+const { withResourceVersion } = require('../config/game-resources');
 const schedulerLogger = createModuleLogger('scheduler');
 
 // 全局调度器注册表: namespace → { namespace, createdAt, timers: Map }
@@ -88,7 +89,7 @@ function createScheduler(namespace = 'default', { scene = null } = {}) {
   // Timer callbacks must not inherit an already finished scene lease from their creator.
   function invoke(key, callback, options = {}) {
     const session = require('./ranch-session').ranchSession;
-    return session.detached(() => {
+    return session.detached(() => withResourceVersion(() => {
       const target = Object.hasOwn(options, 'scene') ? options.scene : scene;
       const record = timers.get(key);
       if (target && record?.kind === 'timeout' && record.sceneEpoch !== session.getEpoch()) return;
@@ -96,7 +97,7 @@ function createScheduler(namespace = 'default', { scene = null } = {}) {
       if (target === 'farm') return session.inFarm(valid, { key: `timer:${ns}:${key}` });
       if (target === 'ranch') return session.inRanch(valid, { key: `timer:${ns}:${key}` });
       return callback();
-    });
+    }, { fresh: true }));
   }
 
   /** 清除单个任务 */
@@ -164,6 +165,7 @@ function createScheduler(namespace = 'default', { scene = null } = {}) {
         schedulerLogger.warn(`[${ns}] timeout 任务执行失败: ${key}；${err?.message || String(err)}`, {
           module: 'scheduler',
           scope: ns,
+          accountId: String(process.env.FARM_ACCOUNT_ID || ''),
           task: key,
           error: err && err.message ? err.message : String(err)
         });
@@ -221,6 +223,7 @@ function createScheduler(namespace = 'default', { scene = null } = {}) {
         schedulerLogger.warn(`[${ns}] interval 任务执行失败: ${key}；${err?.message || String(err)}`, {
           module: 'scheduler',
           scope: ns,
+          accountId: String(process.env.FARM_ACCOUNT_ID || ''),
           task: key,
           error: err && err.message ? err.message : String(err)
         });

@@ -11,10 +11,22 @@
 const { getDataFile } = require('../config/runtime-paths');
 const { readJsonFile, writeJsonFileAtomic } = require('./json-db');
 
-const CACHE_FILE = getDataFile('farm-diamond-cache.json');
+let cacheFile = getDataFile('farm-diamond-cache.json');
+// 余额变化立即落盘；不变时保留最新观察时间，至多每分钟刷新一次持久化心跳。
+const PERSIST_INTERVAL_MS = 60000;
+const observations = new Map();
 
-function readAll() {
-    const data = readJsonFile(CACHE_FILE, () => ({}));
+function currentCacheFile() {
+    const file = getDataFile('farm-diamond-cache.json');
+    if (file !== cacheFile) {
+        cacheFile = file;
+        observations.clear();
+    }
+    return file;
+}
+
+function readAll(file) {
+    const data = readJsonFile(file, () => ({}));
     return data && typeof data === 'object' && !Array.isArray(data) ? data : {};
 }
 
@@ -26,18 +38,42 @@ function cacheKey(accountId) {
 function saveFarmDiamond(accountId, diamond) {
     const value = Number(diamond);
     if (!Number.isFinite(value) || value < 0) return null;
+    const file = currentCacheFile();
     const key = cacheKey(accountId);
-    const all = readAll();
-    const entry = { diamond: value, updatedAt: Date.now() };
+    const now = Date.now();
+    const entry = { diamond: value, updatedAt: now };
+    const previous = observations.get(key);
+    if (previous && previous.entry.diamond === value
+        && now >= previous.persistedAt && now - previous.persistedAt < PERSIST_INTERVAL_MS) {
+        previous.entry = entry;
+        return { ...entry };
+    }
+    // 多账号 worker 共用文件：每次实际写入前读最新整表，不缓存整表覆盖其他账号。
+    const all = readAll(file);
     all[key] = entry;
-    writeJsonFileAtomic(CACHE_FILE, all);
-    return entry;
+    writeJsonFileAtomic(file, all);
+    // 写入成功后才推进持久化时间；失败后相同余额也会继续尝试写入。
+    observations.set(key, { entry, persistedAt: now });
+    return { ...entry };
 }
 
 function readFarmDiamond(accountId) {
-    const entry = readAll()[cacheKey(accountId)];
-    if (!entry || !Number.isFinite(Number(entry.diamond))) return null;
-    return { diamond: Number(entry.diamond), updatedAt: Number(entry.updatedAt) || 0 };
+    const file = currentCacheFile();
+    const key = cacheKey(accountId);
+    const stored = readAll(file)[key];
+    const persisted = stored && Number.isFinite(Number(stored.diamond))
+        ? { diamond: Number(stored.diamond), updatedAt: Number(stored.updatedAt) || 0 }
+        : null;
+    const observed = observations.get(key);
+    if (observed && (!persisted || observed.entry.updatedAt > persisted.updatedAt)) {
+        return { ...observed.entry };
+    }
+    if (persisted) observations.set(key, { entry: persisted, persistedAt: persisted.updatedAt });
+    return persisted ? { ...persisted } : null;
 }
 
-module.exports = { CACHE_FILE, saveFarmDiamond, readFarmDiamond };
+module.exports = {
+    get CACHE_FILE() { return currentCacheFile(); },
+    saveFarmDiamond,
+    readFarmDiamond
+};
