@@ -259,7 +259,6 @@ const localCaptureConfig = defineModel<CaptureConfig>('localCaptureConfig', { re
             variant="secondary"
             size="sm"
             :loading="captureConfigTesting"
-            :disabled="localCaptureConfig.embedded && localCaptureConfig.running === false"
             @click="$emit('testCapture')"
           >
             <span class="i-carbon-connection-signal" />

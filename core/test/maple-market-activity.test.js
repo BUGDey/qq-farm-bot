@@ -313,6 +313,10 @@ test('trade returns quote, balance and exchange details with existing guards', a
     assert.equal(snapshot.priceRateBp, 10000);
     assert.equal(snapshot.quote.priceRateBp, 10000);
     assert.equal(snapshot.quote.unitPrice, 100);
+    // 客户端兑换页会展示商品说明与奖励物品说明，缺失时该区域为空。
+    assert.equal(snapshot.offers.length, 1);
+    assert.ok(String(snapshot.offers[0].description || '').trim().length > 0);
+    assert.ok(String(snapshot.offers[0].items[0].description || '').trim().length > 0);
 
     await assert.rejects(operate('sell', { gid: 300, count: 1, expectedUnitPrice: 100 }), /没有此好友/);
     await assert.rejects(operate('sell', { gid: 200, count: 1, expectedUnitPrice: 81 }), /收购价/);

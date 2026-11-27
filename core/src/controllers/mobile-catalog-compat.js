@@ -17,7 +17,8 @@ function positive(value, label) { const n = Number(value); if (!Number.isSafeInt
 function item(value = {}) {
   const id = number(value.id ?? value.itemId ?? value.item_id);
   const meta = getItemById(id) || {};
-  return { id, count: number(value.count ?? value.itemCount ?? value.item_count), name: value.name || value.itemName || meta.name || `物品${id}`, image: value.image || value.itemImage || getItemImageById(id) || '', rarity: number(value.rarity ?? meta.rarity) };
+  const description = String(value.description || meta.desc || meta.effectDesc || '').trim();
+  return { id, count: number(value.count ?? value.itemCount ?? value.item_count), name: value.name || value.itemName || meta.name || `物品${id}`, image: value.image || value.itemImage || getItemImageById(id) || '', rarity: number(value.rarity ?? meta.rarity), ...(description ? { description } : {}) };
 }
 function petSnapshot(raw) {
   if (!raw || !Array.isArray(raw.dogs)) fail('宠物数据未下发', 502);

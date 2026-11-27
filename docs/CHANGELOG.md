@@ -51,10 +51,19 @@ flowchart TB
     CJ --> CK[2026-11-26 · 本地待发布<br/>夜间资料补读与账号停止修复]
     CK --> CL[2026-11-26 · v2.19.1<br/>内存诊断与采样导出]
     CL --> CM[2026-11-27 · v2.19.2<br/>安卓兼容与资源更新]
-    class A,B,C,D,E,F,G,H,I,J,K,L,M,N,O,P,Q,R,S,T,U,V,W,X,Y,Z,AA,AB,AC,AD,AE,AF,AG,AH,AI,AJ,AK,AL,AM,AN,AO,AP,AQ,AR,AS,AT,AU,AV,AW,AX,AY,AZ,BC,BE,BG,BH,BI,BK,BL,BM,BN,BO,BP,BQ,BR,BS,BT,BU,BV,BW,BX,BY,BZ,CA,CB,CC,CD,CE,CF,CG,CH,CI,CJ,CK,CL,CM seed;
+    CM --> CN[2026-11-27 · v2.19.3<br/>App 扫码登录与服务修复]
+    class A,B,C,D,E,F,G,H,I,J,K,L,M,N,O,P,Q,R,S,T,U,V,W,X,Y,Z,AA,AB,AC,AD,AE,AF,AG,AH,AI,AJ,AK,AL,AM,AN,AO,AP,AQ,AR,AS,AT,AU,AV,AW,AX,AY,AZ,BC,BE,BG,BH,BI,BK,BL,BM,BN,BO,BP,BQ,BR,BS,BT,BU,BV,BW,BX,BY,BZ,CA,CB,CC,CD,CE,CF,CG,CH,CI,CJ,CK,CL,CM,CN seed;
 ```
 
 ## 详细记录
+
+### 2026-11-27 · v2.19.3 · App 扫码登录与服务修复
+
+- 新增手机端扫码登录接口：QQ 扫码复用 NapCat 扫码插件，微信扫码复用应用宝协议，按 App 约定提供任务创建、状态轮询、取码、取消与二维码图片；状态映射与真实任务一致，未就绪时返回具体原因而不是笼统失败。
+- 手机端保存微信账号时按登录任务补齐扫码会话与 wxid，写入登录凭证，账号掉线后可继续自动续期与重登；网页面板原有扫码流程不受影响。
+- 手机端兑换商店显示商品与奖励说明文字，说明取自物品配置，缺失时不显示占位文字。
+- 修复抓包服务在重启后没有自动运行、后台显示「已关闭」且「测试连接」按钮不可点的问题：管理面板启动时按已保存配置拉起嵌入抓包，测试连接前再自愈一次；按钮不再因运行状态未知而禁用。
+- 启动器「3) Docker 自动网关模式」在会话宿主与后端容器均在线时改为在线更新前后端，保留游戏会话与账号连接；环境未运行仍按首次启动处理，宿主升级命令保持不变。
 
 ### 2026-11-27 · v2.19.2 · 安卓兼容与资源更新
 

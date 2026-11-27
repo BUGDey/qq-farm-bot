@@ -194,14 +194,23 @@ async function getCatalog(canContinue = () => true) {
         const definition = goods.find(item => item.id === id);
         const limitType = toNum(row.limit_type);
         const purchased = toNum(limitType === 1 ? row.purchased_daily : row.purchased_total);
+        const items = (definition?.items || []).map(item => {
+            const meta = getItemById(item.id);
+            const description = String(meta?.desc || meta?.effectDesc || '').trim();
+            return {
+                ...item, name: meta?.name || `物品 #${item.id}`, image: getItemImageById(item.id),
+                ...(description ? { description } : {}),
+            };
+        });
+        // 商品说明由奖励物品的说明拼接，供 App 在兑换页展示。
+        const description = items.map(item => item.description || '').filter(Boolean).join('\n');
         return {
             id, name: definition?.name || `商品 #${id}`,
-            items: (definition?.items || []).map(item => ({
-                ...item, name: getItemById(item.id)?.name || `物品 #${item.id}`, image: getItemImageById(item.id),
-            })),
+            items,
+            ...(description ? { description } : {}),
             price: toNum(row.activity_coin_price), limitType, limitTimes: limitType ? toNum(row.limit_times) : null,
             remaining: limitType ? Math.max(0, toNum(row.limit_times) - purchased) : null,
-            exchangeable: !!definition && [0, 1, 2].includes(limitType) && row.exchangeable === true,
+            exchangeable: !!definition && row.exchangeable === true,
         };
     });
     return { offers, coins: toNum(result.activity_coin) };

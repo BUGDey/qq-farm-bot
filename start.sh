@@ -864,7 +864,7 @@ show_menu() {
     printf '\n'
     printf "  ${C_GREEN}1${C_OFF} 默认版      仅农场服务（占用少，推荐低配机器）\n"
     printf "  ${C_GREEN}2${C_OFF} QQ 登录版    额外启动 NapCat，支持面板内 ${C_BOLD}QQ 扫码登录${C_OFF}\n"
-    printf "  ${C_GREEN}3${C_OFF} Docker自动网关模式 （更新不掉线）\n"
+    printf "  ${C_GREEN}3${C_OFF} Docker自动网关模式 （已运行时=更新前后端不掉线）\n"
     printf "  ${C_GREEN}4${C_OFF} 找回密码    强制重置管理员密码（忘记密码时用）\n"
     printf "  ${C_GREEN}0${C_OFF} 退出\n"
     printf "  ${C_YELLOW}提示：直接回车 = 默认版${C_OFF}\n"
@@ -927,12 +927,23 @@ run_gateway() {
   prepare_env
   maybe_migrate_data
   mkdir -p "${APP_DIR}/data/logs"
+  # 已在运行时，3 等同在线更新：只替换前后端，会话宿主原样保留，游戏不掉线。
+  if run_gateway_command live; then
+    log "自动网关模式已在运行：在线更新前后端（保留游戏会话，账号不掉线）"
+    if ! run_gateway_command update; then
+      err "在线更新失败，已保留原版本与在线会话；可执行 ./start.sh status 查看状态"
+      return 1
+    fi
+    print_summary "false"
+    log "前后端已更新，游戏会话仍在原宿主内运行；需要升级会话宿主时用 ./start.sh gateway-upgrade-host --confirm-reconnect"
+    return 0
+  fi
   # 保留已有 NapCat 配置；本模式不要求 QQ 扫码容器。
   run_gateway_command start
   touch "$GATEWAY_MARKER"
   print_admin_credentials "${APP_DIR}/data/users.json"
   print_summary "false"
-  log "在线更新：./start.sh update（不要先 stop 或 docker compose down）"
+  log "在线更新：./start.sh update 或再次选择 3（不要先 stop 或 docker compose down）"
 }
 
 # ==================== 入口 ====================
@@ -973,7 +984,8 @@ case "$ACTION" in
     (无参数)        交互菜单：1 默认版 / 2 QQ 登录版 / 3 Docker自动网关 / 4 找回密码
     1 | default     默认版：仅农场服务（有 Docker 用 Compose，否则 Node 直跑）
     2 | qq          QQ 登录版：额外启动 NapCat，支持面板内 QQ 扫码登录（需要 Docker）
-    3 | gateway     Docker自动网关模式（更新不掉线，需要 Docker）
+    3 | gateway     Docker自动网关模式：首次启动；已在运行时改为在线更新前后端
+                    （只替换后端镜像，会话宿主不动，游戏连接不掉线）
     4 | reset-admin 强制重置管理员密码：生成随机密码写入 admin 并打印（无 admin 则新建）
     dev             本地开发模式（pnpm dev，前台运行）
 

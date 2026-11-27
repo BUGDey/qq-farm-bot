@@ -60,7 +60,7 @@ test('maple sell returns actual receipt plus authoritative post-sale balance', a
 test('maple seed claim retains checked real reward count', async () => { const f = fixture({ operateSweetPotato: async () => ({ changed: true, count: 3 }) }); const res = await f.invoke('post', '/api/activities/maple-market/claim-seed'); assert.equal(res.body.data.data.seed.id, 20307); assert.equal(res.body.data.data.seed.count, 3); });
 test('provider errors do not become success', async () => { const f = fixture({ getPetOverview: async () => { throw new Error('fixture failure'); } }); const res = await f.invoke('get', '/api/pets'); assert.equal(res.body.ok, false); assert.equal(res.body.error, 'fixture failure'); });
 test('maple snapshot flattens contract fields and keeps quote/goods truthfulness', async () => {
-  const f = fixture({ getSweetPotatoActivity: async () => ({ active: true, phase: 'active', startTime: 1795572000000, endTime: 1796831999000, serverTime: 1795600000000, seedClaimed: false, canClaimSeed: true, shared: false, canShare: true, commission: 5, commissionCount: 2, purchaseLogUnread: true, coins: 40, rules: ['每日可售'], offers: [{ id: 1, name: 'goods', items: [{ id: 90004, count: 2 }], price: 30, limitType: 1, limitTimes: 3, remaining: 2, exchangeable: true }, { id: 2, name: 'sold', items: [], price: 10, limitType: 1, limitTimes: 1, remaining: 0, exchangeable: true }], quote: { gid: 9, basePrice: 100, boost: 10, unitPrice: 110, priceRateBp: 250, complete: true, tier: '高价', ownerName: 'owner', remaining: 4, canSell: true }, seeds: 3, honey: 8, sellableHoney: 6 }) });
+  const f = fixture({ getSweetPotatoActivity: async () => ({ active: true, phase: 'active', startTime: 1795572000000, endTime: 1796831999000, serverTime: 1795600000000, seedClaimed: false, canClaimSeed: true, shared: false, canShare: true, commission: 5, commissionCount: 2, purchaseLogUnread: true, coins: 40, rules: ['每日可售'], offers: [{ id: 1, name: 'goods', description: '兑换说明', items: [{ id: 90004, count: 2 }, { id: 204013, count: 1 }], price: 30, limitType: 1, limitTimes: 3, remaining: 2, exchangeable: true }, { id: 2, name: 'sold', items: [], price: 10, limitType: 1, limitTimes: 1, remaining: 0, exchangeable: true }], quote: { gid: 9, basePrice: 100, boost: 10, unitPrice: 110, priceRateBp: 250, complete: true, tier: '高价', ownerName: 'owner', remaining: 4, canSell: true }, seeds: 3, honey: 8, sellableHoney: 6 }) });
   const data = (await f.invoke('get', '/api/activities/maple-market')).body.data;
   assert.equal(data.activityId, '2026111707');
   assert.equal(data.phase, 'active');
@@ -75,6 +75,9 @@ test('maple snapshot flattens contract fields and keeps quote/goods truthfulness
   assert.equal(data.goods[0].exchangeable, true);
   assert.equal(data.goods[0].items[0].id, 90004);
   assert.equal(data.goods[0].items[0].name.length > 0, true);
+  // App 兑换页展示商品说明与奖励物品说明，接口需原样下发。
+  assert.equal(data.goods[0].description, '兑换说明');
+  assert.equal(String(data.goods[0].items[1].description || '').length > 0, true);
   assert.equal(data.goods[1].exchangeable, false);
   assert.equal(data.startTime, 1795572000000);
   assert.equal(data.endTime, 1796831999000);

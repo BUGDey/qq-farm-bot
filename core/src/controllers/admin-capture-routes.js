@@ -537,6 +537,15 @@ function registerAdminCaptureRoutes({
 
   app.post("/api/admin/capture-config/test", requireAdminRole, async (req, res) => {
     try {
+      // 嵌入式服务未运行时按需拉起：面板里的「测试连接」不应该因为重启
+      // 之后抓包核心为空而永远失败。
+      const saved = store.getCaptureConfig();
+      if (saved.enabled === true && saved.embedded !== false && !isEmbeddedMode() && typeof ensureEmbeddedCaptureService === "function") {
+        const started = ensureEmbeddedCaptureService();
+        if (started && started.ready && typeof started.ready.then === "function") {
+          await started.ready.catch(() => {});
+        }
+      }
       const config = resolveCaptureConfig(store, req.body || {});
       const health = await captureRequest(config, "/api/health");
       res.json({

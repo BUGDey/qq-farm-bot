@@ -249,6 +249,26 @@ function registerAdminAccountRoutes({
       const isUpdate = !!body.id;
       const isSuperAdmin = isSuperAdminUser(currentUser);
 
+      // App 扫码登录保存账号时只带 wxLoginTaskId（没有 wxSessionId/wxid）：
+      // 补齐扫码会话与 wxid，下面既有的凭证写入与消费逻辑即可复用，保证自动续期可用。
+      if (body.wxLoginTaskId && currentUser) {
+        const { pendingWxBinding } = require("./mobile-login-compat");
+        const binding = pendingWxBinding(body.wxLoginTaskId, currentUser.username);
+        if (!binding) {
+          return res.status(400).json({ ok: false, error: "微信扫码会话无效或已过期，请重新扫码" });
+        }
+        if ((body.wxSessionId && body.wxSessionId !== binding.sessionId)
+          || (body.wxid && body.wxid !== binding.openid)
+          || (body.platform && body.platform !== "wx")) {
+          return res.status(400).json({ ok: false, error: "微信扫码任务与账号参数不一致" });
+        }
+        body.wxSessionId = binding.sessionId;
+        body.wxid = binding.openid;
+        body.platform = "wx";
+        body.loginType = "wx_qr";
+      }
+      delete body.wxLoginTaskId;
+
       // 更新已有账号需要归属校验：仅超级管理员可绕过
       if (isUpdate && currentUser && !isSuperAdmin) {
         if (!canAccessAccount(req, resolveAccountReference(body.id))) {

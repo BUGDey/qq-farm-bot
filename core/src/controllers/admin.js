@@ -68,6 +68,7 @@ const { registerAdminProxyRoutes } = require("./admin-proxy-routes");
 const { registerAdminPublicInfoRoutes } = require("./admin-public-info-routes");
 const { registerAdminQrLoginRoutes } = require("./admin-qr-login-routes");
 const { registerAdminNapcatLoginRoutes } = require("./admin-napcat-login-routes");
+const { registerMobileLoginCompatRoutes } = require("./mobile-login-compat");
 const { createAdminRouteHelpers } = require("./admin-route-helpers");
 const { registerAdminSettingsRoutes } = require("./admin-settings-routes");
 const { registerAdminMailerRoutes } = require("./admin-mailer-routes");
@@ -724,7 +725,6 @@ function startAdminServer(dataProvider) {
     getRuntimeConfig,
     updateRuntimeConfig,
   });
-  adminLogger.info("抓包服务默认关闭，未随管理面板启动运行");
   registerAdminCaptureRoutes({
     app,
     store,
@@ -739,6 +739,12 @@ function startAdminServer(dataProvider) {
     stopEmbeddedCaptureService,
     updateRuntimeConfig,
   });
+  // 抓包服务随管理面板一起启动：配置为启用 + 嵌入模式时直接拉起。
+  // 否则重启后嵌入式抓包核心为空，面板会一直显示「已关闭」并禁用测试连接，
+  // 直到用户重新保存一次抓包配置才能恢复。
+  if (!startEmbeddedCaptureService()) {
+    adminLogger.info("抓包服务默认关闭，未随管理面板启动运行");
+  }
   registerAdminCurrentUserRoutes({
     app,
     requireAdminToken,
@@ -774,6 +780,8 @@ function startAdminServer(dataProvider) {
   });
   registerAdminQrLoginRoutes({ app });
   registerAdminNapcatLoginRoutes({ app });
+  // App（farm-mobile）扫码登录任务：snake_case 任务协议 + /qr 出图，与网页面板路由并存
+  registerMobileLoginCompatRoutes({ app, requireAdminToken });
   registerAdminProxyRoutes({ app, logger: adminLogger });
   registerAdminYYBRoutes({ app, store });
 
