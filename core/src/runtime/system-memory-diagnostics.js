@@ -1,4 +1,5 @@
 const fs = require('node:fs/promises');
+const os = require('node:os');
 const path = require('node:path').posix;
 
 const MAX_READ_BYTES = 32 * 1024;
@@ -32,7 +33,7 @@ function parseFields(text, fields) {
     const result = {};
     for (const line of text.split('\n')) {
         const match = /^([A-Za-z_()]+):\s+(\d+)(?:\s+(kB))?\s*$/.exec(line);
-        if (!match || !fields[match[1]]) continue;
+        if (!match || !Object.hasOwn(fields, match[1])) continue;
         const [key, unit] = fields[match[1]];
         if ((unit === 'bytes') !== (match[3] === 'kB')) continue;
         const value = integer(match[2]);
@@ -52,6 +53,81 @@ function parsePressure(text) {
         result[match[1]] = { avg10: averages[0], avg60: averages[1], avg300: averages[2], totalMicroseconds: integer(match[5]) };
     }
     return result;
+}
+
+const PROCESS_IO_FIELDS = {
+    rchar: 'readCharacterBytes', wchar: 'writeCharacterBytes',
+    syscr: 'readSyscalls', syscw: 'writeSyscalls',
+    read_bytes: 'readBytes', write_bytes: 'writeBytes', cancelled_write_bytes: 'cancelledWriteBytes',
+};
+const CPU_STAT_FIELDS = {
+    usage_usec: 'usageMicroseconds', user_usec: 'userMicroseconds', system_usec: 'systemMicroseconds',
+    nr_periods: 'periods', nr_throttled: 'throttledPeriods', throttled_usec: 'throttledMicroseconds',
+};
+const IO_STAT_FIELDS = { rbytes: 'readBytes', wbytes: 'writeBytes', rios: 'readOperations', wios: 'writeOperations' };
+
+function parseCounters(text, fields) {
+    const result = {}; const seen = new Set();
+    for (const line of text.split('\n')) {
+        const match = /^([a-z_]+):?(?:\s+(.*))?$/.exec(line);
+        if (!match || !Object.hasOwn(fields, match[1])) continue;
+        const value = integer(match[2]?.trim());
+        if (seen.has(match[1]) || value === null) delete result[fields[match[1]]];
+        else result[fields[match[1]]] = value;
+        seen.add(match[1]);
+    }
+    return result;
+}
+
+function parseLoadAverage(text) {
+    // The last PID is accepted as syntax only; never parse or retain it.
+    const match = /^(\d+(?:\.\d+)?)\s+(\d+(?:\.\d+)?)\s+(\d+(?:\.\d+)?)\s+(\d+)\/(\d+)\s+\d+$/.exec(text.trim());
+    if (!match) return {};
+    const averages = match.slice(1, 4).map(Number);
+    const runningTasks = integer(match[4]); const totalTasks = integer(match[5]);
+    if (averages.some(value => !Number.isFinite(value) || value > Number.MAX_SAFE_INTEGER)
+        || runningTasks === null || totalTasks === null || !totalTasks || runningTasks > totalTasks) return {};
+    return { oneMinute: averages[0], fiveMinutes: averages[1], fifteenMinutes: averages[2], runningTasks, totalTasks };
+}
+
+function parseCpuMax(text) {
+    const fields = text.trim().split(/\s+/);
+    if (fields.length !== 2) return {};
+    const unlimited = fields[0] === 'max';
+    const quotaMicroseconds = unlimited ? null : integer(fields[0]);
+    const periodMicroseconds = integer(fields[1]);
+    if (!periodMicroseconds || (!unlimited && !quotaMicroseconds)) return {};
+    return { quotaMicroseconds, periodMicroseconds, unlimited,
+        // This is the local quota/period ratio, independent of affinity/ancestor limits.
+        effectiveCpus: unlimited ? null : quotaMicroseconds / periodMicroseconds };
+}
+
+function parseIoStat(text) {
+    const totals = Object.fromEntries(Object.keys(IO_STAT_FIELDS).map(key => [key, 0]));
+    const complete = new Set(Object.keys(IO_STAT_FIELDS));
+    const devices = new Set();
+    for (const line of text.split('\n')) {
+        if (!line.trim()) continue;
+        const [device, ...tokens] = line.trim().split(/\s+/);
+        if (!/^\d+:\d+$/.test(device) || devices.has(device)) return {};
+        devices.add(device);
+        const values = {}; const seen = new Set();
+        for (const token of tokens) {
+            const [key, raw, ...extra] = token.split('=');
+            if (!Object.hasOwn(IO_STAT_FIELDS, key)) continue;
+            const value = extra.length ? null : integer(raw);
+            if (seen.has(key) || value === null) complete.delete(key);
+            else values[key] = value;
+            seen.add(key);
+        }
+        for (const key of Object.keys(IO_STAT_FIELDS)) {
+            if (!Object.hasOwn(values, key) || !Number.isSafeInteger(totals[key] + values[key])) complete.delete(key);
+            else totals[key] += values[key];
+        }
+    }
+    if (!devices.size) return {};
+    // Omit an incomplete/overflowing aggregate instead of reporting a subset or zero.
+    return Object.fromEntries([...complete].map(key => [IO_STAT_FIELDS[key], totals[key]]));
 }
 
 function unescapeMount(value) {
@@ -78,7 +154,7 @@ function resolveCgroup(text, mountinfo) {
     return { supported: false, version: 2, reason: 'cgroup_v2_mount_unavailable' };
 }
 
-async function collectSystemMemoryDiagnostics({ platform = process.platform, reader = readBounded } = {}) {
+async function collectSystemMemoryDiagnostics({ platform = process.platform, reader = readBounded, osRef = os } = {}) {
     if (platform !== 'linux') return { platform, supported: false, partial: false, reason: 'unsupported_platform' };
     const unavailable = [];
     async function read(filePath, label) {
@@ -103,16 +179,24 @@ async function collectSystemMemoryDiagnostics({ platform = process.platform, rea
         }));
         return results;
     }
-    function parsed(text, label, parser) {
+    function parsed(text, label, parser, required = []) {
         if (text === null) return {};
         const data = parser(text);
-        if (!Object.keys(data).length) unavailable.push(label);
+        if (!Object.keys(data).length || required.some(key => !Object.hasOwn(data, key))) unavailable.push(label);
         return data;
     }
-    const [status, rollup, meminfo, pressure, membership, mounts] = await batch([
+    let availableParallelism = null;
+    try {
+        const value = typeof osRef?.availableParallelism === 'function' ? osRef.availableParallelism() : null;
+        if (typeof value === 'number' && Number.isSafeInteger(value) && value > 0) availableParallelism = value;
+    } catch { /* Keep failures numeric-only and report a fixed label below. */ }
+    if (availableParallelism === null) unavailable.push('cpu_parallelism');
+    const [status, rollup, meminfo, pressure, membership, mounts, loadavg, processIo, cpuPressure, ioPressure] = await batch([
         ['/proc/self/status', 'process_status'], ['/proc/self/smaps_rollup', 'smaps_rollup'],
         ['/proc/meminfo', 'meminfo'], ['/proc/pressure/memory', 'memory_pressure'],
         ['/proc/self/cgroup', 'cgroup_membership'], ['/proc/self/mountinfo', 'cgroup_mounts'],
+        ['/proc/loadavg', 'load_average'], ['/proc/self/io', 'process_io'],
+        ['/proc/pressure/cpu', 'cpu_pressure'], ['/proc/pressure/io', 'io_pressure'],
     ]);
     const processMemory = parsed(status, 'process_status', text => parseFields(text, {
         VmRSS: ['rssBytes', 'bytes'], RssAnon: ['anonymousRssBytes', 'bytes'],
@@ -131,15 +215,29 @@ async function collectSystemMemoryDiagnostics({ platform = process.platform, rea
         MemFree: ['freeBytes', 'bytes'], SwapTotal: ['swapTotalBytes', 'bytes'], SwapFree: ['swapFreeBytes', 'bytes'],
     }));
     const memoryPressure = parsed(pressure, 'memory_pressure', parsePressure);
+    const cpu = {
+        availableParallelism,
+        loadAverage: parsed(loadavg, 'load_average', parseLoadAverage),
+        pressure: parsed(cpuPressure, 'cpu_pressure', parsePressure, ['some']),
+    };
+    const io = {
+        process: parsed(processIo, 'process_io', text => parseCounters(text, PROCESS_IO_FIELDS), Object.values(PROCESS_IO_FIELDS)),
+        pressure: parsed(ioPressure, 'io_pressure', parsePressure, ['some', 'full']),
+    };
     const resolved = membership !== null && mounts !== null ? resolveCgroup(membership, mounts)
         : { supported: false, reason: 'cgroup_unavailable' };
     const { directory, ...cgroup } = resolved;
     if (resolved.supported) {
-        const [current, max, events, groupPressure, stat, swapCurrent, swapMax] = await batch([
+        const [current, max, events, groupPressure, stat, swapCurrent, swapMax,
+            cpuMax, cpuStat, groupCpuPressure, groupIoPressure, pidsCurrent, pidsMax, ioStat] = await batch([
             [path.join(directory, 'memory.current'), 'cgroup_current'], [path.join(directory, 'memory.max'), 'cgroup_max'],
             [path.join(directory, 'memory.events'), 'cgroup_events'], [path.join(directory, 'memory.pressure'), 'cgroup_pressure'],
             [path.join(directory, 'memory.stat'), 'cgroup_stat'],
             [path.join(directory, 'memory.swap.current'), 'cgroup_swap_current'], [path.join(directory, 'memory.swap.max'), 'cgroup_swap_max'],
+            [path.join(directory, 'cpu.max'), 'cgroup_cpu_max'], [path.join(directory, 'cpu.stat'), 'cgroup_cpu_stat'],
+            [path.join(directory, 'cpu.pressure'), 'cgroup_cpu_pressure'], [path.join(directory, 'io.pressure'), 'cgroup_io_pressure'],
+            [path.join(directory, 'pids.current'), 'cgroup_pids_current'], [path.join(directory, 'pids.max'), 'cgroup_pids_max'],
+            [path.join(directory, 'io.stat'), 'cgroup_io_stat'],
         ]);
         cgroup.currentBytes = current === null ? null : integer(current.trim());
         cgroup.unlimited = max !== null && max.trim() === 'max';
@@ -171,9 +269,29 @@ async function collectSystemMemoryDiagnostics({ platform = process.platform, rea
         };
         if (swapCurrent !== null && cgroup.swap.currentBytes === null) unavailable.push('cgroup_swap_current');
         if (swapMax !== null && !cgroup.swap.unlimited && cgroup.swap.maxBytes === null) unavailable.push('cgroup_swap_max');
+        const quota = parsed(cpuMax, 'cgroup_cpu_max', parseCpuMax);
+        cgroup.cpu = {
+            quotaMicroseconds: quota.quotaMicroseconds ?? null,
+            periodMicroseconds: quota.periodMicroseconds ?? null,
+            effectiveCpus: quota.effectiveCpus ?? null,
+            unlimited: quota.unlimited === true,
+            stat: parsed(cpuStat, 'cgroup_cpu_stat', text => parseCounters(text, CPU_STAT_FIELDS), Object.values(CPU_STAT_FIELDS)),
+            pressure: parsed(groupCpuPressure, 'cgroup_cpu_pressure', parsePressure, ['some', 'full']),
+        };
+        cgroup.io = {
+            stat: parsed(ioStat, 'cgroup_io_stat', parseIoStat, Object.values(IO_STAT_FIELDS)),
+            pressure: parsed(groupIoPressure, 'cgroup_io_pressure', parsePressure, ['some', 'full']),
+        };
+        cgroup.pids = {
+            current: pidsCurrent === null ? null : integer(pidsCurrent.trim()),
+            max: pidsMax === null || pidsMax.trim() === 'max' ? null : integer(pidsMax.trim()),
+            unlimited: pidsMax !== null && pidsMax.trim() === 'max',
+        };
+        if (pidsCurrent !== null && cgroup.pids.current === null) unavailable.push('cgroup_pids_current');
+        if (pidsMax !== null && !cgroup.pids.unlimited && cgroup.pids.max === null) unavailable.push('cgroup_pids_max');
     }
     return { platform, supported: true, partial: unavailable.length > 0 || !cgroup.supported,
-        process: processMemory, smapsRollup, memory, pressure: memoryPressure, cgroup,
+        process: processMemory, smapsRollup, memory, pressure: memoryPressure, cgroup, cpu, io,
         unavailable: [...new Set(unavailable)].sort() };
 }
 

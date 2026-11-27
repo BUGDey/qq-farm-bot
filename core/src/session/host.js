@@ -8,7 +8,8 @@ const process = require('node:process');
 const { Worker } = require('node:worker_threads');
 const { getContract } = require('./contract');
 const { getRuntimePaths } = require('./runtime-paths');
-const { wireError } = require('./ipc');
+const { wireError, sanitizeThreadMetrics, sanitizeDiagnosticIdentity, sanitizeNetworkDiagnostics, diagnosticCompatibility, diagnosticError } = require('./ipc');
+const { getDiagnosticIdentity } = require('../runtime/diagnostic-identity');
 const { readThreadMemory } = require('../runtime/memory-diagnostics');
 
 const {
@@ -52,7 +53,7 @@ function gcSummary(value) {
     return result;
 }
 function isolateMemory(value = {}) {
-    const result = numericFields(value, memoryFields);
+    const result = { ...numericFields(value, memoryFields), ...sanitizeThreadMetrics(value) };
     for (const key of ['pid', 'threadId', 'processUptimeSeconds', 'threadUptimeSeconds', 'processStartedAt', 'diagnosticsStartedAt']) {
         if (Number.isFinite(value[key]) && value[key] >= 0) result[key] = count(value[key]);
     }
@@ -250,6 +251,10 @@ class GatewaySession {
     }
 }
 
+function readDiagnosticIdentity() {
+    try { return getDiagnosticIdentity(); } catch { return null; }
+}
+
 function hostInfo() {
     return {
         ready: true,
@@ -258,6 +263,9 @@ function hostInfo() {
         ipcVersion: SESSION_IPC_VERSION,
         pid: process.pid,
         sessionCount: sessions.size,
+        diagnosticSchemaVersions: [1, 2, 3],
+        diagnosticCapabilities: ['memory', 'enhancedMemory', 'threadCpu', 'eventLoop', 'eventLoopDelay', 'identity', 'network'],
+        diagnosticIdentity: readDiagnosticIdentity(),
     };
 }
 
@@ -265,57 +273,109 @@ function memoryDiagnostics() {
     // Coalesce callers so repeated control requests cannot flood worker queues.
     if (memorySample) return memorySample;
     memorySample = (async () => {
-        const sampledAt = Date.now();
-        const usage = readThreadMemory({ includeRss: true }); // RSS is process-wide: report it only here.
-        const main = { ...isolateMemory(usage), pid: process.pid, rss: count(usage.rss) };
+        const sampleStartedAt = Date.now();
         const entries = [...sessions.values()];
         const result = {
-            schemaVersion: 2, sampledAt, partial: !hasEnhancedMetrics(main),
-            main,
+            schemaVersion: 3, sampledAt: sampleStartedAt, sampleStartedAt, hostInstanceId,
+            role: 'host', diagnosticIdentity: readDiagnosticIdentity(), partial: false, componentErrors: [], main: null,
             counts: {
                 sessions: entries.length, peers: peers.size,
                 pending: entries.reduce((sum, session) => sum + session.pending.size, 0),
                 jobs: [...peers].reduce((sum, peer) => sum + peer.jobs.size, 0),
             },
-            sessions: new Array(entries.length),
+            sessions: Array.from({ length: entries.length }),
         };
+        if (!result.diagnosticIdentity) {
+            result.partial = true;
+            result.componentErrors.push({ component: 'identity', code: 'LOCAL_COLLECTION_UNAVAILABLE' });
+        }
+        try {
+            const usage = readThreadMemory({ includeRss: true }); // RSS is process-wide: only the host main owns it.
+            result.main = { ...isolateMemory(usage), pid: process.pid, rss: count(usage.rss) };
+            if (!hasEnhancedMetrics(result.main)) {
+                result.partial = true;
+                result.componentErrors.push({ component: 'main', code: 'ENHANCED_METRICS_UNAVAILABLE' });
+            }
+        } catch {
+            result.partial = true;
+            result.componentErrors.push({ component: 'main', code: 'LOCAL_COLLECTION_UNAVAILABLE' });
+        }
         let cursor = 0;
-        const deadline = sampledAt + MEMORY_TIMEOUT_MS;
+        const deadline = sampleStartedAt + MEMORY_TIMEOUT_MS;
         const sample = async () => {
             while (cursor < entries.length) {
                 const index = cursor++;
                 const session = entries[index];
-                const row = { sessionId: session.sessionId, accountId: session.accountId,
-                    threadId: session.worker.threadId, pending: session.pending.size, partial: false };
+                const requestStartedAt = Date.now();
+                const sampledWorker = session.worker;
+                const row = { sessionId: session.sessionId, accountId: session.accountId, role: 'gateway',
+                    threadId: sampledWorker.threadId, generation: session.sessionId, pending: session.pending.size,
+                    sampleStartedAt: requestStartedAt, partial: false, componentErrors: [] };
                 result.sessions[index] = row;
                 try {
                     const remaining = deadline - Date.now();
                     if (remaining <= 0) throw Object.assign(new Error('deadline'), { code: 'MEMORY_TIMEOUT' });
                     const data = await session.memoryDiagnostics(remaining);
-                    if (!data || ![1, 2].includes(data.schemaVersion) || !data.memory || !data.network) {
-                        throw Object.assign(new Error('unsupported'), { code: 'MEMORY_UNSUPPORTED' });
+                    if (sessions.get(session.accountId) !== session || session.worker !== sampledWorker) {
+                        row.partial = true; row.reason = 'worker_replaced'; row.errorCode = 'DIAGNOSTIC_WORKER_REPLACED';
+                        continue;
                     }
-                    row.memory = isolateMemory(data.memory);
-                    if (data.schemaVersion === 1 || !hasEnhancedMetrics(row.memory)) {
-                        row.partial = result.partial = true;
-                        row.reason = 'enhanced_metrics_unavailable';
+                    if (!data || ![1, 2, 3].includes(data.schemaVersion)) {
+                        row.partial = true; row.reason = 'unsupported'; row.reasonDetail = data && Number.isInteger(data.schemaVersion) ? 'unsupported_schema' : 'malformed_response';
+                        row.errorCode = 'DIAGNOSTIC_UNSUPPORTED'; row.requiredUpgrade = null; row.restartScope = 'gateway-worker';
+                        row.compatibility = diagnosticCompatibility(data && data.schemaVersion);
+                        continue;
                     }
-                    row.jobs = count(data.jobs);
-                    row.inFlight = count(data.inFlight);
-                    row.network = Object.fromEntries(['pending', 'pendingStartedAt', 'requestTrace', 'wasmMemoryBytes']
-                        .map(key => [key, count(data.network[key])]));
-                    for (const key of ['requestGate', 'aceGate', 'heartbeatGate']) {
-                        row.network[key] = { active: count(data.network[key] && data.network[key].active),
-                            queued: count(data.network[key] && data.network[key].queued) };
+                    row.schemaVersion = data.schemaVersion;
+                    row.collection = { sampleStartedAt: Number.isFinite(data.sampleStartedAt) ? count(data.sampleStartedAt) : null,
+                        sampleCompletedAt: Number.isFinite(data.sampleCompletedAt) ? count(data.sampleCompletedAt) : null,
+                        durationMs: Number.isFinite(data.durationMs) ? count(data.durationMs) : null };
+                    row.diagnosticIdentity = sanitizeDiagnosticIdentity(data.diagnosticIdentity || data.memory?.diagnosticIdentity);
+                    row.memory = data.memory && typeof data.memory === 'object' ? isolateMemory(data.memory) : null;
+                    row.network = sanitizeNetworkDiagnostics(data.network);
+                    row.jobs = data.jobs === undefined ? null : count(data.jobs);
+                    row.inFlight = data.inFlight === undefined ? null : count(data.inFlight);
+                    row.partial = data.partial === true;
+                    for (const error of Array.isArray(data.componentErrors) ? data.componentErrors.slice(0, 8) : []) {
+                        if (error && ['memory', 'network', 'identity', 'scene'].includes(error.component)) row.componentErrors.push({ component: error.component, code: 'LOCAL_COLLECTION_UNAVAILABLE' });
                     }
+                    for (const component of ['memory', 'network']) if (!row[component] && !row.componentErrors.some(error => error.component === component)) {
+                        row.componentErrors.push({ component, code: 'LOCAL_COLLECTION_UNAVAILABLE' });
+                    }
+                    const observed = [];
+                    if (row.memory) observed.push('memory');
+                    if (row.memory && hasEnhancedMetrics(row.memory)) observed.push('enhancedMemory');
+                    for (const key of ['threadCpu', 'eventLoop', 'eventLoopDelay']) if (row.memory && row.memory[key]) observed.push(key);
+                    if (row.diagnosticIdentity) observed.push('identity');
+                    if (row.network) observed.push('network');
+                    row.compatibility = diagnosticCompatibility(data.schemaVersion, observed);
+                    if (row.compatibility.missingCapabilities.length || row.componentErrors.length) {
+                        row.partial = true;
+                        row.reason = row.memory && !hasEnhancedMetrics(row.memory) ? 'enhanced_metrics_unavailable' : 'component_unavailable';
+                    }
+                    row.requiredUpgrade = data.schemaVersion < 3 && row.compatibility.missingCapabilities.length > 0;
+                    row.restartScope = row.requiredUpgrade ? 'gateway-worker' : null;
+                    row.errorCode = null;
                 } catch (error) {
-                    row.partial = result.partial = true;
-                    row.reason = error.code === 'MEMORY_TIMEOUT' ? 'timeout'
-                        : error.code === 'MEMORY_UNSUPPORTED' ? 'unsupported' : 'unavailable';
+                    row.partial = true;
+                    Object.assign(row, diagnosticError(error));
+                    row.requiredUpgrade = row.reason === 'unsupported' ? true : null;
+                    row.restartScope = row.reason === 'unsupported' ? 'gateway-worker' : null;
+                    row.compatibility = diagnosticCompatibility(null);
+                } finally {
+                    row.sampleCompletedAt = Date.now();
+                    row.durationMs = Math.max(0, row.sampleCompletedAt - requestStartedAt);
+                    row.requestLatencyMs = row.durationMs;
+                    result.partial = result.partial || row.partial;
                 }
             }
         };
         await Promise.all(Array.from({ length: Math.min(MEMORY_CONCURRENCY, entries.length) }, sample));
+        result.sampleCompletedAt = Date.now();
+        result.durationMs = Math.max(0, result.sampleCompletedAt - sampleStartedAt);
+        result.sampling = { concurrency: MEMORY_CONCURRENCY, timeoutMs: MEMORY_TIMEOUT_MS,
+            expectedWorkers: entries.length, completedWorkers: result.sessions.filter(row => row.memory).length,
+            partialWorkers: result.sessions.filter(row => row.partial).length };
         return result;
     })().finally(() => { memorySample = undefined; });
     return memorySample;

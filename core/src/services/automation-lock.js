@@ -15,6 +15,7 @@
  */
 
 const { AsyncLocalStorage } = require('async_hooks');
+const { workDiagnostics, normalizeAutomationLabel, CAPS } = require('../runtime/work-diagnostics');
 
 const DEFAULT_LOCK_TIMEOUT_MS = 120000;
 const DEFAULT_TASK_TIMEOUT_MS = 180000;
@@ -31,6 +32,28 @@ class AutomationBusyError extends Error {
 
 const heldStore = new AsyncLocalStorage();
 const locks = new Map();
+let diagnosticGeneration = 0;
+
+function getAutomationLockDiagnostics() {
+    const at = workDiagnostics.now(), active = [];
+    let held = 0, waiting = 0, pending = 0, oldestWaitMs = 0;
+    for (const lock of locks.values()) {
+        waiting += lock.waiters.length;
+        for (const waiter of lock.waiters) oldestWaitMs = Math.max(oldestWaitMs, at - waiter.queuedAt);
+        if (!lock.locked) continue;
+        held++;
+        const entry = lock.diagnosticEntry;
+        pending += entry?.pending.size || 0;
+        if (active.length < CAPS.active) active.push({
+            labelKey: entry?.labelKey || 'other', heldForMs: entry ? Math.max(0, at - entry.acquiredAt) : 0,
+            pending: entry?.pending.size || 0, draining: !!entry?.callerTimedOut && (entry?.pending.size || 0) > 0,
+            waiting: lock.waiters.length,
+            oldestWaitMs: lock.waiters.reduce((max, waiter) => Math.max(max, at - waiter.queuedAt), 0),
+        });
+    }
+    return { generation: diagnosticGeneration, held, pending, waiting, oldestWaitMs: Math.max(0, oldestWaitMs), active, truncated: Math.max(0, held - active.length) };
+}
+workDiagnostics.registerProvider('automation', getAutomationLockDiagnostics);
 
 function resolveKey(options) {
     const explicit = options && (options.key || options.accountId);
@@ -47,17 +70,18 @@ function getLock(key) {
     return lock;
 }
 
-function takeTurn(lock, timeoutMs, name) {
+function takeTurn(lock, timeoutMs, name, requestGeneration) {
     if (!lock.locked) {
         lock.locked = true;
         lock.current = name;
         return Promise.resolve();
     }
     if (lock.waiters.length >= MAX_WAITING) {
+        if (requestGeneration === diagnosticGeneration) workDiagnostics.record('automation', name, 'queueFull');
         return Promise.reject(new AutomationBusyError(`自动任务排队过多（${lock.waiters.length}），本轮跳过`));
     }
     return new Promise((resolve, reject) => {
-        const waiter = { resolve, timer: null };
+        const waiter = { resolve, timer: null, queuedAt: workDiagnostics.now() };
         const finish = (fn, value) => {
             if (waiter.timer) {
                 clearTimeout(waiter.timer);
@@ -72,6 +96,10 @@ function takeTurn(lock, timeoutMs, name) {
         waiter.timer = setTimeout(() => {
             const index = lock.waiters.indexOf(waiter);
             if (index >= 0) lock.waiters.splice(index, 1);
+            if (requestGeneration === diagnosticGeneration) {
+                workDiagnostics.record('automation', name, 'waitTimeout');
+                workDiagnostics.record('automation', name, 'waitMs', workDiagnostics.now() - waiter.queuedAt);
+            }
             reject(new AutomationBusyError(`等待自动任务锁超时（${Math.round(waitMs / 1000)}s），本轮跳过`));
         }, waitMs);
         // 不阻止进程退出
@@ -93,9 +121,20 @@ function releaseTurn(lock) {
 }
 
 function runWithTimeout(task, timeoutMs, name, entry) {
+    const startedAt = workDiagnostics.now();
+    const token = entry.diagnosticGeneration === diagnosticGeneration ? workDiagnostics.begin('automation', name, 'run', startedAt) : null;
     const running = Promise.resolve().then(task);
     entry.pending.add(running);
-    running.then(() => entry.pending.delete(running), () => entry.pending.delete(running));
+    workDiagnostics.update(entry.holdToken, { pending: entry.pending.size });
+    const settled = failed => {
+        entry.pending.delete(running);
+        workDiagnostics.end(token);
+        if (entry.diagnosticGeneration !== diagnosticGeneration) return;
+        workDiagnostics.record('automation', name, 'runMs', workDiagnostics.now() - startedAt);
+        if (failed) workDiagnostics.record('automation', name, 'failed');
+        workDiagnostics.update(entry.holdToken, { pending: entry.pending.size });
+    };
+    running.then(() => settled(false), () => settled(true));
     const limit = Number(timeoutMs) || DEFAULT_TASK_TIMEOUT_MS;
     if (!Number.isFinite(limit) || limit <= 0) return running;
     return new Promise((resolve, reject) => {
@@ -103,6 +142,11 @@ function runWithTimeout(task, timeoutMs, name, entry) {
         const timer = setTimeout(() => {
             if (settled) return;
             settled = true;
+            if (entry.diagnosticGeneration === diagnosticGeneration) {
+                entry.callerTimedOut = true;
+                workDiagnostics.record('automation', name, 'taskTimeout');
+                workDiagnostics.update(entry.holdToken, { draining: true, pending: entry.pending.size });
+            }
             reject(new Error(`自动任务 ${name} 执行超时（${Math.round(limit / 1000)}s）`));
         }, limit);
         if (timer.unref) timer.unref();
@@ -130,6 +174,9 @@ async function withAutomationLock(name, task, options = {}) {
     if (typeof task !== 'function') throw new TypeError('withAutomationLock 需要一个函数');
     const key = resolveKey(options);
     const label = String(name || 'automation');
+    const requestedAt = workDiagnostics.now();
+    const requestGeneration = diagnosticGeneration;
+    workDiagnostics.record('automation', label, 'requested');
 
     // 可重入：同一 async 调用链里已经持有该账号的锁。
     // 必须同时检查 active：锁释放后，原来的 async 上下文（例如任务里注册的定时器、
@@ -138,6 +185,7 @@ async function withAutomationLock(name, task, options = {}) {
     const held = heldStore.getStore();
     if (held && held.has(key) && held.get(key).active) {
         const entry = held.get(key);
+        workDiagnostics.record('automation', label, 'reentrant');
         entry.depth += 1;
         try {
             return await runWithTimeout(task, options.taskTimeoutMs, label, entry);
@@ -147,10 +195,18 @@ async function withAutomationLock(name, task, options = {}) {
     }
 
     const lock = getLock(key);
-    await takeTurn(lock, options.lockTimeoutMs, label);
+    await takeTurn(lock, options.lockTimeoutMs, label, requestGeneration);
 
     const nextHeld = new Map(held || []);
-    const entry = { depth: 1, name: label, active: true, pending: new Set() };
+    const acquiredAt = workDiagnostics.now();
+    const entry = { depth: 1, name: label, active: true, pending: new Set(), labelKey: normalizeAutomationLabel(label),
+        acquiredAt, callerTimedOut: false, diagnosticGeneration: requestGeneration,
+        holdToken: requestGeneration === diagnosticGeneration ? workDiagnostics.begin('automation', label, 'hold', acquiredAt) : null };
+    if (requestGeneration === diagnosticGeneration) {
+        workDiagnostics.record('automation', label, 'acquired');
+        workDiagnostics.record('automation', label, 'waitMs', acquiredAt - requestedAt);
+    }
+    lock.diagnosticEntry = entry;
     lock.current = label;
     nextHeld.set(key, entry);
     lock.totalRuns += 1;
@@ -167,6 +223,9 @@ async function withAutomationLock(name, task, options = {}) {
         throw err;
     } finally {
         const release = () => {
+            workDiagnostics.end(entry.holdToken);
+            if (entry.diagnosticGeneration === diagnosticGeneration) workDiagnostics.record('automation', label, 'holdMs', workDiagnostics.now() - acquiredAt);
+            if (lock.diagnosticEntry === entry) lock.diagnosticEntry = null;
             entry.active = false;
             releaseTurn(lock);
         };
@@ -207,6 +266,8 @@ function getAutomationLockStats() {
 
 /** 测试用：清空全部锁状态 */
 function resetAutomationLocks() {
+    diagnosticGeneration++;
+    workDiagnostics.clearActive('automation');
     locks.clear();
 }
 
@@ -217,6 +278,7 @@ module.exports = {
     detachedAutomation: task => heldStore.exit(task),
     isAutomationBusy,
     getAutomationLockStats,
+    getAutomationLockDiagnostics,
     resetAutomationLocks,
     DEFAULT_LOCK_TIMEOUT_MS,
     DEFAULT_TASK_TIMEOUT_MS,

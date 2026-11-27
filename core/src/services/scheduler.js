@@ -1,9 +1,26 @@
 const { createModuleLogger } = require('./logger');
 const { withResourceVersion } = require('../config/game-resources');
+const { workDiagnostics, normalizeSchedulerLabel, CAPS } = require('../runtime/work-diagnostics');
 const schedulerLogger = createModuleLogger('scheduler');
 
 // 全局调度器注册表: namespace → { namespace, createdAt, timers: Map }
 const schedulerRegistry = new Map();
+
+function getSchedulerDiagnostics() {
+  const at = workDiagnostics.now(), active = [];
+  let registered = 0, running = 0;
+  for (const store of schedulerRegistry.values()) {
+    registered += store.timers.size;
+    for (const [key, record] of store.timers) {
+      if (!record.running) continue;
+      running++;
+      if (active.length < CAPS.active) active.push({ labelKey: normalizeSchedulerLabel(store.namespace, key), kind: record.kind,
+        ageMs: Math.max(0, at - (record.diagnosticStartedAt || at)), phase: record.diagnosticMeasurement?.started ? 'running' : 'scene-wait' });
+    }
+  }
+  return { registered, running, active, truncated: Math.max(0, running - active.length) };
+}
+workDiagnostics.registerProvider('scheduler', getSchedulerDiagnostics);
 
 /**
  * 将输入值转换为非负整数毫秒延迟
@@ -87,17 +104,31 @@ function createScheduler(namespace = 'default', { scene = null } = {}) {
   const timers = store.timers;
 
   // Timer callbacks must not inherit an already finished scene lease from their creator.
-  function invoke(key, callback, options = {}) {
+  function invoke(key, callback, options = {}, measurement) {
     const session = require('./ranch-session').ranchSession;
     return session.detached(() => withResourceVersion(() => {
       const target = Object.hasOwn(options, 'scene') ? options.scene : scene;
       const record = timers.get(key);
-      if (target && record?.kind === 'timeout' && record.sceneEpoch !== session.getEpoch()) return;
-      const valid = () => timers.get(key) === record && record?.running ? callback() : undefined;
+      const skip = () => { measurement.skipped = true; workDiagnostics.record('scheduler', measurement.labelKey, 'skipScene'); };
+      if (target && record?.kind === 'timeout' && record.sceneEpoch !== session.getEpoch()) { skip(); return; }
+      const run = () => {
+        measurement.started = true; measurement.startedAt = workDiagnostics.now();
+        workDiagnostics.record('scheduler', measurement.labelKey, 'runs');
+        workDiagnostics.record('scheduler', measurement.labelKey, 'delayMs', measurement.startedAt - measurement.dueAt);
+        measurement.token = workDiagnostics.begin('scheduler', measurement.labelKey, 'run', measurement.startedAt);
+        return callback();
+      };
+      const valid = () => timers.get(key) === record && record?.running ? run() : (skip(), undefined);
       if (target === 'farm') return session.inFarm(valid, { key: `timer:${ns}:${key}` });
       if (target === 'ranch') return session.inRanch(valid, { key: `timer:${ns}:${key}` });
-      return callback();
+      return run();
     }, { fresh: true }));
+  }
+
+  function finishMeasurement(measurement) {
+    workDiagnostics.end(measurement.token);
+    if (measurement.started) workDiagnostics.record('scheduler', measurement.labelKey, 'runMs', workDiagnostics.now() - measurement.startedAt);
+    else if (!measurement.skipped) workDiagnostics.record('scheduler', measurement.labelKey, 'skipScene');
   }
 
   /** 清除单个任务 */
@@ -106,6 +137,7 @@ function createScheduler(namespace = 'default', { scene = null } = {}) {
     const record = timers.get(key);
     if (!record) return false;
     timers.delete(key);
+    workDiagnostics.record('scheduler', normalizeSchedulerLabel(ns, key), 'cleared');
     if (record.kind === 'interval') {
       clearInterval(record.handle);
     } else {
@@ -159,9 +191,14 @@ function createScheduler(namespace = 'default', { scene = null } = {}) {
       current.running = true;
       current.lastRunAt = Date.now();
       current.runCount += 1;
+      const measurement = { labelKey: normalizeSchedulerLabel(ns, key), dueAt: current.nextRunAt, started: false, skipped: false };
+      current.diagnosticStartedAt = workDiagnostics.now();
+      current.diagnosticMeasurement = measurement;
+      workDiagnostics.record('scheduler', measurement.labelKey, 'wakeups');
       try {
-        await invoke(key, callback, options);
+        await invoke(key, callback, options, measurement);
       } catch (err) {
+        workDiagnostics.record('scheduler', measurement.labelKey, 'failed');
         schedulerLogger.warn(`[${ns}] timeout 任务执行失败: ${key}；${err?.message || String(err)}`, {
           module: 'scheduler',
           scope: ns,
@@ -170,6 +207,7 @@ function createScheduler(namespace = 'default', { scene = null } = {}) {
           error: err && err.message ? err.message : String(err)
         });
       } finally {
+        finishMeasurement(measurement);
         const after = timers.get(key);
         if (after && after.handle === handle) timers.delete(key);
       }
@@ -207,19 +245,29 @@ function createScheduler(namespace = 'default', { scene = null } = {}) {
       runCount: 0,
       running: false,
       preventOverlap,
+      diagnosticDueAt: Date.now() + intervalMs,
       handle: null
     };
 
-    const runner = async () => {
+    const runner = async (immediate = false) => {
       const current = timers.get(key);
       if (current !== record) return;
-      if (preventOverlap && current.running) return;
+      const wakeAt = workDiagnostics.now();
+      const labelKey = normalizeSchedulerLabel(ns, key);
+      const dueAt = immediate ? wakeAt : current.diagnosticDueAt;
+      if (!immediate) current.diagnosticDueAt = Math.max(current.diagnosticDueAt + intervalMs, wakeAt + intervalMs);
+      workDiagnostics.record('scheduler', labelKey, 'wakeups');
+      if (preventOverlap && current.running) { workDiagnostics.record('scheduler', labelKey, 'skipOverlap'); return; }
       current.running = true;
       current.lastRunAt = Date.now();
       current.runCount += 1;
+      const measurement = { labelKey, dueAt, started: false, skipped: false };
+      current.diagnosticStartedAt = wakeAt;
+      current.diagnosticMeasurement = measurement;
       try {
-        await invoke(key, callback, options);
+        await invoke(key, callback, options, measurement);
       } catch (err) {
+        workDiagnostics.record('scheduler', labelKey, 'failed');
         schedulerLogger.warn(`[${ns}] interval 任务执行失败: ${key}；${err?.message || String(err)}`, {
           module: 'scheduler',
           scope: ns,
@@ -228,6 +276,7 @@ function createScheduler(namespace = 'default', { scene = null } = {}) {
           error: err && err.message ? err.message : String(err)
         });
       } finally {
+        finishMeasurement(measurement);
         const after = timers.get(key);
         if (after === record) {
           after.running = false;
@@ -238,7 +287,7 @@ function createScheduler(namespace = 'default', { scene = null } = {}) {
 
     // 如果设置了立即执行，在下一个微任务中触发
     if (runImmediately) {
-      Promise.resolve().then(runner).catch(() => null);
+      Promise.resolve().then(() => runner(true)).catch(() => null);
     }
 
     const handle = setInterval(runner, intervalMs);
@@ -282,5 +331,6 @@ function createScheduler(namespace = 'default', { scene = null } = {}) {
 
 module.exports = {
   createScheduler,
-  getSchedulerRegistrySnapshot
+  getSchedulerRegistrySnapshot,
+  getSchedulerDiagnostics
 };

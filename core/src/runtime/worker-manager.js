@@ -51,6 +51,51 @@ function createWorkerManager(deps) {
     const permitQueue = [];
     const activePermits = new Map();
     let workerGeneration = 0;
+    const diagnosticMethods = new Set(['getBag', 'getFriends', 'getFriendOptions', 'clearFriendsCache',
+        'getMemoryDiagnostics', 'getRuntimeStatus', 'getStatus', 'getIllustratedList', 'getCollectionsSnapshot',
+        'ranchAction', 'ranchStatus', 'ranchResource', 'getSweetPotatoActivity', 'operateSweetPotato',
+        'fetchSharerLevels', 'applyFriendInvites']);
+    const apiCallDiagnostics = { completed: 0, ok: 0, error: 0, timeout: 0, cancelled: 0,
+        totalMs: 0, maxMs: 0, lateResponses: 0 };
+    const recentApiCalls = [];
+    function recordApiCall(pending, outcome) {
+        if (!pending || pending.diagnosticsRecorded) return;
+        pending.diagnosticsRecorded = true;
+        const durationMs = Math.max(0, Date.now() - (Number(pending.startedAt) || Date.now()));
+        apiCallDiagnostics.completed++;
+        apiCallDiagnostics[outcome]++;
+        apiCallDiagnostics.totalMs += durationMs;
+        apiCallDiagnostics.maxMs = Math.max(apiCallDiagnostics.maxMs, durationMs);
+        if (outcome !== 'ok' || durationMs >= 1000) {
+            recentApiCalls.push({ method: pending.diagnosticMethod || 'other', outcome, durationMs, at: Date.now() });
+            if (recentApiCalls.length > 32) recentApiCalls.shift();
+        }
+    }
+    function getDiagnosticState() {
+        const now = Date.now();
+        const age = at => Number.isFinite(at) ? Math.max(0, now - at) : null;
+        let pendingCount = 0;
+        const pendingCalls = [];
+        for (const worker of Object.values(workers)) {
+            pendingCount += worker.requests?.size || 0;
+            for (const pending of worker.requests?.values() || []) {
+                pendingCalls.push({ method: pending.diagnosticMethod || 'other', ageMs: age(pending.startedAt),
+                    timeoutMs: pending.timeoutMs ?? null });
+                pendingCalls.sort((a, b) => (b.ageMs || 0) - (a.ageMs || 0));
+                if (pendingCalls.length > 32) pendingCalls.length = 32;
+            }
+        }
+        pendingCalls.sort((a, b) => (b.ageMs || 0) - (a.ageMs || 0));
+        return {
+            mode: threadMode ? 'thread' : 'process', managed,
+            caches: { restartHistoryAccounts: restartHistory.size, credentialRefreshes: credentialRefreshes.size },
+            permits: { active: activePermits.size, queued: permitQueue.length,
+                oldestQueuedMs: permitQueue.length ? permitQueue.reduce((max, row) => Math.max(max, age(row.requestedAt) || 0), 0) : null,
+                oldestActiveMs: activePermits.size ? [...activePermits.values()].reduce((max, row) => Math.max(max, age(row.grantedAt) || 0), 0) : null },
+            calls: { ...apiCallDiagnostics, pending: pendingCount, pendingCalls: pendingCalls.slice(0, 32),
+                truncatedPending: Math.max(0, pendingCount - 32), recent: recentApiCalls.map(row => ({ ...row })) },
+        };
+    }
     const WATCHDOG_PING_MS = 30000;
     const WATCHDOG_TIMEOUT_MS = 180000;
     const WATCHDOG_MAX_RESTARTS = 3;
@@ -70,6 +115,7 @@ function createWorkerManager(deps) {
             const request = permitQueue.shift();
             const wrk = workers[request.accountId];
             if (!wrk || wrk.process !== request.proc || wrk.stopping) continue;
+            request.grantedAt = Date.now();
             activePermits.set(request.token, request);
             try { request.proc.send({ type: 'task_permit_granted', token: request.token }); } catch {
                 activePermits.delete(request.token);
@@ -104,6 +150,7 @@ function createWorkerManager(deps) {
         if (wrk.requests) {
             for (const [reqId, pending] of wrk.requests.entries()) {
                 scheduler.clear(`api_timeout_${accountId}_${wrk.generation}_${reqId}`);
+                recordApiCall(pending, 'cancelled');
                 try { pending.reject(new Error(reason)); } catch { }
             }
             wrk.requests.clear();
@@ -1065,9 +1112,12 @@ function createWorkerManager(deps) {
 
             const pending = wrk.requests.get(id);
             if (pending) {
+                recordApiCall(pending, error ? 'error' : 'ok');
                 if (error) pending.reject(restoreWorkerError(error, msg.errorDetails));
                 else pending.resolve(result);
                 wrk.requests.delete(id);
+            } else {
+                apiCallDiagnostics.lateResponses++;
             }
         } else if (msg.type === 'friend_blacklist_add') {
             // 好友黑名单添加
@@ -1207,11 +1257,13 @@ function createWorkerManager(deps) {
 
         return new Promise((resolve, reject) => {
             const reqId = wrk.reqId++;
-            wrk.requests.set(reqId, { resolve, reject });
+            wrk.requests.set(reqId, { resolve, reject, startedAt: Date.now(), timeoutMs,
+                diagnosticMethod: diagnosticMethods.has(method) ? method : 'other' });
 
             // API 超时保护
             scheduler.setTimeoutTask(`api_timeout_${  accountId  }_${  wrk.generation  }_${  reqId}`, timeoutMs, () => {
                 if (wrk.requests.has(reqId)) {
+                    recordApiCall(wrk.requests.get(reqId), 'timeout');
                     wrk.requests.delete(reqId);
                     reject(workerApiError(method, timeoutMs, accountId));
                 }
@@ -1234,6 +1286,7 @@ function createWorkerManager(deps) {
         detachAllWorkers,
         restartWorker,
         callWorkerApi,
+        getDiagnosticState,
         // 插件宿主注入点：admin server 侧建好 host 后回填，供新 worker 启动时同步插件清单
         setPluginHost: (host) => { pluginHostRef = host || null; },
         getResourceStatus: () => ({

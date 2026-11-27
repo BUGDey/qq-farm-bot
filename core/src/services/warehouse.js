@@ -569,7 +569,23 @@ async function getBagDetail() {
     totalKinds: resultItems.length,
     items: resultItems,
     originalItems,
+    systemItems: buildSystemItems(resultItems),
   };
+}
+
+// App 端「库存与化肥」四项依赖 systemItems：普通化肥(1011)/有机化肥(1012)/普通收藏点(3001)/典藏收藏点(3002)。
+// 直接从本次 Bag 已去重的 resultItems 中投影，不额外 RPC、不新建缓存；空库存返回 []，App 端可正常显示 0。
+const SYSTEM_ITEM_IDS = new Set([1011, 1012, 3001, 3002]);
+function buildSystemItems(resultItems) {
+  return (resultItems || [])
+    .filter((entry) => entry && SYSTEM_ITEM_IDS.has(Number(entry.id)))
+    .map((entry) => ({
+      id: Number(entry.id),
+      count: Number(entry.count) || 0,
+      name: entry.name || '',
+      interactionType: entry.interactionType || '',
+      hoursText: entry.interactionType === 'fertilizerbucket' ? entry.hoursText : '',
+    }));
 }
 
 // ---- 出售果实 ----

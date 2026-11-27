@@ -311,6 +311,7 @@ async function batchGetFriendDogInfo(friends) {
 let friendsListCache = null;
 let friendsListRefreshAt = 0;
 let friendsListPending = null;
+let friendsListPendingAt = 0;
 const FRIEND_LIST_REFRESH_MS = 5 * 60 * 1000;
 
 /**
@@ -321,11 +322,13 @@ async function getFriendsList(forceRefresh = false) {
   if (friendsListPending) return friendsListPending;
   if (!forceRefresh && Date.now() < friendsListRefreshAt) return friendsListCache || [];
   friendsListRefreshAt = Date.now() + FRIEND_LIST_REFRESH_MS;
+  friendsListPendingAt = Date.now();
   friendsListPending = fetchFriendsList();
   try {
     return await friendsListPending;
   } finally {
     friendsListPending = null;
+    friendsListPendingAt = 0;
   }
 }
 
@@ -734,4 +737,10 @@ module.exports = {
   getFriendLandsDetail,
   getFriendsListCache,
   setFriendsListCache,
+  getFriendCacheDiagnostics: () => ({
+    friends: Array.isArray(friendsListCache) ? friendsListCache.length : 0,
+    refreshing: !!friendsListPending,
+    refreshAgeMs: friendsListPendingAt ? Math.max(0, Date.now() - friendsListPendingAt) : null,
+    cacheRemainingMs: Math.max(0, friendsListRefreshAt - Date.now()),
+  }),
 };

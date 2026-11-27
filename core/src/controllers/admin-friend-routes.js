@@ -90,6 +90,18 @@ function registerAdminFriendRoutes({
 }) {
   const access = { getAccountIdFromRequest, canAccessAccount };
 
+  app.get("/api/friends/options", async (req, res) => {
+    const accountId = getAccountOrRespond(req, res, access);
+    if (!accountId) return;
+
+    try {
+      const data = await provider.getFriendOptions(accountId, req.query.forceSync === "true");
+      res.json({ ok: true, data });
+    } catch (error) {
+      sendProviderError(res, error);
+    }
+  });
+
   app.get("/api/friends", async (req, res) => {
     const accountId = getAccountOrRespond(req, res, {
       ...access,

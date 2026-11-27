@@ -620,6 +620,7 @@ test('mobile compatibility routes are registered behind authentication and accou
     ['GET', '/api/solar-calendar'], ['GET', '/api/activity-center/activities'],
     ['GET', '/api/ranch?view=bag'], ['POST', '/api/ranch/sell/quote'],
     ['POST', '/api/illustrated/claim'],
+    ['GET', '/api/friends/options'], ['GET', '/api/friends/options?forceSync=true'],
   ]) {
     const anonymous = await api(pathname, { method });
     assert.equal(anonymous.status, 401, pathname);

@@ -24,8 +24,25 @@ let sessionHeartbeatReplies = 0;
 const cryptoWasm = require('./crypto-wasm');
 const { createGatewayToken } = require('./gateway-token');
 const { NETWORK_TIMEOUT_MS, NETWORK_CHECK_INTERVAL_MS, shouldTerminateGateway, evaluateGatewayHealth, isIdleForBackground, getOldestPendingAgeMs } = require('./gateway-health');
-const { createRequestGate, getRequestPriority } = require('./request-priority');
+const { createRequestGate, getRequestPriority, getRequestGateFailure } = require('./request-priority');
 const { TsdkRuntime } = require('./tsdk-runtime');
+const { createRpcDiagnostics, sanitizeTrace, safeLabels, numericCode, byteLength } = require('../runtime/rpc-diagnostics');
+const rpcDiagnostics = createRpcDiagnostics({ scope: process.env.FARM_NETWORK_ROLE === 'gateway' ? 'gateway' : 'transport', clock: () => Date.now() });
+const rpcDiagnosticKey = Symbol('rpcDiagnostic');
+const responseDiagnosticInfo = new WeakMap();
+function finishRpcDiagnostic(diagnostic, error, body) {
+    try {
+        const info = error && responseDiagnosticInfo.get(error);
+        const result = { status: error ? 'error' : 'ok', code: error ? info?.code ?? numericCode(error) : 0,
+            responseBytes: info?.responseBytes ?? byteLength(body) };
+        const failure = error && getRequestGateFailure?.(error);
+        if (failure) { result.phase = 'queue'; if (failure === 'queue_timeout') result.status = 'timeout'; }
+        if (error?.code === 'REQUEST_TIMEOUT') { result.status = 'timeout'; result.phase = 'response'; }
+        if (error?.code === 'ENCODE_TIMEOUT') { result.status = 'timeout'; result.phase = 'encode'; }
+        if (error?.code === 'CONNECTION_CLOSED') result.status = 'cancelled';
+        rpcDiagnostics.finish(diagnostic, result);
+    } catch { /* Diagnostic metadata must not change promise/callback outcomes. */ }
+}
 
 const CLIENT_VERSION_RE = /^\d+(?:\.\d+){2,4}_\d{8}$/;
 
@@ -90,8 +107,11 @@ const isControlRequest = (service, method) => service === 'gamepb.acepb.AceServi
 // Metadata only: no protobuf bodies, login codes or security tokens.
 const requestTrace = [];
 function traceRequest(event, seq, service, method, extra = {}) {
-    requestTrace.push({ event, atMs: Date.now(), seq, service, method, generation: connectionGeneration, ...extra });
-    if (requestTrace.length > 64) requestTrace.shift();
+    try {
+        const entry = sanitizeTrace(event, seq, service, method, connectionGeneration, extra, Date.now());
+        if (entry) requestTrace.push(entry);
+        if (requestTrace.length > 64) requestTrace.shift();
+    } catch { /* Observability must never interrupt sending or receiving. */ }
 }
 let connectionGeneration = 0;
 let connectionAbort = new AbortController();
@@ -290,10 +310,12 @@ function hasOwn(obj, key) {
 
 // ============ 消息编解码 ============
 // async function encodeMsg(serviceName, methodName, bodyBytes) {
-async function encodeMsg(serviceName, methodName, bodyBytes, clientSeqValue, generation) {
+async function encodeMsg(serviceName, methodName, bodyBytes, clientSeqValue, generation, diagnostic) {
     let finalBody = bodyBytes || Buffer.alloc(0);
     if (finalBody.length > 0) {
-        finalBody = await cryptoWasm.encryptBuffer(finalBody);
+        rpcDiagnostics.startPhase(diagnostic, 'wasm');
+        try { finalBody = await cryptoWasm.encryptBuffer(finalBody); }
+        finally { rpcDiagnostics.endPhase(diagnostic, 'wasm'); }
     }
     if (generation !== connectionGeneration) throw connectionError('请求已中断: 编码期间连接已改变');
     const gatewayToken = initialGamePackInfo || createGatewayToken();
@@ -315,39 +337,59 @@ async function encodeMsg(serviceName, methodName, bodyBytes, clientSeqValue, gen
 }
 
 async function sendMsg(serviceName, methodName, bodyBytes, callback, options = {}) {
-    const isLogin = serviceName === 'gamepb.userpb.UserService' && ['Login', 'PlayerLogin'].includes(methodName);
-    if (!isLogin && !isControlRequest(serviceName, methodName)) ranchSession.assertAllowed();
-    const socket = ws;
-    const generation = connectionGeneration;
-    if (!ws || ws.readyState !== WebSocket.OPEN) {
-        log('系统', '[WS] 连接未打开');
-        return false;
-    }
-    const seq = clientSeq;
-    clientSeq += 1;
-    const encoded = await encodeMsg(serviceName, methodName, bodyBytes, seq, generation);
-    if (!isLogin && !isControlRequest(serviceName, methodName)) ranchSession.assertAllowed();
-    if (options.isCancelled?.() || generation !== connectionGeneration || socket !== ws || socket?.readyState !== WebSocket.OPEN) {
-        throw connectionError('请求已中断: 编码期间连接已改变');
-    }
-    if (callback) {
-        pendingCallbacks.set(seq, callback);
-        pendingStartedAt.set(seq, Date.now());
-    }
-    // ws.send(encoded);
+    const ownsDiagnostic = !Object.hasOwn(options, rpcDiagnosticKey);
+    const diagnostic = options[rpcDiagnosticKey] || rpcDiagnostics.start({ service: serviceName, method: methodName,
+        priority: getRequestPriority(options.priority), connectionGeneration, requestBytes: byteLength(bodyBytes) });
+    const complete = (error, body, meta) => {
+        rpcDiagnostics.endPhase(diagnostic, 'response');
+        if (ownsDiagnostic) finishRpcDiagnostic(diagnostic, error, body);
+        if (callback) callback(error, body, meta);
+    };
     try {
-        socket.send(encoded);
-        traceRequest('sent', seq, serviceName, methodName, { pending: pendingCallbacks.size });
-        options.onSent?.();
-    } catch (err) {
-        if (callback) {
-            pendingCallbacks.delete(seq);
-            pendingStartedAt.delete(seq);
-            callback(err);
+        const isLogin = serviceName === 'gamepb.userpb.UserService' && ['Login', 'PlayerLogin'].includes(methodName);
+        if (!isLogin && !isControlRequest(serviceName, methodName)) ranchSession.assertAllowed();
+        const socket = ws;
+        const generation = connectionGeneration;
+        if (!ws || ws.readyState !== WebSocket.OPEN) {
+            log('系统', '[WS] 连接未打开');
+            if (ownsDiagnostic) rpcDiagnostics.finish(diagnostic, { status: 'error', phase: 'connection' });
+            return false;
         }
-        return false;
+        const seq = clientSeq;
+        clientSeq += 1;
+        rpcDiagnostics.annotate(diagnostic, { seq, connectionGeneration: generation });
+        rpcDiagnostics.startPhase(diagnostic, 'encode');
+        const encoded = await encodeMsg(serviceName, methodName, bodyBytes, seq, generation, diagnostic);
+        rpcDiagnostics.endPhase(diagnostic, 'encode');
+        rpcDiagnostics.annotate(diagnostic, { encodedBytes: byteLength(encoded), phase: 'send' });
+        if (!isLogin && !isControlRequest(serviceName, methodName)) ranchSession.assertAllowed();
+        if (options.isCancelled?.() || generation !== connectionGeneration || socket !== ws || socket?.readyState !== WebSocket.OPEN) {
+            throw connectionError('请求已中断: 编码期间连接已改变');
+        }
+        if (callback) {
+            pendingCallbacks.set(seq, complete);
+            pendingStartedAt.set(seq, Date.now());
+        }
+        try {
+            rpcDiagnostics.startPhase(diagnostic, 'response');
+            socket.send(encoded);
+            traceRequest('sent', seq, serviceName, methodName, { pending: pendingCallbacks.size });
+            options.onSent?.();
+        } catch (err) {
+            rpcDiagnostics.annotate(diagnostic, { phase: 'send' });
+            if (callback) {
+                pendingCallbacks.delete(seq);
+                pendingStartedAt.delete(seq);
+                complete(err);
+            } else if (ownsDiagnostic) rpcDiagnostics.finish(diagnostic, { status: 'error', phase: 'send', code: numericCode(err) });
+            return false;
+        }
+        if (!callback && ownsDiagnostic) rpcDiagnostics.finish(diagnostic, { status: 'ok', phase: 'send' });
+        return true;
+    } catch (error) {
+        if (ownsDiagnostic) rpcDiagnostics.finish(diagnostic, { status: error?.code === 'CONNECTION_CLOSED' ? 'cancelled' : 'error', phase: 'encode', code: numericCode(error) });
+        throw error;
     }
-    return true;
 }
 
 // Successful official HAR (2026-11-17): seq5 sends 0801, receives field10
@@ -388,63 +430,96 @@ async function sendMsgAsync(serviceName, methodName, bodyBytes, timeout = 20000,
             expectedErrorCodes: options.expectedErrorCodes,
         }, options);
     }
-    if (!isControlRequest(serviceName, methodName) && getRequestPriority(options.priority) === 'background'
-        && !isGatewayIdleForLowPriority()) {
-        throw Object.assign(new Error('网关繁忙，后台补数据已让路'), { code: 'GATEWAY_BUSY', errorType: 'gateway_busy' });
+    const diagnostic = rpcDiagnostics.start({ service: serviceName, method: methodName, priority: getRequestPriority(options.priority),
+        connectionGeneration, requestBytes: byteLength(bodyBytes) });
+    try {
+        if (!isControlRequest(serviceName, methodName) && getRequestPriority(options.priority) === 'background'
+            && !isGatewayIdleForLowPriority()) {
+            rpcDiagnostics.annotate(diagnostic, { phase: 'queue' });
+            throw Object.assign(new Error('网关繁忙，后台补数据已让路'), { code: 'GATEWAY_BUSY', errorType: 'gateway_busy' });
+        }
+        const result = await ranchSession.run(serviceName, methodName, () => sendMsgAsyncInScene(serviceName, methodName,
+            bodyBytes, timeout, { ...options, [rpcDiagnosticKey]: diagnostic }));
+        finishRpcDiagnostic(diagnostic, null, result.body);
+        return result;
+    } catch (error) {
+        finishRpcDiagnostic(diagnostic, error);
+        throw error;
     }
-    return ranchSession.run(serviceName, methodName, () => sendMsgAsyncInScene(serviceName, methodName, bodyBytes, timeout, options));
 }
 
 async function sendMsgAsyncInScene(serviceName, methodName, bodyBytes, timeout = 20000, options = {}) {
-    if (!userState.gid) throw connectionError(`请求已中断: 尚未登录 (${methodName})`);
-    const priority = getRequestPriority(options.priority);
-    const generation = connectionGeneration;
-    const signal = connectionAbort.signal;
-    const queuedAt = Date.now();
-    const control = isControlRequest(serviceName, methodName);
-    const gate = serviceName === 'gamepb.acepb.AceService' ? aceGate : control ? heartbeatGate : requestGate;
-    const release = await acquireConnectionSlot(gate, priority, signal);
+    const ownsDiagnostic = !Object.hasOwn(options, rpcDiagnosticKey);
+    const diagnostic = ownsDiagnostic ? rpcDiagnostics.start({ service: serviceName, method: methodName,
+        priority: getRequestPriority(options.priority), connectionGeneration, requestBytes: byteLength(bodyBytes) }) : options[rpcDiagnosticKey];
     try {
-        if (generation !== connectionGeneration || signal.aborted) throw connectionError('请求已中断: 连接已改变');
-        return await new Promise((resolve, reject) => {
-            if (!ws || ws.readyState !== WebSocket.OPEN) return reject(connectionError(`连接未打开: ${methodName}`));
-            if (pendingCallbacks.size >= 10) return reject(new Error(`请求队列已满: ${methodName} (pending=${pendingCallbacks.size})`));
-            const seq = clientSeq;
-            const timeoutKey = `request_timeout_${seq}`;
-            const startedAt = Date.now();
-            let settled = false, sent = false;
-            function finish(error, body, meta) {
-                if (settled) return;
-                settled = true;
-                signal.removeEventListener('abort', abort);
-                networkScheduler.clear(timeoutKey);
-                pendingCallbacks.delete(seq);
-                pendingStartedAt.delete(seq);
-                if (error) reject(error); else resolve({ body, meta });
-            }
-            function abort() { finish(connectionError('请求已中断: 连接已结束')); }
-            signal.addEventListener('abort', abort, { once: true });
-            const onTimeout = () => {
-                const error = Object.assign(new Error(`请求超时: ${methodName} (seq=${seq}, pending=${pendingCallbacks.size})`), { code: sent ? 'REQUEST_TIMEOUT' : 'ENCODE_TIMEOUT' });
-                logWarn('WS', error.message, {
-                    accountId: process.env.FARM_ACCOUNT_ID, generation, method: methodName, seq,
-                    queueMs: startedAt - queuedAt, elapsedMs: Date.now() - startedAt,
-                    failureType: error.code, inboundAgeMs: Date.now() - lastInboundAt,
-                    sceneState: ranchSession.snapshot?.(), requestTrace: requestTrace.slice(),
-                });
-                finish(error);
-                // A local deadline cannot cancel server execution. Abort queued work
-                // before the slot is released to avoid overlapping an uncertain RPC.
-                if (!control && generation === connectionGeneration) failConnection('business_timeout');
-            };
-            networkScheduler.setTimeoutTask(timeoutKey, timeout, onTimeout);
-            sendMsg(serviceName, methodName, bodyBytes, finish, {
-                ...options,
-                isCancelled: () => settled || signal.aborted,
-                onSent: () => { sent = true; options.onSent?.(); },
-            }).then(ok => { if (!ok) finish(new Error(`发送失败: ${methodName}`)); }).catch(finish);
-        });
-    } finally { release(); }
+        if (!userState.gid) {
+            rpcDiagnostics.annotate(diagnostic, { phase: 'connection' });
+            throw connectionError(`请求已中断: 尚未登录 (${methodName})`);
+        }
+        const priority = getRequestPriority(options.priority);
+        const generation = connectionGeneration;
+        const signal = connectionAbort.signal;
+        const queuedAt = Date.now();
+        const control = isControlRequest(serviceName, methodName);
+        const gate = serviceName === 'gamepb.acepb.AceService' ? aceGate : control ? heartbeatGate : requestGate;
+        rpcDiagnostics.startPhase(diagnostic, 'gateWait');
+        let release;
+        try { release = await acquireConnectionSlot(gate, priority, signal); }
+        catch (error) { rpcDiagnostics.annotate(diagnostic, { phase: 'queue' }); throw error; }
+        finally { rpcDiagnostics.endPhase(diagnostic, 'gateWait'); }
+        try {
+            rpcDiagnostics.annotate(diagnostic, { phase: 'connection' });
+            if (generation !== connectionGeneration || signal.aborted) throw connectionError('请求已中断: 连接已改变');
+            const result = await new Promise((resolve, reject) => {
+                if (!ws || ws.readyState !== WebSocket.OPEN) return reject(connectionError(`连接未打开: ${methodName}`));
+                if (pendingCallbacks.size >= 10) {
+                    rpcDiagnostics.annotate(diagnostic, { phase: 'queue' });
+                    return reject(new Error(`请求队列已满: ${methodName} (pending=${pendingCallbacks.size})`));
+                }
+                const seq = clientSeq;
+                const timeoutKey = `request_timeout_${seq}`;
+                const startedAt = Date.now();
+                let settled = false, sent = false;
+                function finish(error, body, meta) {
+                    if (settled) return;
+                    settled = true;
+                    signal.removeEventListener('abort', abort);
+                    networkScheduler.clear(timeoutKey);
+                    pendingCallbacks.delete(seq);
+                    pendingStartedAt.delete(seq);
+                    if (error) reject(error); else resolve({ body, meta });
+                }
+                function abort() { finish(connectionError('请求已中断: 连接已结束')); }
+                signal.addEventListener('abort', abort, { once: true });
+                const onTimeout = () => {
+                    const error = Object.assign(new Error(`请求超时: ${methodName} (seq=${seq}, pending=${pendingCallbacks.size})`), { code: sent ? 'REQUEST_TIMEOUT' : 'ENCODE_TIMEOUT' });
+                    logWarn('WS', error.message, {
+                        accountId: process.env.FARM_ACCOUNT_ID, generation, method: safeLabels(serviceName, methodName).method, seq,
+                        queueMs: startedAt - queuedAt, elapsedMs: Date.now() - startedAt,
+                        failureType: error.code, inboundAgeMs: Date.now() - lastInboundAt,
+                        sceneState: ranchSession.snapshot?.(), requestTrace: requestTrace.map(item => ({ ...item })),
+                    });
+                    finish(error);
+                    // A local deadline cannot cancel server execution. Abort queued work
+                    // before the slot is released to avoid overlapping an uncertain RPC.
+                    if (!control && generation === connectionGeneration) failConnection('business_timeout');
+                };
+                networkScheduler.setTimeoutTask(timeoutKey, timeout, onTimeout);
+                sendMsg(serviceName, methodName, bodyBytes, finish, {
+                    ...options,
+                    [rpcDiagnosticKey]: diagnostic,
+                    isCancelled: () => settled || signal.aborted,
+                    onSent: () => { sent = true; options.onSent?.(); },
+                }).then(ok => { if (!ok) finish(new Error(`发送失败: ${methodName}`)); }).catch(finish);
+            });
+            if (ownsDiagnostic) finishRpcDiagnostic(diagnostic, null, result.body);
+            return result;
+        } finally { release(); }
+    } catch (error) {
+        if (ownsDiagnostic) finishRpcDiagnostic(diagnostic, error);
+        throw error;
+    }
 }
 
 // ============ 原始帧钩子（网关进程用） ============
@@ -491,7 +566,9 @@ function handleMessage(data) {
                 pendingCallbacks.delete(clientSeqVal);
                 pendingStartedAt.delete(clientSeqVal);
                 if (errorCode !== 0) {
-                    cb(new Error(`${meta.service_name}.${meta.method_name} 错误: code=${errorCode} ${meta.error_message || ''}`));
+                    const error = new Error(`${meta.service_name}.${meta.method_name} 错误: code=${errorCode} ${meta.error_message || ''}`);
+                    responseDiagnosticInfo.set(error, { code: errorCode, responseBytes: byteLength(msg.body) });
+                    cb(error);
                 } else {
                     cb(null, msg.body, meta);
                 }
@@ -1158,20 +1235,65 @@ function isConnected() {
     if (hosted) return !!(hosted.socket && hosted.socket.readyState === 1);
     return !!(ws && ws.readyState === WebSocket.OPEN);
 }
-// Local counts only. Never obtain remote telemetry, take a scene lock or expose payloads.
+// Local snapshots only: never send telemetry RPCs, take locks or retain payloads.
+// Gate diagnostics must not echo payloads or arbitrary fields back to the caller.
+function sanitizeDiagnosticGates(gateState) {
+    if (!gateState || typeof gateState !== 'object') return gateState;
+    const keep = (value) => value === null || typeof value === 'number' || typeof value === 'boolean' || typeof value === 'string';
+    const clean = {};
+    for (const [key, value] of Object.entries(gateState)) {
+        if (key === 'payload' || key === 'payloadPreview' || key === 'token' || key === 'secret') continue;
+        if (keep(value)) clean[key] = value;
+        else if (value && typeof value === 'object' && !Array.isArray(value)) clean[key] = sanitizeDiagnosticGates(value);
+    }
+    return clean;
+}
 function getMemoryDiagnostics() {
-    const gateCounts = gate => {
-        const { active, queued } = gate.snapshot();
-        return { active, queued };
+    const gateSnapshot = (gate, control = false) => {
+        try {
+            const result = gate.snapshot();
+            if (control) result.byClass = { foreground: { queued: 0, active: 0, oldestWaitMs: 0 },
+                background: { queued: 0, active: 0, oldestWaitMs: 0 },
+                control: { queued: result.queued, active: result.active, oldestWaitMs: result.oldestWaitMs } };
+            return result;
+        } catch { return { active: 0, queued: 0, available: false }; }
     };
+    const gates = { request: gateSnapshot(requestGate), ace: gateSnapshot(aceGate, true), heartbeat: gateSnapshot(heartbeatGate, true) };
+    let wasmMemoryBytes = 0;
+    try { wasmMemoryBytes = tsdkRuntime ? tsdkRuntime.getStatus().memoryBytes : 0; } catch { /* diagnostic only */ }
+    let hostedDiagnostics;
+    try { hostedDiagnostics = hosted?.getMemoryDiagnostics(); } catch { /* diagnostic only */ }
+    const rpc = hostedDiagnostics?.rpc || rpcDiagnostics.snapshot();
+    let health;
+    if (hostedDiagnostics) health = hostedDiagnostics.health;
+    else {
+        const now = Date.now();
+        let oldestPending = null;
+        for (const [seq, startedAt] of pendingStartedAt) {
+            const ageMs = Math.max(0, now - startedAt);
+            if (oldestPending && oldestPending.ageMs >= ageMs) continue;
+            const request = rpc.active?.find(item => item.seq === seq && item.connectionGeneration === connectionGeneration)
+                || requestTrace.findLast(item => item.seq === seq && item.connectionGeneration === connectionGeneration);
+            oldestPending = { ...safeLabels(request?.service, request?.method), seq, connectionGeneration, ageMs };
+        }
+        const state = evaluateGatewayHealth({ connected: isConnected() && userState.gid > 0,
+            oldestPendingAgeMs: oldestPending?.ageMs || 0, heartbeatMisses: heartbeatMissCount });
+        health = { ...state, connected: isConnected(), connectionGeneration, pending: pendingCallbacks.size,
+            oldestPending, oldestPendingAgeMs: oldestPending?.ageMs || 0, heartbeatMisses: heartbeatMissCount,
+            inboundAgeMs: Math.max(0, now - lastInboundAt), heartbeatAgeMs: Math.max(0, now - lastHeartbeatResponse) };
+    }
     return {
         pending: pendingCallbacks.size,
         pendingStartedAt: pendingStartedAt.size,
         requestTrace: requestTrace.length,
-        requestGate: gateCounts(requestGate),
-        aceGate: gateCounts(aceGate),
-        heartbeatGate: gateCounts(heartbeatGate),
-        wasmMemoryBytes: tsdkRuntime ? tsdkRuntime.getStatus().memoryBytes : 0,
+        requestGate: { active: gates.request.active, queued: gates.request.queued },
+        aceGate: { active: gates.ace.active, queued: gates.ace.queued },
+        heartbeatGate: { active: gates.heartbeat.active, queued: gates.heartbeat.queued },
+        wasmMemoryBytes,
+        rpc,
+        health,
+        gates: sanitizeDiagnosticGates(hostedDiagnostics ? hostedDiagnostics.gates : gates),
+        requestTraceRecent: requestTrace.map(item => ({ ...item })),
     };
 }
 

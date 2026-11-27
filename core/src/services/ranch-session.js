@@ -1,8 +1,9 @@
 /** Account-wide scene executor. A lease covers a complete business transaction, not one RPC. */
 const { AsyncLocalStorage } = require('node:async_hooks');
+const { workDiagnostics, normalizeWorkLabel } = require('../runtime/work-diagnostics');
 function createRanchSession({ now = Date.now, setTimer = setTimeout, clearTimer = clearTimeout,
     minDwellMs = 15000, maxWaitMs = 30000, batchBudgetMs = 10000, maxQueued = 100,
-    queueTimeoutMs = 40000, manualQueueTimeoutMs = 20000 } = {}) {
+    queueTimeoutMs = 40000, manualQueueTimeoutMs = 20000, diagnostics = workDiagnostics } = {}) {
     const context = new AsyncLocalStorage();
     let suspended = false;
     let epoch = 0, active = null, scene = null, enteredAt = 0, wake = null;
@@ -11,6 +12,9 @@ function createRanchSession({ now = Date.now, setTimer = setTimeout, clearTimer 
     const blockedScenes = new Map();
     const pending = [];
     const keyed = new Map();
+    const counts = { transitions: 0, transitionFailed: 0, failures: 0, overruns: 0, queueTimeouts: 0, queueFull: 0, cancelled: 0 };
+    const diag = (method, ...args) => { try { return diagnostics?.[method]?.(...args); } catch { return null; } };
+    const record = (label, field, elapsed) => diag('record', 'scene', label, field, elapsed);
     const cancelled = () => Object.assign(new Error('账号连接已重置或场景事务已结束，旧请求已取消'), { code: 'SCENE_CANCELLED' });
     // 排队超时必须在网关断开之前返回可读错误，不能让请求一直挂在队列里等到反代 524。
     const queueTimeout = (item, limit) => Object.assign(
@@ -43,18 +47,30 @@ function createRanchSession({ now = Date.now, setTimer = setTimeout, clearTimer 
         pending.splice(pending.indexOf(item), 1);
         if (item.timer !== null) { clearTimer(item.timer); item.timer = null; }
         const lease = { scene: item.scene, epoch: item.epoch, closed: false, invalid: false,
-            prepared: false, visiting: false, requests: Promise.resolve(), startedAt: now() };
+            prepared: false, visiting: false, requests: Promise.resolve(), startedAt: now(),
+            labelKey: item.labelKey, manual: item.manual, rpcQueued: 0, rpcRunning: false, draining: false };
+        record(item.labelKey, 'started');
+        record(item.labelKey, 'queueWaitMs', lease.startedAt - item.queuedAt);
+        lease.diagnosticToken = diag('begin', 'scene', item.labelKey, 'lease', lease.startedAt);
         active = lease;
         context.run(lease, async () => {
             let result, error;
             try { assertAllowed(); result = await item.fn(); }
             catch (err) { error = err; }
             // Drain even accidentally unawaited RPCs before another lease can acquire the connection.
+            lease.draining = lease.rpcRunning || lease.rpcQueued > 0;
+            diag('update', lease.diagnosticToken, { draining: lease.draining, pending: lease.rpcQueued + (lease.rpcRunning ? 1 : 0) });
             await lease.requests.catch(() => {});
             if (lease.epoch !== epoch) error = cancelled();
             if (lease.epoch === epoch && (lease.visiting || (lease.invalid && !lease.preserveScene))) invalidate();
             if (!error && lease.failure) error = lease.failure;
             lease.closed = true;
+            diag('end', lease.diagnosticToken);
+            if (lease.epoch === epoch) {
+                record(lease.labelKey, 'leaseRunMs', now() - lease.startedAt);
+                if (error) { counts.failures++; record(lease.labelKey, 'failed'); }
+                if (now() - lease.startedAt > batchBudgetMs) { counts.overruns++; record(lease.labelKey, 'overrun'); }
+            }
             if (now() - lease.startedAt > batchBudgetMs) onEvent('batch_overrun', { scene: lease.scene, elapsedMs: now() - lease.startedAt });
             active = null;
             if (item.key && keyed.get(item.key) === item.promise) keyed.delete(item.key);
@@ -70,13 +86,15 @@ function createRanchSession({ now = Date.now, setTimer = setTimeout, clearTimer 
             return fn();
         }
         const key = options.key ? `${target}:${options.key}` : null;
-        if (key && keyed.has(key)) return keyed.get(key);
-        if (pending.length >= maxQueued) return Promise.reject(new Error('账号场景任务队列已满'));
+        const labelKey = normalizeWorkLabel('scene', options.label || options.key);
+        if (key && keyed.has(key)) { record(labelKey, 'coalesced'); return keyed.get(key); }
+        if (pending.length >= maxQueued) { counts.queueFull++; record(labelKey, 'queueFull'); return Promise.reject(new Error('账号场景任务队列已满')); }
         let resolve, reject;
         const promise = new Promise((a, b) => { resolve = a; reject = b; });
         if (key) keyed.set(key, promise);
         const limit = options.manual ? manualQueueTimeoutMs : queueTimeoutMs;
-        const item = { scene: target, fn, epoch, queuedAt: now(), manual: !!options.manual, key, promise, resolve, reject, timer: null };
+        const item = { scene: target, fn, epoch, queuedAt: now(), manual: !!options.manual, key, promise, resolve, reject, timer: null, labelKey };
+        record(labelKey, 'queued');
         // 定时器可能被上层合并触发，必须按真实等待时长复核，早触发时重新挂表而不是提前失败。
         const arm = () => {
             if (limit <= 0) return;
@@ -88,6 +106,7 @@ function createRanchSession({ now = Date.now, setTimer = setTimeout, clearTimer 
                 if (elapsed < limit) { arm(); return; }
                 pending.splice(at, 1);
                 if (item.key && keyed.get(item.key) === item.promise) keyed.delete(item.key);
+                counts.queueTimeouts++; record(item.labelKey, 'queueTimeout'); record(item.labelKey, 'queueWaitMs', elapsed);
                 reject(queueTimeout(item, limit));
                 clearWake(); pump();
             }, Math.max(1, limit - (now() - item.queuedAt)));
@@ -108,6 +127,9 @@ function createRanchSession({ now = Date.now, setTimer = setTimeout, clearTimer 
                 const error = blocked || Object.assign(new Error(`${lease.scene === 'ranch' ? '牧场' : '农场'}场景切换失败退避中，暂不执行业务请求`), { code: 'SCENE_BACKOFF' });
                 lease.invalid = true; lease.entryFailed = true; lease.preserveScene = true; lease.failure = error; throw error;
             }
+            const transitionAt = now();
+            const transitionToken = diag('begin', 'scene', lease.labelKey, 'transition', transitionAt);
+            counts.transitions++; record(lease.labelKey, 'transitions');
             try {
                 await transition(lease.scene);
                 assertAllowed();
@@ -117,6 +139,7 @@ function createRanchSession({ now = Date.now, setTimer = setTimeout, clearTimer 
                 onEvent('scene_enter', { scene });
             } catch (err) {
                 if (lease.epoch !== epoch) throw cancelled();
+                counts.transitionFailed++; record(lease.labelKey, 'transitionFailed');
                 lease.invalid = true; lease.entryFailed = true; lease.failure = err;
                 // An explicit refusal/local capability check does not change the server scene.
                 lease.preserveScene = /1045002/.test(`${err.code} ${err.message}`) || ['SCENE_LOCKED', 'SCENE_LOGIN_UNSUPPORTED'].includes(err.code);
@@ -128,6 +151,9 @@ function createRanchSession({ now = Date.now, setTimer = setTimeout, clearTimer 
                 }
                 retryAt = Math.max(0, ...[...retryByScene.values()].map(b => b.retryAt));
                 throw err;
+            } finally {
+                diag('end', transitionToken);
+                if (lease.epoch === epoch) record(lease.labelKey, 'sceneTransitionMs', now() - transitionAt);
             }
         }
         lease.prepared = true;
@@ -138,26 +164,40 @@ function createRanchSession({ now = Date.now, setTimer = setTimeout, clearTimer 
         assertAllowed();
         const lease = context.getStore();
         if (!lease) return inScene(service === 'gamepb.acepb.AceService' ? 'neutral' : 'farm', () => run(service, method, fn));
+        const queuedAt = now();
+        lease.rpcQueued++;
         const task = lease.requests.then(async () => {
-            await prepare(lease);
-            assertAllowed();
-            const visit = /VisitService$/.test(service);
-            // A failed visit can also have changed server state; fail closed until re-entry.
-            if (visit && ['Enter', 'EnterHomestead'].includes(method)) lease.visiting = true;
+            lease.rpcQueued--; lease.rpcRunning = true;
+            if (lease.epoch === epoch) record(lease.labelKey, 'rpcQueueWaitMs', now() - queuedAt);
             try {
-                const result = await fn();
+                await prepare(lease);
                 assertAllowed();
-                if (visit && ['Leave', 'LeaveHomestead'].includes(method)) lease.visiting = false;
-                return result;
-            } catch (err) {
-                if (visit || /1045108|REQUEST_TIMEOUT|ENCODE_TIMEOUT|CONNECTION_CLOSED/.test(`${err.code} ${err.message}`)) {
-                    lease.invalid = true; lease.failure = err; invalidate();
+                const visit = /VisitService$/.test(service);
+                // A failed visit can also have changed server state; fail closed until re-entry.
+                if (visit && ['Enter', 'EnterHomestead'].includes(method)) lease.visiting = true;
+                try {
+                    const result = await fn();
+                    assertAllowed();
+                    if (visit && ['Leave', 'LeaveHomestead'].includes(method)) lease.visiting = false;
+                    return result;
+                } catch (err) {
+                    if (visit || /1045108|REQUEST_TIMEOUT|ENCODE_TIMEOUT|CONNECTION_CLOSED/.test(`${err.code} ${err.message}`)) {
+                        lease.invalid = true; lease.failure = err; invalidate();
+                    }
+                    throw err;
                 }
-                throw err;
-            }
+            } finally { lease.rpcRunning = false; }
         });
         lease.requests = task.catch(() => {});
         return task;
+    }
+    function diagnosticSnapshot() {
+        const at = now(), current = active?.epoch === epoch ? active : null;
+        return { scene, epoch, suspended, activeScene: current?.scene || null,
+            active: current ? { labelKey: current.labelKey, scene: current.scene, ageMs: Math.max(0, at - current.startedAt), manual: current.manual,
+                rpcQueued: current.rpcQueued, rpcRunning: current.rpcRunning, draining: current.draining } : null,
+            queued: pending.length, oldestWaitMs: pending.reduce((max, item) => Math.max(max, at - item.queuedAt), 0),
+            staleDraining: !!active && active.epoch !== epoch, ...counts };
     }
     return {
         assertAllowed, run, adoptScene: target => { scene = target; enteredAt = now(); }, getEpoch: () => epoch,
@@ -171,6 +211,7 @@ function createRanchSession({ now = Date.now, setTimer = setTimeout, clearTimer 
                 && (now() - lease.startedAt >= batchBudgetMs || pending.some(item => item.manual || now() - item.queuedAt >= maxWaitMs));
         },
         snapshot: () => ({ scene, epoch, suspended, activeScene: active?.scene || null, queued: pending.length, retryAt, blockedScenes: [...blockedScenes.keys()] }),
+        diagnostics: diagnosticSnapshot,
         // 当前异步上下文是否就在正在执行的那个场景事务里（后台补数据的让路判断需要区分）
         insideActiveScene: () => {
             const lease = context.getStore();
@@ -182,12 +223,14 @@ function createRanchSession({ now = Date.now, setTimer = setTimeout, clearTimer 
             epoch++; scene = null; retryAt = 0; retryByScene.clear(); blockedScenes.clear(); clearWake();
             for (const item of pending.splice(0)) {
                 if (item.timer !== null) { clearTimer(item.timer); item.timer = null; }
+                counts.cancelled++; record(item.labelKey, 'cancelled'); record(item.labelKey, 'queueWaitMs', now() - item.queuedAt);
                 item.reject(cancelled());
             }
             keyed.clear();
-            if (active) active.invalid = true;
+            if (active) { active.invalid = true; diag('end', active.diagnosticToken); }
         },
     };
 }
 const ranchSession = createRanchSession();
+workDiagnostics.registerProvider('scene', () => ranchSession.diagnostics());
 module.exports = { createRanchSession, ranchSession };

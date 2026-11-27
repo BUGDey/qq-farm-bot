@@ -132,6 +132,8 @@ const { withResourceVersion } = require('../config/game-resources');
 const { loadProto } = require('../utils/proto');
 const { setLogHook, log, toNum } = require('../utils/utils');
 const { resourcePolicy, createResourceMonitor } = require('../runtime/resource-policy');
+// Start low-overhead GC/event-loop observation before login and automation begin.
+require('../runtime/memory-diagnostics');
 const { createWorkerPluginHost } = require('../plugins/worker-host');
 const { setWorkerPluginHost } = require('../plugins/worker-host-bridge');
 
@@ -2071,6 +2073,7 @@ async function startBot(config) {
 }
 
 async function stopBot(detach = false) {
+    if (typeof friendOptionsSync !== 'undefined' && friendOptionsSync) friendOptionsSync.close();
     if (!isRunning) return exitWorker(0);
     saveStats();
     // 牧场全期统计同步落盘（防抖延迟可能未触发），与农场统计一并保存
@@ -2301,18 +2304,77 @@ async function handleApiCall(msg) {
     }
 }
 
+let friendOptionsSync = null;
+
+function getFriendOptionsSync() {
+    if (!friendOptionsSync) {
+        const session = require('../services/ranch-session').ranchSession;
+        friendOptionsSync = require('../services/friend-options').createFriendOptionsSync({
+            getScope: () => loginReady ? {
+                accountId: process.env.FARM_ACCOUNT_ID,
+                gid: String(getUserState().gid || ''),
+                epoch: session.getEpoch(), platform: CONFIG.platform,
+            } : null,
+            refresh: checkpoint => session.detached(() => session.inFarm(
+                () => withResourceVersion(() => runWithRequestPriority('foreground', async () => {
+                    checkpoint();
+                    const reply = await require('../services/friend-api').getAllFriends(true, {
+                        strict: true, skipVisitorSeed: true, checkpoint,
+                    });
+                    return reply.game_friends || [];
+                })), { manual: true, key: 'friend-options-sync' }
+            )),
+        });
+    }
+    return friendOptionsSync;
+}
+
 async function handleApiCallInternal(msg) {
     const { id, method } = msg;
+    // Selector reads and refresh submission must respond before waiting for a scene or game RPC.
+    if (method === 'getFriendOptions') {
+        try {
+            sendToMaster({ type: 'api_response', id,
+                result: getFriendOptionsSync().read(msg.args?.[0] === true) });
+        } catch (err) {
+            sendToMaster({ type: 'api_response', id, result: null,
+                error: err.message, errorDetails: serializeWorkerError(err) });
+        }
+        return;
+    }
     if (method === 'getMemoryDiagnostics') {
-        const snapshot = getSchedulerRegistrySnapshot();
-        sendToMaster({ type: 'api_response', id, result: {
-            memory: require('../runtime/memory-diagnostics').readThreadMemory(),
-            network: require('../utils/network').getMemoryDiagnostics(),
-            counts: { friendsListCache: (require('../services/friend-land-analyzer').getFriendsListCache() || []).length,
-                schedulers: snapshot.schedulerCount,
-                scheduledTasks: snapshot.schedulers.reduce((n, item) => n + item.taskCount, 0),
-                runningTasks: snapshot.schedulers.reduce((n, item) => n + item.tasks.filter(task => task.running).length, 0) }
-        } });
+        const result = require('../runtime/worker-local-diagnostics').collectWorkerDiagnostics({
+            memory: () => require('../runtime/memory-diagnostics').readThreadMemory(),
+            network: () => require('../utils/network').getMemoryDiagnostics(),
+            work: () => require('../runtime/work-diagnostics').getWorkDiagnostics(),
+            scene: () => require('../services/ranch-session').ranchSession.diagnostics(),
+            schedulers: getSchedulerRegistrySnapshot,
+            runtime: () => {
+                const automation = getAutomation() || {};
+                return {
+                    loginReady, isRunning, configRevision: appliedConfigRevision,
+                    platform: CONFIG.platform === 'wx' ? 'wx' : 'qq',
+                    pausedForFriendSync: friendSyncPaused, batchInviteRunning,
+                    pendingPermits: pendingPermits.size, submittedMugeTasks: mugeSubmitted.size,
+                    running: { unified: unifiedTickRunning, farm: farmTaskRunning, help: helpTaskRunning,
+                        steal: stealTaskRunning, ranch: ranchAutomationRunning, muge: mugeAutomationRunning,
+                        activity: starActivityClaimRunning, harvestSell: harvestSellRunning },
+                    scheduling: { nextFarmRunAt, nextHelpRunAt, nextStealRunAt, nextRanchHealthCheckAt,
+                        unifiedRetryAt, unifiedRetryDelayMs, ranchRetryDelayMs, unifiedScheduleEpoch, ranchAutomationEpoch },
+                    enabled: Object.fromEntries(['farm', 'friend_help', 'friend_golden_bug', 'friend_steal',
+                        'task', 'mail_claim'].map(key => [key, automation[key] === true])),
+                    resourcePolicy: { globalTaskConcurrency: resourcePolicy.globalTaskConcurrency,
+                        statusSyncIntervalMs: resourcePolicy.statusSyncIntervalMs },
+                };
+            },
+            caches: () => ({
+                friendList: require('../services/friend-land-analyzer').getFriendCacheDiagnostics(),
+                friendApi: require('../services/friend-api').getFriendApiDiagnostics(),
+                friendOptions: friendOptionsSync?.diagnostics() || { cachedFriends: 0, syncing: false, initialized: false },
+                resources: require('../config/game-resources').getResourceCacheDiagnostics(),
+            }),
+        });
+        sendToMaster({ type: 'api_response', id, result });
         return;
     }
     // 离线提醒确认只读取本地实时连接状态，不能排在场景切换/业务锁后。

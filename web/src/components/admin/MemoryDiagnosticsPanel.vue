@@ -6,7 +6,7 @@ import BaseButton from '@/components/ui/BaseButton.vue'
 interface MemorySnapshot {
   sampledAt?: string | number
   backend?: { main?: { rss?: number } }
-  host?: { main?: { rss?: number } }
+  host?: { main?: { rss?: number }, enabled?: boolean, supported?: boolean, partial?: boolean, requiredUpgrade?: unknown }
   [key: string]: unknown
 }
 
@@ -14,6 +14,9 @@ interface MemoryHistory {
   samples: MemorySnapshot[]
   intervalMs: number
   maxSamples: number
+  schemaVersion?: number
+  retention?: { maxSerializedBytes?: number, retainedSerializedBytes?: number, evictedSamples?: number }
+  analysis?: { findings?: { code: string, severity: string, message: string }[] }
 }
 
 const history = ref<MemoryHistory>({ samples: [], intervalMs: 300000, maxSamples: 288 })
@@ -24,6 +27,19 @@ const loadError = ref('')
 const sampleError = ref('')
 const exportError = ref('')
 const latest = computed(() => history.value.samples[history.value.samples.length - 1])
+const findings = computed(() => (history.value.analysis?.findings || []).slice(0, 6))
+const hostStatus = computed(() => {
+  const host = latest.value?.host
+  if (!host)
+    return '宿主：尚无采样数据'
+  if (host.enabled === false)
+    return '宿主：当前未启用独立会话宿主'
+  if (host.requiredUpgrade)
+    return '宿主：需要升级后才能补齐诊断指标'
+  if (host.supported === false || host.partial)
+    return '宿主：采集不完整，原因已写入导出文件'
+  return '宿主：已收到诊断数据'
+})
 const latestTime = computed(() => {
   const timestamp = latest.value?.sampledAt
   if (timestamp === undefined || timestamp === null)
@@ -119,28 +135,37 @@ onMounted(load)
 </script>
 
 <template>
-  <section class="border border-gray-200 rounded-lg bg-white p-4 dark:border-gray-700 dark:bg-gray-800" aria-label="内存诊断">
+  <section class="border border-gray-200 rounded-lg bg-white p-4 dark:border-gray-700 dark:bg-gray-800" aria-label="内存与性能诊断">
     <h4 class="mb-3 flex items-center gap-2 text-base text-gray-900 font-bold dark:text-gray-100">
       <div class="i-carbon-chart-line" />
-      内存诊断
+      内存与性能诊断
     </h4>
     <p class="mb-3 text-sm text-gray-600 dark:text-gray-300">
-      每 5 分钟自动采样，最多保留 288 份，后端重启后清空。单次采样或数值变化不能直接判定内存泄漏。
+      每 5 分钟自动采样，最多保留 288 份，并受总容量上限约束；超过上限会淘汰最早样本，后端重启后清空。
     </p>
     <p class="mb-3 text-sm text-gray-600 dark:text-gray-300">
-      新版报告包含各线程 V8 堆空间、自然 GC 次数与耗时、最近大 GC 后的近似占用、活动资源计数，以及 Linux 进程与容器内存分类。不会主动触发 GC 或生成堆快照；旧版会话宿主可能缺少新增指标。
+      报告包含构建身份、各线程 CPU、事件循环延迟、V8 堆与自然 GC、锁与场景排队、定时任务、RPC 分段耗时、缓存数量，以及进程和容器资源压力。不支持或超时的指标会明确标记，不会当作零值。
     </p>
     <p class="mb-3 text-sm text-gray-600 dark:text-gray-300">
-      建议账号数量稳定后持续运行 2–6 小时，再导出 JSON；同时记录启动、增减账号和异常操作的大致时间。自然 GC 后占用需结合多次采样比较，不能单凭一次读数确定泄漏。
+      确认后端和会话宿主均已更新后，建议账号数量稳定运行 2–6 小时，出现异常时点立即采样并导出 JSON。报告附带证据汇总与采集缺项；不会强制 GC 或自动生成堆快照，单次读数仍不能保证确定所有问题的根因。
     </p>
     <div class="mb-3 flex flex-wrap gap-x-6 gap-y-2 text-sm text-gray-700 dark:text-gray-200" aria-live="polite">
       <span>样本数：{{ history.samples.length }}</span>
+      <span v-if="history.schemaVersion">报告格式：v{{ history.schemaVersion }}</span>
+      <span>{{ hostStatus }}</span>
+      <span v-if="history.retention">历史大小：{{ formatRss(history.retention.retainedSerializedBytes) }} / {{ formatRss(history.retention.maxSerializedBytes) }}</span>
+      <span v-if="history.retention?.evictedSamples">已淘汰旧样本：{{ history.retention.evictedSamples }}</span>
       <span>最新时间：{{ latestTime }}</span>
       <span v-if="formatRss(latest?.backend?.main?.rss)">后端 RSS：{{ formatRss(latest?.backend?.main?.rss) }}</span>
       <span v-if="formatRss(latest?.host?.main?.rss)">会话宿主 RSS：{{ formatRss(latest?.host?.main?.rss) }}</span>
       <span v-if="latest?.partial" class="text-amber-600 dark:text-amber-400">本次采集不完整，详情见导出文件；宿主可能需要升级或线程暂未响应。</span>
       <span v-if="loading">正在读取样本…</span>
     </div>
+    <ul v-if="findings.length" class="mb-3 list-disc pl-5 text-sm text-gray-600 dark:text-gray-300" aria-label="诊断证据汇总">
+      <li v-for="finding in findings" :key="finding.code">
+        {{ finding.message }}
+      </li>
+    </ul>
     <div class="flex flex-wrap gap-2">
       <BaseButton variant="primary" size="sm" :loading="sampling" :disabled="loading" @click="sample">
         立即采样

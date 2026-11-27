@@ -190,3 +190,13 @@ function resourceMap(name, build) {
 }
 module.exports.resourceObject = resourceObject;
 module.exports.resourceMap = resourceMap;
+
+// Local cardinalities only: diagnostics must not load resources or reveal paths.
+module.exports.getResourceCacheDiagnostics = () => ({
+    configs: jsonCache.size,
+    checkedManifests: checkedManifests.size,
+    builtinInventoryEntries: builtinInventory?.size || 0,
+    cachedRows: [...jsonCache].map(([name, entry]) => ({
+        name, rows: Array.isArray(entry.value) ? entry.value.length : Object.keys(entry.value || {}).length,
+    })),
+});

@@ -7,6 +7,7 @@
  */
 const { parentPort, threadId } = require('node:worker_threads');
 const { readThreadMemory } = require('../runtime/memory-diagnostics');
+const { getDiagnosticIdentity } = require('../runtime/diagnostic-identity');
 const network = require('../utils/network');
 const { loadProto, types } = require('../utils/proto');
 const { updateRuntimeConfig } = require('../config/config');
@@ -173,13 +174,19 @@ port.on('message', message => {
     const { op, id, params } = message;
     if (op === 'memoryDiagnostics') {
         // Bypass request/resume, inFlight and scene locks, including during handover.
-        try {
-            const memory = readThreadMemory();
-            port.postMessage({ id, ok: true, result: {
-                schemaVersion: 2, threadId, memory,
-                jobs: jobs.size, inFlight: inFlight.size, network: network.getMemoryDiagnostics(),
-            } });
-        } catch { port.postMessage({ id, ok: false, error: { code: 'MEMORY_UNAVAILABLE', message: 'memory diagnostics unavailable' } }); }
+        const sampleStartedAt = Date.now();
+        const result = { schemaVersion: 3, role: 'gateway', threadId, sampleStartedAt,
+            jobs: jobs.size, inFlight: inFlight.size, partial: false, componentErrors: [] };
+        for (const [component, read] of [['memory', () => readThreadMemory()], ['network', () => network.getMemoryDiagnostics()], ['diagnosticIdentity', getDiagnosticIdentity]]) {
+            try { result[component] = read(); }
+            catch {
+                result[component] = null; result.partial = true;
+                result.componentErrors.push({ component: component === 'diagnosticIdentity' ? 'identity' : component, code: 'LOCAL_COLLECTION_UNAVAILABLE' });
+            }
+        }
+        result.sampleCompletedAt = Date.now();
+        result.durationMs = Math.max(0, result.sampleCompletedAt - sampleStartedAt);
+        port.postMessage({ id, ok: true, result });
         return;
     }
     if (op === 'bind' || op === 'unbind') {

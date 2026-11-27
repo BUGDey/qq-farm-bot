@@ -581,16 +581,22 @@ function handleFriendEnterError(gid, friendName, error) {
 // ===== QQ friend APIs =====
 
 /** Fetch QQ friends by batch-requesting known GIDs via GetGameFriends. */
-async function fetchQqFriendsByKnownGids() {
+async function fetchQqFriendsByKnownGids(options = {}) {
+  const checkpoint = options.checkpoint || (() => {});
+  checkpoint();
   if (!types.GetGameFriendsRequest || !types.GetAllFriendsReply) {
     throw new Error('GetGameFriends 接口类型未加载');
   }
 
   const gids = getEffectiveKnownQqFriendGids();
-  if (gids.length === 0) return [];
+  if (gids.length === 0) {
+    if (options.strict) throw new Error('没有可查询的 QQ 好友 GID，请先在好友页同步或维护好友');
+    return [];
+  }
 
   const allFriends = [];
   for (let i = 0; i < gids.length; i += QQ_FRIEND_LIST_BATCH_SIZE) {
+    checkpoint();
     const batch = gids.slice(i, i + QQ_FRIEND_LIST_BATCH_SIZE);
     const payload = types.GetGameFriendsRequest.encode(
       types.GetGameFriendsRequest.create({ gids: batch.map(g => toLong(g)), sync_flag: 1 })
@@ -602,9 +608,11 @@ async function fetchQqFriendsByKnownGids() {
         'GetGameFriends',
         payload
       );
+      checkpoint();
       const reply = types.GetAllFriendsReply.decode(body);
       allFriends.push(...extractReplyFriends(reply));
     } catch (err) {
+      if (options.strict || err?.code === 'SCENE_CANCELLED' || err?.code === 'FRIEND_OPTIONS_TIMEOUT') throw err;
       logWarn('好友',
         `QQ 新好友接口分批请求失败(${i + 1}-${i + batch.length}/${gids.length}): ${err.message}`,
         {
@@ -619,6 +627,7 @@ async function fetchQqFriendsByKnownGids() {
 
     if (i + QQ_FRIEND_LIST_BATCH_SIZE < gids.length) {
       await randomDelay(500, 1500);
+      checkpoint();
     }
   }
 
@@ -626,18 +635,24 @@ async function fetchQqFriendsByKnownGids() {
 }
 
 /** Get QQ friends by known GIDs; WeChat uses its normal GetAll endpoint. */
-async function getAllFriends(forceRefresh = false) {
+async function getAllFriends(forceRefresh = false, options = {}) {
+  const checkpoint = options.checkpoint || (() => {});
+  checkpoint();
   const isQQ = CONFIG.platform === 'qq';
 
   if (isQQ) {
-    await syncKnownFriendGidsFromRecentVisitorsOnce(forceRefresh);
+    // Lightweight selectors query only roster data, without visitor discovery/avatar enrichment.
+    if (!options.skipVisitorSeed) await syncKnownFriendGidsFromRecentVisitorsOnce(forceRefresh);
+    checkpoint();
 
-    const knownFriends = await fetchQqFriendsByKnownGids().catch((err) => {
+    const knownFriends = await fetchQqFriendsByKnownGids(options).catch((err) => {
+      if (options.strict || err?.code === 'SCENE_CANCELLED' || err?.code === 'FRIEND_OPTIONS_TIMEOUT') throw err;
       logWarn('好友', `GetGameFriends 失败: ${err.message}`, {
         module: 'friend', event: '好友列表接口', result: 'error', method: 'GetGameFriends',
       });
       return [];
     });
+    checkpoint();
 
     if (knownFriends.length > 0) {
       syncKnownFriendGidsFromFriends(knownFriends);
@@ -659,6 +674,7 @@ async function getAllFriends(forceRefresh = false) {
     'GetAll',
     payload
   );
+  checkpoint();
   return types.GetAllFriendsReply.decode(body);
 }
 
@@ -1029,6 +1045,10 @@ async function harvestFriendOpenIds(options = {}) {
 }
 
 module.exports = {
+  getFriendApiDiagnostics: () => ({
+    invalidKnownFriendCooldowns: invalidKnownFriendGidCooldownUntil.size,
+    visitTokens: visitTokensByGid.size,
+  }),
   DOG_NAMES,
   getDogName,
   postToMaster,

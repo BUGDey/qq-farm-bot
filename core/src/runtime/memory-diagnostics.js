@@ -1,16 +1,15 @@
-const { threadId } = require('node:worker_threads');
-const { performance, PerformanceObserver } = require('node:perf_hooks');
+const { threadId, isMainThread } = require('node:worker_threads');
+const { performance, PerformanceObserver, monitorEventLoopDelay } = require('node:perf_hooks');
+const { getDiagnosticIdentity } = require('./diagnostic-identity');
 
 const INTERVAL_MS = 5 * 60 * 1000;
 const MAX_SAMPLES = 288;
+const MAX_SERIALIZED_BYTES = 32 * 1024 * 1024;
+const EVENT_LOOP_DELAY_RESOLUTION_MS = 250;
 const GC_WINDOW_MS = 5 * 60 * 1000;
 const MAX_ACTIVE_RESOURCE_TYPES = 64;
 const LISTENER_EVENTS = ['warning', 'unhandledRejection', 'uncaughtException', 'uncaughtExceptionMonitor', 'beforeExit', 'exit'];
 const GC_KIND_NAMES = { 1: 'minor', 4: 'major', 8: 'incremental', 16: 'weakcb' };
-const diagnosticsStartedAt = Date.now();
-const diagnosticsStartTime = performance.now();
-const processStartedAt = Math.round(diagnosticsStartedAt - process.uptime() * 1000);
-let gcTracker;
 
 function finiteNumber(value) {
     return Number.isFinite(value) && value >= 0 ? value : 0;
@@ -107,11 +106,6 @@ function createGcTracker({ now = Date.now, monotonicNow = () => performance.now(
     return { start, record, report, dispose() { if (observer && observer.disconnect) observer.disconnect(); observer = null; available = false; } };
 }
 
-function getGcTracker() {
-    if (!gcTracker) { gcTracker = createGcTracker(); gcTracker.start(); }
-    return gcTracker;
-}
-
 function readProcessResources({ getActiveResourcesInfo = process.getActiveResourcesInfo, listenerCount = event => process.listenerCount(event) } = {}) {
     const byType = {}; let otherCount = 0; let available = false;
     try {
@@ -129,13 +123,211 @@ function readProcessResources({ getActiveResourcesInfo = process.getActiveResour
         listeners: Object.fromEntries(LISTENER_EVENTS.map(event => [event, finiteNumber(listenerCount(event))])) };
 }
 
-function readThreadMemory({ includeRss = false } = {}) {
-    const memory = memoryStats();
-    const gc = getGcTracker().report();
-    const { rss, ...threadMemory } = memory;
-    return { pid: process.pid, threadId, processUptimeSeconds: process.uptime(), threadUptimeSeconds: (performance.now() - diagnosticsStartTime) / 1000,
-        nodeVersion: process.version, v8Version: process.versions.v8, processStartedAt, diagnosticsStartedAt, ...threadMemory,
-        ...(includeRss ? { rss } : {}), gc, ...readProcessResources() };
+function nonnegativeOrNull(value) {
+    return Number.isFinite(value) && value >= 0 ? value : null;
+}
+
+// Each reader receives a monotonic sample boundary. Repeated timestamps do not
+// consume the baseline; rollbacks/counter resets establish a fresh warmup point.
+function createDeltaReader(read, fields, { unsupportedReason, failureReason }) {
+    let previous = null;
+    return function sample(at) {
+        const base = { supported: typeof read === 'function', reason: null, values: null, delta: null,
+            windowMs: null, warmupReason: null };
+        if (!base.supported) return { ...base, reason: unsupportedReason };
+        let values;
+        try {
+            const raw = read();
+            values = Object.fromEntries(fields.map(key => [key, nonnegativeOrNull(raw && raw[key])]));
+        } catch { return { ...base, reason: failureReason }; }
+        if (Object.values(values).some(value => value === null)) return { ...base, reason: 'invalid_counter_sample' };
+        const result = { ...base, values };
+        if (!Number.isFinite(at) || at < 0) return { ...result, reason: 'invalid_monotonic_clock' };
+        if (!previous) {
+            previous = { at, values };
+            return { ...result, warmupReason: 'first_sample' };
+        }
+        const elapsed = at - previous.at;
+        if (elapsed <= 0) {
+            if (elapsed < 0) previous = { at, values };
+            return { ...result, warmupReason: elapsed < 0 ? 'monotonic_clock_reset' : 'non_positive_window' };
+        }
+        if (fields.some(key => values[key] < previous.values[key])) {
+            previous = { at, values };
+            return { ...result, warmupReason: 'counter_reset' };
+        }
+        result.delta = Object.fromEntries(fields.map(key => [key, values[key] - previous.values[key]]));
+        result.windowMs = elapsed;
+        previous = { at, values };
+        return result;
+    };
+}
+
+function createCpuReader(read, percentField, unavailableReason) {
+    const sample = createDeltaReader(read, ['user', 'system'], {
+        unsupportedReason: unavailableReason, failureReason: 'cpu_usage_read_failed',
+    });
+    return at => {
+        const row = sample(at);
+        return { supported: row.supported, reason: row.reason, userMicros: row.values && row.values.user,
+            systemMicros: row.values && row.values.system,
+            delta: row.delta ? { userMicros: row.delta.user, systemMicros: row.delta.system } : null,
+            windowMs: row.windowMs, [percentField]: row.delta ? (row.delta.user + row.delta.system) / (row.windowMs * 1000) * 100 : null,
+            percentBasis: 'one_core_100_percent', warmupReason: row.warmupReason };
+    };
+}
+
+function createEluReader(read) {
+    const sample = createDeltaReader(read, ['active', 'idle'], {
+        unsupportedReason: 'event_loop_utilization_unavailable', failureReason: 'event_loop_utilization_read_failed',
+    });
+    function format(values) {
+        if (!values) return null;
+        const total = values.active + values.idle;
+        return { activeMs: values.active, idleMs: values.idle, utilization: total > 0 ? values.active / total : 0 };
+    }
+    return at => {
+        const row = sample(at);
+        return { supported: row.supported, reason: row.reason, utilization: format(row.values), delta: format(row.delta),
+            windowMs: row.windowMs, warmupReason: row.warmupReason };
+    };
+}
+
+function createEventLoopDelayReader({ histogramFactory, resolutionMs, now, monotonicNow }) {
+    if (!Number.isInteger(resolutionMs) || resolutionMs < 100) throw new RangeError('Event loop delay resolution must be at least 100ms');
+    let histogram; let reason = typeof histogramFactory === 'function' ? null : 'monitor_event_loop_delay_unavailable';
+    let observedSince = now(); let start = monotonicNow(); let disposed = false;
+    if (!reason) {
+        try {
+            histogram = histogramFactory({ resolution: resolutionMs });
+            if (!histogram || typeof histogram.enable !== 'function' || typeof histogram.disable !== 'function'
+                || typeof histogram.reset !== 'function' || typeof histogram.percentile !== 'function') throw Error('unsupported');
+            histogram.enable();
+            // Native monitorEventLoopDelay timers are unreferenced by Node itself.
+            if (typeof histogram.unref === 'function') histogram.unref();
+        } catch {
+            if (histogram && typeof histogram.disable === 'function') { try { histogram.disable(); } catch { /* best effort */ } }
+            histogram = null; reason = 'event_loop_delay_initialization_failed';
+        }
+    }
+    return {
+        read(at, wallTime) {
+            const result = { supported: Boolean(histogram) && !disposed, reason: disposed ? 'diagnostics_disposed' : reason,
+                resolutionMs, samples: null, observedSince, sampledAt: wallTime, windowMs: nonnegativeOrNull(at - start),
+                p50Ms: null, p95Ms: null, p99Ms: null, maxMs: null, meanMs: null };
+            if (!result.supported) return result;
+            try {
+                const count = typeof histogram.count === 'bigint' ? Number(histogram.count) : histogram.count;
+                result.samples = Number.isSafeInteger(count) && count >= 0 ? count : null;
+                if (result.samples === null) result.reason = 'histogram_sample_count_unavailable';
+                else if (!result.samples) result.reason = 'no_observations';
+                else {
+                    for (const percentile of [50, 95, 99]) result[`p${percentile}Ms`] = nonnegativeOrNull(histogram.percentile(percentile) / 1e6);
+                    result.maxMs = nonnegativeOrNull(histogram.max / 1e6);
+                    result.meanMs = nonnegativeOrNull(histogram.mean / 1e6);
+                    if ([result.p50Ms, result.p95Ms, result.p99Ms, result.maxMs, result.meanMs].some(value => value === null)) result.reason = 'invalid_histogram_sample';
+                }
+                if (!Number.isFinite(at) || at < start) {
+                    result.reason = 'monotonic_clock_reset'; result.windowMs = null;
+                    histogram.reset(); start = at; observedSince = wallTime;
+                } else if (at > start) {
+                    histogram.reset(); start = at; observedSince = wallTime;
+                } else if (result.reason === null) result.reason = 'non_positive_window';
+            } catch { result.reason = 'event_loop_delay_read_or_reset_failed'; }
+            return result;
+        },
+        dispose() {
+            if (disposed) return;
+            disposed = true;
+            if (histogram) { try { histogram.disable(); } catch { /* best effort */ } }
+        },
+    };
+}
+
+const RESOURCE_USAGE_FIELDS = { userCpuMicros: 'userCPUTime', systemCpuMicros: 'systemCPUTime', minorPageFaults: 'minorPageFault',
+    majorPageFaults: 'majorPageFault', fsRead: 'fsRead', fsWrite: 'fsWrite',
+    voluntaryContextSwitches: 'voluntaryContextSwitches', involuntaryContextSwitches: 'involuntaryContextSwitches' };
+
+function readResourceUsage(read = process.resourceUsage && process.resourceUsage.bind(process), platform = process.platform) {
+    const result = { supported: typeof read === 'function', reason: null,
+        ...Object.fromEntries(Object.keys(RESOURCE_USAGE_FIELDS).map(key => [key, null])), missingFields: [], fieldReasons: {} };
+    if (!result.supported) return { ...result, reason: 'process_resource_usage_unavailable' };
+    let raw;
+    try { raw = read(); } catch { return { ...result, reason: 'process_resource_usage_read_failed' }; }
+    for (const [key, source] of Object.entries(RESOURCE_USAGE_FIELDS)) {
+        // Node documents these three counters as unsupported on Windows even
+        // when libuv returns numeric zero placeholders for them.
+        if (platform === 'win32' && ['majorPageFaults', 'voluntaryContextSwitches', 'involuntaryContextSwitches'].includes(key)) {
+            result.fieldReasons[key] = 'not_supported_on_windows';
+        } else {
+            result[key] = nonnegativeOrNull(raw && raw[source]);
+            if (result[key] === null) result.fieldReasons[key] = 'unavailable_or_invalid';
+        }
+        if (result[key] === null) result.missingFields.push(key);
+    }
+    if (result.missingFields.length) result.reason = 'resource_usage_fields_unavailable';
+    return result;
+}
+
+function createThreadDiagnostics({ now = Date.now, monotonicNow = () => performance.now(),
+    threadCpuUsage = typeof process.threadCpuUsage === 'function' ? process.threadCpuUsage.bind(process) : null,
+    cpuUsage = typeof process.cpuUsage === 'function' ? process.cpuUsage.bind(process) : null,
+    eventLoopUtilization = typeof performance.eventLoopUtilization === 'function' ? performance.eventLoopUtilization.bind(performance) : null,
+    histogramFactory = typeof monitorEventLoopDelay === 'function' ? options => monitorEventLoopDelay(options) : null,
+    resolutionMs = EVENT_LOOP_DELAY_RESOLUTION_MS, resourceUsage = typeof process.resourceUsage === 'function' ? process.resourceUsage.bind(process) : null,
+    memoryUsage = process.memoryUsage, heapStatistics, heapSpaces, identity = getDiagnosticIdentity,
+    resources = readProcessResources, gcFactory = options => createGcTracker(options),
+    pid = process.pid, currentThreadId = threadId, role = isMainThread ? 'main' : 'worker', platform = process.platform, uptime = () => process.uptime() } = {}) {
+    if (!Number.isInteger(resolutionMs) || resolutionMs < 100) throw new RangeError('Event loop delay resolution must be at least 100ms');
+    const diagnosticsStartedAt = now(); const diagnosticsStartTime = monotonicNow();
+    const processStartedAt = Math.round(diagnosticsStartedAt - uptime() * 1000);
+    const safeRole = ['main', 'worker', 'host', 'gateway'].includes(role) ? role : (isMainThread ? 'main' : 'worker');
+    const instanceId = `${safeRole}:${pid}:${currentThreadId}:${diagnosticsStartedAt}`;
+    const gc = gcFactory({ now, monotonicNow, memoryUsage });
+    gc.start();
+    const delay = createEventLoopDelayReader({ histogramFactory, resolutionMs, now, monotonicNow });
+    const sampleThreadCpu = createCpuReader(threadCpuUsage, 'percentSingleCore', 'thread_cpu_usage_unavailable');
+    const sampleProcessCpu = createCpuReader(cpuUsage, 'percentAllCores', 'process_cpu_usage_unavailable');
+    const sampleElu = createEluReader(eventLoopUtilization);
+    let previousSample = null; let disposed = false;
+    return {
+        read({ includeRss = false } = {}) {
+            const sampledAt = now(); const at = monotonicNow();
+            const memory = memoryStats(memoryUsage, heapStatistics, heapSpaces);
+            const { rss, ...threadMemory } = memory;
+            const threadCpu = sampleThreadCpu(at); const eventLoop = sampleElu(at); const eventLoopDelay = delay.read(at, sampledAt);
+            const gcReport = gc.report();
+            const samplingWindow = { sampledAt, previousSampleAt: previousSample ? previousSample.wallTime : null,
+                monotonicStartMs: previousSample ? previousSample.at : null, monotonicEndMs: at,
+                windowMs: previousSample && at > previousSample.at ? at - previousSample.at : null };
+            if (!previousSample || at !== previousSample.at) previousSample = { at, wallTime: sampledAt };
+            const capability = row => ({ supported: row.supported, reason: row.reason });
+            const capabilities = { threadCpu: capability(threadCpu), eventLoop: capability(eventLoop), eventLoopDelay: capability(eventLoopDelay),
+                naturalGc: { supported: gcReport.available, reason: gcReport.available ? null : 'gc_observer_unavailable' },
+                processCpu: { supported: false, reason: 'process_metrics_not_requested' },
+                resourceUsage: { supported: false, reason: 'process_metrics_not_requested' } };
+            const result = { pid, threadId: currentThreadId, role: safeRole, instanceId, processUptimeSeconds: uptime(),
+                threadUptimeSeconds: Math.max(0, at - diagnosticsStartTime) / 1000,
+                nodeVersion: process.version, v8Version: process.versions.v8, processStartedAt, diagnosticsStartedAt,
+                diagnosticIdentity: identity(), samplingWindow, ...threadMemory, gc: gcReport, ...resources(),
+                threadCpu, eventLoop, eventLoopDelay, capabilities };
+            if (includeRss) {
+                result.rss = rss; result.processCpu = sampleProcessCpu(at); result.resourceUsage = readResourceUsage(resourceUsage, platform);
+                capabilities.processCpu = capability(result.processCpu); capabilities.resourceUsage = capability(result.resourceUsage);
+            }
+            return result;
+        },
+        get disposed() { return disposed; },
+        dispose() { if (disposed) return; disposed = true; delay.dispose(); gc.dispose(); },
+    };
+}
+
+// Observe natural GC and delay as soon as this isolate loads the diagnostic module.
+// No extra JS sampling timer is created; CPU/ELU are read at the existing cadence.
+let defaultThreadDiagnostics = createThreadDiagnostics();
+function readThreadMemory(options = {}) {
+    if (defaultThreadDiagnostics.disposed) defaultThreadDiagnostics = createThreadDiagnostics();
+    return defaultThreadDiagnostics.read(options);
 }
 
 // Bounded fan-out prevents a large account list from creating a burst of requests.
@@ -152,44 +344,77 @@ async function mapLimited(items, concurrency, fn) {
 }
 
 function createMemoryDiagnostics({ collect, intervalMs = INTERVAL_MS, maxSamples = MAX_SAMPLES,
-    now = Date.now, setIntervalFn = setInterval, clearIntervalFn = clearInterval } = {}) {
+    maxSerializedBytes = MAX_SERIALIZED_BYTES, now = Date.now, setIntervalFn = setInterval, clearIntervalFn = clearInterval,
+    onDispose = () => defaultThreadDiagnostics.dispose() } = {}) {
+    if (!Number.isInteger(maxSamples) || maxSamples < 1 || !Number.isSafeInteger(maxSerializedBytes) || maxSerializedBytes < 1) {
+        throw new RangeError('Invalid diagnostic retention bounds');
+    }
     const samples = [];
+    let retainedSerializedBytes = 0; let evictedSamples = 0; let oversizedSamples = 0;
     let pending = null;
     let timer = null;
     let disposed = false;
+    function retain(serialized, sampledAt) {
+        let bytes = Buffer.byteLength(serialized, 'utf8');
+        if (bytes > maxSerializedBytes) {
+            oversizedSamples++;
+            serialized = JSON.stringify({ sampledAt, partial: true, reason: 'sample_exceeds_serialized_budget', serializedBytes: bytes });
+            bytes = Buffer.byteLength(serialized, 'utf8');
+        }
+        if (bytes > maxSerializedBytes) return;
+        samples.push({ serialized, bytes }); retainedSerializedBytes += bytes;
+        while (samples.length > maxSamples || retainedSerializedBytes > maxSerializedBytes) {
+            retainedSerializedBytes -= samples.shift().bytes; evictedSamples++;
+        }
+    }
     function sample() {
         if (disposed) return Promise.reject(new Error('内存诊断已停止'));
         if (pending) return pending;
         pending = Promise.resolve().then(collect).then(data => {
             const entry = { ...data, sampledAt: now() };
-            if (!disposed) {
-                samples.push(entry);
-                if (samples.length > maxSamples) samples.splice(0, samples.length - maxSamples);
-            }
-            return entry;
+            const serialized = JSON.stringify(entry);
+            if (!disposed) retain(serialized, entry.sampledAt);
+            // JSON storage keeps callers/collectors from mutating retained state.
+            return JSON.parse(serialized);
         }).finally(() => { pending = null; });
         return pending;
     }
     return {
         sample,
-        report: () => ({ schemaVersion: 2, intervalMs, maxSamples, samples: samples.slice(), notes: [
+        report: () => {
+            const { analyzeDiagnosticHistory } = require('./diagnostic-findings');
+            const snapshots = samples.map(row => JSON.parse(row.serialized));
+            return { schemaVersion: 3, intervalMs, maxSamples, samples: snapshots,
+            analysis: analyzeDiagnosticHistory(snapshots),
+            retention: { maxSerializedBytes, retainedSerializedBytes, evictedSamples, oversizedSamples }, notes: [
         'All memory sizes are bytes; v8HeapStatistics and v8HeapSpaces are numeric snapshots.',
-        'GC metrics start at observingSince on the first read in each thread; earlier collections are unavailable. No forced GC or heap snapshot is taken.',
+        'GC metrics start at observingSince during diagnostic module initialization in each thread; earlier collections are unavailable. No forced GC or heap snapshot is taken.',
         'lastMajorGc is one memory read at asynchronous observer delivery for the latest major entry in that batch, not the exact post-GC heap or proof of a leak; subsequent allocations and GC may already have occurred.',
         'recent GC totals use fixed time buckets and cover approximately windowMs (up to bucketMs shorter); cumulative totals cover all valid events delivered since observation began.',
         'threadUptimeSeconds measures monotonic time since diagnostic module initialization, not exact worker creation time. processStartedAt is an approximate wall-clock process start; pid/threadId and diagnosticsStartedAt identify incarnations.',
+        'CPU cumulative/delta userMicros and systemMicros are microseconds; percent divides delta CPU milliseconds by monotonic windowMs. One fully used core is 100%; process percentAllCores can exceed 100%. Thread CPU uses process.threadCpuUsage only and is unsupported when that API is absent.',
+        'eventLoop activeMs/idleMs and utilization measure event-loop activity, not CPU time. Initial deltas are null until warmup; invalid windows and counter resets require another valid sample.',
+        'eventLoopDelay samples count native histogram observations, not diagnostic reads; nanoseconds are converted to milliseconds. Histograms use resolutionMs >= 100 and reset each sample window. Empty windows return null delays with a reason; monitors do not keep the process alive and disable on dispose.',
+        'resourceUsage contains only fixed process-wide cumulative counters; it and processCpu appear only when includeRss is requested. Missing counters are null with explicit reasons, never fabricated zero values.',
         'Active resource counts and listener counts describe this isolate/process view; resources are type counts only and excess distinct types are grouped in otherCount.',
         'RSS is process-wide; do not sum RSS for threads sharing a pid. arrayBuffers is included in external; do not add them together.',
-        'Samples and bounded GC history reset when the backend restarts.'] }),
+        'History is bounded by maxSamples and retention.maxSerializedBytes (serialized JSON bytes); oldest samples are evicted and a single oversized sample becomes a partial marker if the marker fits. History may cover less than 24 hours.',
+        'Samples and bounded GC history reset when the backend restarts.'] };
+        },
         start() {
             if (timer || disposed) return;
             timer = setIntervalFn(() => { void sample().catch(() => {}); }, intervalMs);
             if (timer && timer.unref) timer.unref();
             void sample().catch(() => {});
         },
-        dispose() { disposed = true; if (timer) clearIntervalFn(timer); timer = null; }
+        dispose() {
+            if (disposed) return;
+            disposed = true; if (timer) clearIntervalFn(timer); timer = null;
+            if (typeof onDispose === 'function') onDispose();
+        },
     };
 }
 
-module.exports = { INTERVAL_MS, MAX_SAMPLES, GC_WINDOW_MS, readThreadMemory, mapLimited, createMemoryDiagnostics,
-    createGcTracker, memoryStats, readProcessResources };
+module.exports = { INTERVAL_MS, MAX_SAMPLES, MAX_SERIALIZED_BYTES, EVENT_LOOP_DELAY_RESOLUTION_MS, GC_WINDOW_MS,
+    readThreadMemory, createThreadDiagnostics, mapLimited, createMemoryDiagnostics, createGcTracker,
+    memoryStats, readProcessResources, readResourceUsage };

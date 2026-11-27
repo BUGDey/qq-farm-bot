@@ -88,7 +88,7 @@ test('process resource fixtures count only bounded types and fixed listener even
 
 test('report v2 explains natural GC approximations and preserves original schema fields', () => {
     const report = createMemoryDiagnostics({ collect: () => ({}) }).report();
-    assert.equal(report.schemaVersion, 2);
+    assert.equal(report.schemaVersion, 3);
     assert.ok(report.notes.some(note => note.includes('asynchronous observer')));
     assert.ok(report.notes.some(note => note.includes('No forced GC')));
     const memory = readThreadMemory();
@@ -150,10 +150,20 @@ test('account worker diagnostics bypass scene and automation locks', async () =>
     let response;
     const context = { getSchedulerRegistrySnapshot: () => ({ schedulerCount: 1, schedulers: [{ taskCount: 2, tasks: [{ running: true }, {}] }] }),
         sendToMaster: data => { response = data; },
+        getAutomation: () => ({}), CONFIG: { platform: 'wx' }, resourcePolicy: {},
+        loginReady: true, isRunning: true, appliedConfigRevision: 0, friendSyncPaused: false, batchInviteRunning: false,
+        unifiedTickRunning: false, farmTaskRunning: false, helpTaskRunning: false, stealTaskRunning: false,
+        ranchAutomationRunning: false, mugeAutomationRunning: false, starActivityClaimRunning: false, harvestSellRunning: false,
+        pendingPermits: new Map(), mugeSubmitted: new Set(), friendOptionsSync: null,
         require(id) {
+            if (id.endsWith('/worker-local-diagnostics')) return { collectWorkerDiagnostics: () => ({ memory: { heapUsed: 42, heapTotal: 80 }, counts: { scheduledTasks: 2, runningTasks: 1, friendsListCache: 2 } }) };
             if (id.endsWith('/memory-diagnostics')) return { readThreadMemory: () => ({ heapUsed: 42 }) };
             if (id.endsWith('/network')) return { getMemoryDiagnostics: () => ({ pending: 1 }) };
-            if (id.endsWith('/friend-land-analyzer')) return { getFriendsListCache: () => [1, 2] };
+            if (id.endsWith('/work-diagnostics')) return { getWorkDiagnostics: () => ({ schemaVersion: 1 }) };
+            if (id.endsWith('/ranch-session')) return { ranchSession: { diagnostics: () => ({ epoch: 1 }) } };
+            if (id.endsWith('/friend-land-analyzer')) return { getFriendCacheDiagnostics: () => ({ friends: 2 }) };
+            if (id.endsWith('/friend-api')) return { getFriendApiDiagnostics: () => ({ visitTokens: 0 }) };
+            if (id.endsWith('/game-resources')) return { getResourceCacheDiagnostics: () => ({ configs: 1 }) };
             throw Error('Must not enter scene');
         } };
     vm.createContext(context); vm.runInContext(source.slice(start, end) + '\n}', context);

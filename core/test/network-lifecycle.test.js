@@ -284,7 +284,7 @@ test('timeout diagnostics include bounded request metadata without bodies or cre
   assert.ok(diagnostic);
   const meta = diagnostic[2];
   assert.equal(meta.requestTrace.length, 64);
-  assert.equal(meta.requestTrace.at(-1).method, 'Stuck');
+  assert.equal(meta.requestTrace.at(-1).method, 'other');
   assert.equal(meta.requestTrace.at(-1).event, 'sent');
   assert.ok(meta.requestTrace.some(item => item.event === 'response'));
   assert.equal(JSON.stringify(meta).includes('secret-body'), false);

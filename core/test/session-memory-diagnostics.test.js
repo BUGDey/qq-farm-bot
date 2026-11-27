@@ -28,7 +28,11 @@ function enhancedMemory(overrides = {}) {
         gc: { available: true, observingSince: 2000, cumulative: { count: 2, durationMs: 3, byKind: { major: { count: 1, durationMs: 2 } } },
             recent: { count: 1, durationMs: 2 }, lastMajorGc: { sampledAt: 3000, heapUsed: 9 }, windowMs: 300000, bucketMs: 10000, bucketCount: 30 },
         activeResources: { available: true, byType: { Timeout: 2 }, otherCount: 0, maxTypes: 64 },
-        listeners: { warning: 1, exit: 2 }, ...overrides };
+        listeners: { warning: 1, exit: 2 },
+        instanceId: 'worker:123:7:2000', diagnosticIdentity: { appVersion: '2.19.3' },
+        threadCpu: { supported: false, reason: 'thread_cpu_usage_unavailable', delta: null, warmupReason: null },
+        eventLoop: { supported: true, reason: null, delta: null, warmupReason: 'first_sample' },
+        eventLoopDelay: { supported: true, reason: 'no_observations', samples: 0, p99Ms: null }, ...overrides };
 }
 
 function hostFixture({ silent = false, schemaVersion = 2, memory = enhancedMemory() } = {}) {
@@ -70,7 +74,7 @@ test('host samples main RSS once, coalesces requests and limits worker concurren
     const [a, b] = await Promise.all([f.dispatch({ role: 'control' }, frame), f.dispatch({ role: 'control' }, frame)]);
     assert.equal(a, b);
     assert.equal(a.partial, false);
-    assert.equal(a.schemaVersion, 2);
+    assert.equal(a.schemaVersion, 3);
     assert.equal(a.main.rss, 100);
     assert.equal(a.main.v8HeapStatistics.heap_size_limit, 999);
     assert.equal(a.main.gc.cumulative.byKind.major.count, 1);
@@ -95,7 +99,7 @@ test('host preserves legacy metrics but marks schema 1 or missing enhanced metri
         const f = hostFixture({ schemaVersion, memory: { heapUsed: 11, heapTotal: 22, external: 33, arrayBuffers: 44 } });
         f.sessions.set('legacy', new f.GatewaySession('FAKE-KEY', 'legacy', 'qq'));
         const result = await f.dispatch({ role: 'control' }, { op: 'memoryDiagnostics' });
-        assert.equal(result.schemaVersion, 2);
+        assert.equal(result.schemaVersion, 3);
         assert.equal(result.partial, true);
         assert.equal(result.sessions[0].reason, 'enhanced_metrics_unavailable');
         assert.equal(result.sessions[0].memory.heapUsed, 11);
@@ -109,7 +113,7 @@ test('host bounds enhanced diagnostic containers and rejects arbitrary credentia
         v8HeapStatistics: { heap_size_limit: Infinity, secret: 'FAKE-TOKEN' },
         v8HeapSpaces: Array.from({ length: 100 }, (_, i) => ({ name: i ? 'old_space' : 'FAKE-TOKEN', space_size: -1, secret: 'FAKE-TOKEN' })),
         activeResources: { available: true, byType: { Timeout: 2, 'FAKE-TOKEN': 7 }, secret: 'FAKE-TOKEN' },
-        listeners: { exit: NaN, warning: -2, secret: 'FAKE-TOKEN' } });
+        listeners: { exit: Number.NaN, warning: -2, secret: 'FAKE-TOKEN' } });
     memory.gc.secret = 'FAKE-TOKEN';
     memory.gc.cumulative.byKind['FAKE-TOKEN'] = { count: 5 };
     memory.gc.lastMajorGc.rss = 999;
@@ -184,7 +188,7 @@ test('gateway diagnostics bypass an unresolved business request and omit RSS', a
     assert.equal(replies[0].result.inFlight, 1);
     assert.equal(replies[0].result.jobs, 1);
     assert.equal(replies[0].result.threadId, 17);
-    assert.equal(replies[0].result.schemaVersion, 2);
+    assert.equal(replies[0].result.schemaVersion, 3);
     assert.equal(replies[0].result.memory.v8HeapStatistics.heap_size_limit, 999);
     assert.equal(replies[0].result.memory.gc.available, true);
     assert.equal(Object.hasOwn(replies[0].result.memory, 'rss'), false);
@@ -197,13 +201,13 @@ test('IPC helper bounds deadlines, closes control client and reports old hosts a
     let mode = 'old';
     ipc.SessionClient.open = async (role, timeout) => {
         assert.equal(role, 'control');
-        assert.ok(timeout <= 3000);
+        assert.ok(timeout <= 5000);
         return { close() { closed++; }, async call(op, params, deadline) {
             assert.equal(op, 'memoryDiagnostics');
-            assert.ok(deadline <= 3000);
+            assert.ok(deadline <= 5000);
             if (mode === 'old') throw new Error('未知的会话操作: memoryDiagnostics FAKE-SECRET');
             if (mode === 'timeout') throw new Error('会话宿主请求超时: memoryDiagnostics');
-            return { schemaVersion: 1, partial: false, sessions: [] };
+            return { schemaVersion: 1, partial: false, main: enhancedMemory(), sessions: [] };
         } };
     };
     try {

@@ -12,6 +12,9 @@ const PRIORITIES = Object.freeze({
 const RESERVED_FOR_CRITICAL = new Set(['farm', 'friend', 'background']);
 
 const priorityContext = new AsyncLocalStorage();
+// Side metadata leaves the gate's public errors and retry behavior unchanged.
+const gateFailures = new WeakMap();
+function getRequestGateFailure(error) { return gateFailures.get(error) || null; }
 
 function normalizePriority(value) {
   const key = String(value || '').toLowerCase();
@@ -190,7 +193,9 @@ function createRequestGate(options = {}) {
   function acquire(priority, acquireOptions = {}) {
     const lane = normalizePriority(priority);
     if (queue.length >= maxQueued) {
-      return Promise.reject(new Error(`请求调度队列已满: queued=${queue.length}`));
+      const error = new Error(`请求调度队列已满: queued=${queue.length}`);
+      gateFailures.set(error, 'queue_full');
+      return Promise.reject(error);
     }
     if (classLimits) {
       const limit = classLimits[lane];
@@ -198,6 +203,7 @@ function createRequestGate(options = {}) {
         const error = new Error(`请求调度队列已满: ${lane}=${countQueued(lane)}`);
         error.errorType = 'gateway_busy';
         error.priority = lane;
+        gateFailures.set(error, 'queue_full');
         return Promise.reject(error);
       }
     }
@@ -212,6 +218,7 @@ function createRequestGate(options = {}) {
           const error = new Error(`请求排队超时（${lane}，${Math.round(timeoutMs / 1000)}s），留到下一轮再试`);
           error.errorType = 'gateway_busy';
           error.priority = lane;
+          gateFailures.set(error, 'queue_timeout');
           reject(error);
           drain();
         }, timeoutMs);
@@ -233,13 +240,24 @@ function createRequestGate(options = {}) {
   function snapshot() {
     const now = Date.now();
     let oldestWaitMs = 0;
+    const byClass = { foreground: { queued: 0, active: 0, oldestWaitMs: 0 },
+      background: { queued: 0, active: 0, oldestWaitMs: 0 },
+      control: { queued: 0, active: 0, oldestWaitMs: 0 } };
+    const requestClass = priority => priority === 'critical' ? 'control' : priority === 'foreground' ? 'foreground' : 'background';
+    for (const [priority, count] of Object.entries(activeByPriority)) byClass[requestClass(priority)].active += count;
     for (const item of queue) {
-      const waited = now - item.enqueuedAt;
+      const waited = Math.max(0, now - item.enqueuedAt);
       if (waited > oldestWaitMs) oldestWaitMs = waited;
+      const lane = byClass[requestClass(item.priority)];
+      lane.queued++;
+      lane.oldestWaitMs = Math.max(lane.oldestWaitMs, waited);
     }
     return {
       active,
       queued: queue.length,
+      maxActive,
+      maxQueued,
+      byClass,
       pacing: { baseMs: sendIntervalBaseMs, jitterMs: sendIntervalJitterMs },
       byPriority: queue.reduce((result, item) => {
         result[item.priority] = (result[item.priority] || 0) + 1;
@@ -248,7 +266,8 @@ function createRequestGate(options = {}) {
       activeByPriority: { ...activeByPriority },
       oldestWaitMs,
       waitingCritical: queue.some(item => item.priority === 'critical'),
-      limits: classLimits ? { ...classLimits, nonForegroundActiveCap, starvationMs, backgroundIdleOnly } : null,
+      limits: classLimits ? { ...Object.fromEntries(Object.entries(classLimits).map(([key, value]) => [key, { ...value }])),
+        nonForegroundActiveCap, starvationMs, backgroundIdleOnly } : null,
     };
   }
 
@@ -267,5 +286,6 @@ module.exports = {
   runWithRequestPriority,
   getRequestPriority,
   createRequestGate,
+  getRequestGateFailure,
   isGatewayBusyError,
 };

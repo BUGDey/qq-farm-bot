@@ -1,12 +1,12 @@
 <script setup lang="ts">
 import { computed, onUnmounted, ref, watch } from 'vue'
-import { useRanchActionLock } from '@/composables/useRanchActionLock'
 import api from '@/api'
+import ExchangePriorityList from '@/components/settings/ExchangePriorityList.vue'
 import BaseButton from '@/components/ui/BaseButton.vue'
 import BaseInput from '@/components/ui/BaseInput.vue'
 import BaseSelect from '@/components/ui/BaseSelect.vue'
 import BaseSwitch from '@/components/ui/BaseSwitch.vue'
-import ExchangePriorityList from '@/components/settings/ExchangePriorityList.vue'
+import { useRanchActionLock } from '@/composables/useRanchActionLock'
 import { useAccountStore } from '@/stores/account'
 import { useToastStore } from '@/stores/toast'
 
@@ -22,36 +22,106 @@ const goodsLoading = ref(false)
 let goodsRequest = 0
 const poopGoods = computed(() => exchangeGoods.value.filter(g => String(g.costItemId) === '7002'))
 const pineGoods = computed(() => exchangeGoods.value.filter(g => String(g.costItemId) === '1008'))
+const active = ref('')
 const strokeFriends = ref<{ gid: string, name: string }[]>([])
 const strokeFriendsLoading = ref(false)
 const strokeFriendsError = ref('')
 let strokeFriendsRequest = 0
+let strokeFriendsController: AbortController | null = null
+let strokeFriendsPoll: ReturnType<typeof setTimeout> | null = null
+let strokeFriendsSyncRequested = false
+let strokeFriendsDeadline = 0
+function cancelStrokeFriends(clear = false) {
+  strokeFriendsRequest++
+  strokeFriendsController?.abort()
+  strokeFriendsController = null
+  if (strokeFriendsPoll !== null)
+    clearTimeout(strokeFriendsPoll)
+  strokeFriendsPoll = null
+  strokeFriendsSyncRequested = false
+  strokeFriendsDeadline = 0
+  strokeFriendsLoading.value = false
+  if (clear) {
+    strokeFriends.value = []
+    strokeFriendsError.value = ''
+  }
+}
 async function loadStrokeFriends(forceSync = false) {
   const accountId = account.currentAccountId
-  if (!accountId)
+  if (!accountId || active.value !== 'daily')
     return
+  if (strokeFriendsPoll !== null)
+    clearTimeout(strokeFriendsPoll)
+  strokeFriendsPoll = null
+  strokeFriendsController?.abort()
   const request = ++strokeFriendsRequest
+  const requestController = new AbortController()
+  strokeFriendsController = requestController
+  if (forceSync) {
+    strokeFriendsSyncRequested = true
+    strokeFriendsDeadline = Date.now() + 240000
+  }
+  const isCurrent = () => request === strokeFriendsRequest
+    && account.currentAccountId === accountId && active.value === 'daily'
   strokeFriendsLoading.value = true
   strokeFriendsError.value = ''
+  let syncing = false
   try {
-    const res = await api.get('/api/friends', {
+    const res = await api.get('/api/friends/options', {
       params: forceSync ? { forceSync: 'true' } : undefined,
       headers: { 'x-account-id': accountId },
+      signal: requestController.signal,
     })
-    if (request !== strokeFriendsRequest)
+    if (!isCurrent())
       return
-    const rows = res.data?.ok ? (res.data.data?.friends || []) : []
-    strokeFriends.value = rows
-      .map((f: any) => ({ gid: String(f?.gid || ''), name: String(f?.nickname || f?.nickName || f?.remark || f?.gid || '') }))
-      .filter((f: { gid: string }) => /^[1-9]\d*$/.test(f.gid))
+    if (!res.data?.ok)
+      throw new Error(res.data?.error || '好友名单读取失败')
+    const state = res.data.data
+    if (!Array.isArray(state?.friends))
+      throw new Error('好友名单返回格式无效')
+    const names = new Map<string, { gid: string, name: string }>()
+    for (const row of state.friends) {
+      const gid = String(row?.gid || '')
+      if (/^[1-9]\d*$/.test(gid))
+        names.set(gid, { gid, name: String(row?.name || row?.nickname || row?.nickName || row?.remark || gid) })
+    }
+    strokeFriends.value = [...names.values()]
+    syncing = state.syncing === true
+    if (syncing) {
+      if (!strokeFriendsDeadline)
+        strokeFriendsDeadline = Date.now() + 240000
+      if (Date.now() >= strokeFriendsDeadline) {
+        syncing = false
+        throw new Error('好友同步仍在处理中，请稍后重试')
+      }
+      strokeFriendsPoll = setTimeout(() => {
+        void loadStrokeFriends()
+      }, 1500)
+    }
+    else {
+      strokeFriendsError.value = String(state.error || '')
+      if (strokeFriendsSyncRequested) {
+        if (strokeFriendsError.value)
+          toast.error(strokeFriendsError.value)
+        else
+          toast.success(`好友名单已同步，共 ${strokeFriends.value.length} 人`)
+      }
+      strokeFriendsSyncRequested = false
+      strokeFriendsDeadline = 0
+    }
   }
   catch (e: any) {
-    if (request === strokeFriendsRequest)
+    if (isCurrent() && e?.code !== 'ERR_CANCELED') {
       strokeFriendsError.value = e?.response?.data?.error || e?.message || '好友名单读取失败'
+      strokeFriendsSyncRequested = false
+      strokeFriendsDeadline = 0
+    }
   }
   finally {
-    if (request === strokeFriendsRequest)
-      strokeFriendsLoading.value = false
+    if (isCurrent()) {
+      strokeFriendsLoading.value = syncing
+      strokeFriendsController = null
+    }
   }
 }
 async function loadExchangeGoods() {
@@ -77,7 +147,6 @@ async function loadExchangeGoods() {
       goodsLoading.value = false
   }
 }
-const active = ref('')
 const loading = ref(false)
 const error = ref('')
 let generation = 0
@@ -222,21 +291,9 @@ function toggleStrokeGid(gid: string) {
   policy.value.strokeIncludeGids = list.includes(gid) ? list.filter(id => id !== gid) : [...list, gid]
 }
 async function syncStrokeFriends() {
-  const accountId = account.currentAccountId
-  if (!accountId || strokeFriendsLoading.value)
+  if (props.readonly || !account.currentAccountId || strokeFriendsLoading.value)
     return
-  strokeFriendsLoading.value = true
-  try {
-    await api.post('/api/friends/clear-cache', {}, { headers: { 'x-account-id': accountId } })
-    await loadStrokeFriends(true)
-    if (!strokeFriendsError.value)
-      toast.success(`好友名单已同步，共 ${strokeFriends.value.length} 人`)
-  }
-  catch (e: any) {
-    strokeFriendsError.value = e?.response?.data?.error || e?.message || '好友同步失败'
-    toast.error(strokeFriendsError.value)
-    strokeFriendsLoading.value = false
-  }
+  await loadStrokeFriends(true)
 }
 async function save() {
   if (props.readonly || !account.currentAccountId || loading.value || pending.has(account.currentAccountId))
@@ -284,7 +341,12 @@ async function save() {
       loading.value = false
   }
 }
+watch(active, (value) => {
+  if (value !== 'daily')
+    cancelStrokeFriends()
+})
 watch(() => account.currentAccountId, () => {
+  cancelStrokeFriends(true)
   generation++
   controller?.abort()
   active.value = ''
@@ -297,6 +359,7 @@ watch(() => account.currentAccountId, () => {
   void load()
 }, { immediate: true, flush: 'sync' })
 onUnmounted(() => {
+  cancelStrokeFriends()
   generation++
   controller?.abort()
 })
@@ -402,16 +465,16 @@ onUnmounted(() => {
                   同步好友
                 </BaseButton>
                 <p v-if="strokeFriendsLoading" class="flex items-center gap-2 text-sm text-gray-500">
-                  <span class="i-svg-spinners-ring-resize animate-spin" />正在读取好友名单…
+                  <span class="i-svg-spinners-ring-resize animate-spin" />正在同步好友名单，完成后自动更新…
                 </p>
-                <p v-else-if="strokeFriendsError" class="rounded-lg bg-red-50 p-3 text-sm text-red-700 dark:bg-red-950/30 dark:text-red-300">
+                <p v-if="strokeFriendsError && !strokeFriendsLoading" class="rounded-lg bg-red-50 p-3 text-sm text-red-700 dark:bg-red-950/30 dark:text-red-300">
                   {{ strokeFriendsError }}
-                  <button class="ml-2 underline" @click="loadStrokeFriends()">重试</button>
+                  <button class="ml-2 underline" @click="syncStrokeFriends">重试</button>
                 </p>
-                <p v-else-if="!strokeFriends.length" class="text-sm text-gray-500">
+                <p v-if="!strokeFriendsLoading && !strokeFriendsError && !strokeFriends.length" class="text-sm text-gray-500">
                   还没有好友名单，点上方「同步好友」从游戏拉取一次。
                 </p>
-                <div v-else class="max-h-64 grid gap-2 overflow-y-auto sm:grid-cols-2">
+                <div v-if="strokeFriends.length" class="max-h-64 grid gap-2 overflow-y-auto sm:grid-cols-2">
                   <button v-for="friend in strokeFriends" :key="friend.gid" type="button" class="min-w-0 flex items-center gap-2 border rounded-lg px-3 py-2 text-left text-sm transition" :class="(policy.strokeIncludeGids || []).includes(friend.gid) ? 'border-[var(--theme-primary)] bg-[color-mix(in_srgb,var(--theme-primary)_10%,transparent)]' : 'border-gray-200 hover:border-[var(--theme-primary)] dark:border-gray-700'" @click="toggleStrokeGid(friend.gid)">
                     <span class="grid h-5 w-5 shrink-0 place-items-center border rounded-full text-xs" :class="(policy.strokeIncludeGids || []).includes(friend.gid) ? 'border-[var(--theme-primary)] bg-[var(--theme-primary)] text-white' : 'border-gray-300 text-transparent dark:border-gray-600'">
                       <span class="i-carbon-checkmark text-sm" />

@@ -53,6 +53,80 @@ const OPERATION_KEYS = [
     'taskClaim', 'sell', 'upgrade', 'tongQiGift'
 ];
 
+async function collectRuntimeDiagnostics({ workers, callWorkerApi, readThreadMemory, collectSystem, collectHost, mapLimited,
+    dataProvider, workerManager, globalLogs, accountLogs, runtimeMode, hostState = {},
+    identity = () => require('./diagnostic-identity').getDiagnosticIdentity(), now = Date.now,
+    monotonicNow = () => require('node:perf_hooks').performance.now() }) {
+    const sampleStartedAt = now();
+    const started = monotonicNow();
+    const componentErrors = [];
+    const entries = Object.entries(workers);
+    const read = async (component, fn) => {
+        try {
+            const value = await fn();
+            if (value == null) throw new Error('diagnostic component unavailable');
+            return value;
+        }
+        catch {
+            componentErrors.push({ component, code: 'LOCAL_COLLECTION_UNAVAILABLE' });
+            return null;
+        }
+    };
+    const main = await read('main', () => readThreadMemory({ includeRss: true }));
+    const diagnosticIdentity = await read('identity', identity);
+    const localCounts = await read('dataProvider', () => dataProvider.getLocalDiagnosticCounts?.() ?? null);
+    const manager = await read('workerManager', () => workerManager.getDiagnosticState?.() ?? null);
+    // Start all remote/local probes together: a slow host must not shift worker
+    // windows by seconds, nor should one component erase the remaining evidence.
+    const systemPromise = read('system', collectSystem);
+    const hostPromise = collectHost ? read('host', collectHost) : Promise.resolve({ enabled: false });
+    const workerPromise = mapLimited(entries, 4, async ([accountId, worker]) => {
+        const requestStartedAt = now();
+        const requestStart = monotonicNow();
+        const base = { accountId, generation: worker.generation,
+            runtimeMode: runtimeMode === 'fork' ? 'fork' : 'thread',
+            pendingRequests: worker.requests ? worker.requests.size : 0,
+            sampleStartedAt: requestStartedAt, queueWaitMs: Math.max(0, requestStart - started) };
+        const finish = result => ({ ...result, sampleCompletedAt: now(),
+            durationMs: Math.max(0, monotonicNow() - requestStart), requestLatencyMs: Math.max(0, monotonicNow() - requestStart) });
+        if (worker.stopping) return finish({ ...base, partial: true, reason: 'stopping', errorCode: 'DIAGNOSTIC_STOPPING' });
+        try {
+            const result = await callWorkerApi(accountId, 'getMemoryDiagnostics', { _timeoutMs: 2000 });
+            if (workers[accountId] !== worker) return finish({ ...base, partial: true, reason: 'worker_replaced',
+                observedGeneration: workers[accountId]?.generation ?? null, errorCode: 'DIAGNOSTIC_WORKER_REPLACED' });
+            if (!result || typeof result !== 'object') return finish({ ...base, partial: true, reason: 'unsupported', errorCode: 'DIAGNOSTIC_UNSUPPORTED' });
+            const componentErrors = (Array.isArray(result.componentErrors) ? result.componentErrors : []).slice(0, 12)
+                .filter(error => error && ['memory', 'network', 'work', 'scene', 'runtime', 'caches', 'schedulers'].includes(error.component))
+                .map(error => ({ component: error.component, code: 'LOCAL_COLLECTION_UNAVAILABLE' }));
+            if (!result.memory && !componentErrors.some(error => error.component === 'memory')) componentErrors.push({ component: 'memory', code: 'LOCAL_COLLECTION_UNAVAILABLE' });
+            const collection = Object.fromEntries(['sampleStartedAt', 'sampleCompletedAt', 'durationMs']
+                .map(key => [key, Number.isFinite(result[key]) && result[key] >= 0 ? result[key] : null]));
+            return finish({ ...result, ...base, collection, partial: result.partial === true || componentErrors.length > 0,
+                componentErrors, errorCode: componentErrors.length ? 'DIAGNOSTIC_COMPONENT_UNAVAILABLE' : null });
+        } catch (error) {
+            const details = require('../session/ipc').diagnosticError(error);
+            return finish({ ...base, partial: true, ...details });
+        }
+    });
+    let [system, host, workerSamples] = await Promise.all([systemPromise, hostPromise, workerPromise]);
+    if (!system) system = { partial: true, reason: 'unavailable', errorCode: 'DIAGNOSTIC_COMPONENT_UNAVAILABLE' };
+    if (!host) host = { partial: true, reason: 'unavailable', errorCode: 'DIAGNOSTIC_COMPONENT_UNAVAILABLE', main: null, counts: null, sessions: [] };
+    if (host.hostInstanceId) {
+        host = { ...host, previousHostInstanceId: hostState.instanceId || null,
+            hostChanged: Boolean(hostState.instanceId && hostState.instanceId !== host.hostInstanceId) };
+        hostState.instanceId = host.hostInstanceId;
+    }
+    const sampleCompletedAt = now();
+    return { sampleStartedAt, sampleCompletedAt, durationMs: Math.max(0, monotonicNow() - started),
+        partial: componentErrors.length > 0 || workerSamples.some(item => item.partial) || host.partial === true || system.partial === true,
+        componentErrors,
+        sampling: { workerConcurrency: 4, workerTimeoutMs: 2000, hostTimeoutMs: collectHost ? 5000 : null,
+            expectedWorkers: entries.length, completedWorkers: workerSamples.filter(row => row.memory).length,
+            partialWorkers: workerSamples.filter(row => row.partial).length },
+        backend: { role: 'backend', diagnosticIdentity, main, system, workers: workerSamples, manager, localCounts,
+            counts: { workers: entries.length, globalLogs: globalLogs.length, accountLogs: accountLogs.length } }, host };
+}
+
 /**
  * 创建运行时引擎
  * @param {object} options
@@ -204,31 +278,13 @@ function createRuntimeEngine(options = {}) {
     };
     const dataProvider = createDataProvider(dataProviderDeps);
     const { createMemoryDiagnostics, readThreadMemory, mapLimited } = require('./memory-diagnostics');
-    const memoryDiagnostics = createMemoryDiagnostics({ collect: async () => {
-        const main = readThreadMemory({ includeRss: true });
-        const system = await require('./system-memory-diagnostics').collectSystemMemoryDiagnostics();
-        const entries = Object.entries(workers);
-        const workerSamples = await mapLimited(entries, 4, async ([accountId, worker]) => {
-            const base = { accountId, generation: worker.generation,
-                pendingRequests: worker.requests ? worker.requests.size : 0 };
-            if (worker.stopping) return { ...base, partial: true, reason: 'stopping' };
-            try {
-                const result = await callWorkerApi(accountId, 'getMemoryDiagnostics', { _timeoutMs: 2000 });
-                if (workers[accountId] !== worker) return { ...base, partial: true, reason: 'worker_replaced' };
-                if (!result || !result.memory) return { ...base, partial: true, reason: 'unsupported' };
-                return { ...base, ...result, partial: false };
-            } catch {
-                return { ...base, partial: true, reason: 'worker_unavailable_or_timeout' };
-            }
-        });
-        const host = managed
-            ? await require('../session/ipc').getHostedMemoryDiagnostics({ timeoutMs: 5000 })
-            : { enabled: false };
-        return { partial: workerSamples.some(item => item.partial) || host.partial === true || system.partial === true,
-            backend: { main, system, workers: workerSamples,
-                counts: { workers: entries.length, globalLogs: globalLogs.length,
-                    accountLogs: accountLogs.length } }, host };
-    } });
+    const diagnosticHostState = {};
+    const memoryDiagnostics = createMemoryDiagnostics({ collect: () => collectRuntimeDiagnostics({
+        workers, callWorkerApi, readThreadMemory, mapLimited, dataProvider, workerManager, globalLogs, accountLogs, runtimeMode,
+        hostState: diagnosticHostState,
+        collectSystem: () => require('./system-memory-diagnostics').collectSystemMemoryDiagnostics(),
+        collectHost: managed ? () => require('../session/ipc').getHostedMemoryDiagnostics({ timeoutMs: 5000 }) : null,
+    }) });
     dataProvider.sampleMemoryDiagnostics = memoryDiagnostics.sample;
     dataProvider.getMemoryDiagnostics = memoryDiagnostics.report;
 
@@ -374,4 +430,4 @@ function createRuntimeEngine(options = {}) {
     };
 }
 
-module.exports = { createRuntimeEngine, _test: { applySessionUptime } };
+module.exports = { createRuntimeEngine, _test: { applySessionUptime, collectRuntimeDiagnostics } };
