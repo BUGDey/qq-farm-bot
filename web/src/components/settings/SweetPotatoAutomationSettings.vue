@@ -41,18 +41,7 @@ function name(id: number) {
       <BaseSwitch v-model="automation.sweet_potato_commission_claim" label="自动领取小铺提成" />
       <BaseInput v-model.number="config.commissionIntervalHours" type="number" label="提成领取间隔（小时）" :min="1" :max="168" />
     </div>
-    <div class="grid gap-3 sm:grid-cols-2">
-      <BaseSwitch v-model="config.compareAt10" label="每日 10:00 比价" />
-      <BaseSwitch v-model="config.compareAtNight" label="晚间出售前重新比价" />
-    </div>
-    <BaseSwitch v-model="automation.sweet_potato_auto_sell" label="晚间卖给价格更高的好友" />
-    <div class="grid gap-3 sm:grid-cols-3">
-      <BaseInput v-model="config.sellTime" type="time" label="出售时间（北京时间）" />
-      <BaseInput v-model.number="config.minFriendPriceDiff" type="number" label="至少比自家高" :min="1" :max="999999" />
-      <BaseInput v-model.number="config.keepCount" type="number" label="保留蜜薯数量" :min="0" :step="1" />
-    </div>
-    <p class="text-xs text-gray-500">10 点比价在 10:00–10:59 执行；出售从设定时间起一小时内尝试，最晚至当日 23:59。每日最多提交一次出售；关闭晚间比价时使用当天比价结果，无更高价好友则不卖。</p>
-    <BaseSwitch v-model="automation.sweet_potato_auto_exchange" label="每日售出后自动兑换" />
+    <BaseSwitch v-model="automation.sweet_potato_auto_exchange" label="售出后自动兑换" />
     <div class="space-y-2">
       <div class="flex items-center justify-between gap-3">
         <span class="text-sm font-medium">商品兑换优先级</span>

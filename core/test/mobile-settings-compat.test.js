@@ -135,9 +135,8 @@ test('GET settings route supplies the App aliases from the actual account config
   assert.equal(res.body.data.intervals.friendMin, 61);
   assert.equal(res.body.data.intervals.friendMax, 67);
   assert.equal(res.body.data.sweetPotatoAutomation.commissionIntervalHours, 6);
-  await f.provider.saveSettings(f.id, { sweetPotatoAutomation: { sellTime: '22:30', keepCount: 12, exchangePriority: [] } });
-  assert.equal(store.getSweetPotatoAutomation(f.id).sellTime, '22:30');
-  assert.equal(store.getSweetPotatoAutomation(f.id).keepCount, 12);
+  await f.provider.saveSettings(f.id, { sweetPotatoAutomation: { commissionIntervalHours: 12, exchangePriority: [] } });
+  assert.equal(store.getSweetPotatoAutomation(f.id).commissionIntervalHours, 12);
   assert.deepEqual(store.getSweetPotatoAutomation(f.id).exchangePriority, []);
   await f.provider.saveSettings(f.id, appRoundTrip(res.body.data));
   assert.equal(store.getIntervals(f.id).helpMin, 61);

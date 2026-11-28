@@ -12,12 +12,19 @@ function registerAdminLogRoutes({ app, provider, requireAdminRole, sendProviderE
   // Diagnostics contain all accounts: fail closed if the role guard is unavailable.
   const diagnosticsAdmin = typeof requireAdminRole === 'function' ? requireAdminRole
     : (req, res) => res.status(403).json({ ok: false, error: '需要管理员权限' });
-  app.get('/api/admin/diagnostics/memory', diagnosticsAdmin, (req, res) => {
-    if (!provider || typeof provider.getMemoryDiagnostics !== 'function') {
-      return res.status(503).json({ ok: false, error: '内存诊断尚未就绪' });
-    }
+  app.get('/api/admin/diagnostics/memory', diagnosticsAdmin, async (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
-    return res.json({ ok: true, data: provider.getMemoryDiagnostics() });
+    try {
+      if (!provider || typeof provider.getMemoryDiagnostics !== 'function') {
+        return res.status(503).json({ ok: false, error: '内存诊断尚未就绪' });
+      }
+      const data = req.query?.summary === '1'
+        ? await provider.getMemoryDiagnostics({ summary: true })
+        : await provider.getMemoryDiagnostics();
+      return res.json({ ok: true, data });
+    } catch {
+      return res.status(503).json({ ok: false, error: '读取内存诊断失败，请稍后重试' });
+    }
   });
   app.post('/api/admin/diagnostics/memory/sample', diagnosticsAdmin, async (req, res) => {
     try {

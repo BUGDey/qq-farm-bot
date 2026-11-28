@@ -164,6 +164,25 @@ function runtimeCollector() {
         './auto-code-refresh', './data-provider', './relogin-reminder', './runtime-state', './worker-manager', './resource-policy'].map(name => [name, {}]));
     return load('../src/runtime/runtime-engine', stubs)._test.collectRuntimeDiagnostics;
 }
+test('runtime global deadline bounds many workers and deduplicates real stuck probes across rounds', async () => {
+    const collect = runtimeCollector(); let calls = 0; let hostCalls = 0;
+    const options = runtimeOptions({ deadlineMs: 30, workerTimeoutMs: 2000,
+        workers: Object.fromEntries(Array.from({ length: 80 }, (_, i) => [String(i), { generation: 1 }])),
+        callWorkerApi: () => { calls++; return new Promise(() => {}); },
+        collectHost: () => { hostCalls++; return new Promise(() => {}); },
+    });
+    const started = Date.now();
+    const first = await collect(options);
+    assert.ok(Date.now() - started < 1000);
+    assert.equal(first.partial, true); assert.equal(first.backend.workers.length, 80);
+    assert.equal(calls, 4); assert.equal(first.sampling.inFlightWorkers, 4);
+    assert.ok(first.backend.workers.some(row => row.reason === 'collection_deadline'));
+    assert.ok(first.componentErrors.some(row => row.component === 'host' && row.reason === 'collection_deadline'));
+    const next = await collect(options);
+    assert.equal(calls, 4); assert.equal(hostCalls, 1);
+    assert.ok(next.backend.workers.every(row => ['collection_in_flight', 'collection_busy'].includes(row.reason)));
+});
+
 function runtimeOptions(overrides = {}) {
     return { workers: { a: { generation: 1, requests: new Map() } },
         callWorkerApi: async () => ({ memory: memory(), partial: false }),

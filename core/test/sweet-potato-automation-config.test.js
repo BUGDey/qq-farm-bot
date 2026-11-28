@@ -20,20 +20,19 @@ test('defaults preserve opt-in switches and distinguish default from empty excha
     }
 });
 
-test('normalization validates strict booleans, bounded integer numbers, time and ordered unique IDs', () => {
+test('normalization validates strict booleans, bounded integer numbers and ordered unique IDs', () => {
     assert.deepEqual(normalize({ enabled: 'true', compareAt10: 1, compareAtNight: true, commissionIntervalHours: 0,
         sellTime: '24:00', minFriendPriceDiff: -1, keepCount: -4, exchangePriority: ['6', 2, 6, -1, 1.2, 'x'] }),
-    { ...defaults, enabled: false, compareAtNight: true, commissionIntervalHours: 1, exchangePriority: [6, 2] });
+    { ...defaults, enabled: false, commissionIntervalHours: 1, exchangePriority: [6, 2] });
     assert.equal(normalize({ commissionIntervalHours: Infinity }).commissionIntervalHours, 6);
-    assert.equal(normalize({ keepCount: '12.9', sellTime: '09:05' }).keepCount, 12);
-    assert.equal(normalize({ sellTime: '9:05' }).sellTime, '23:00');
+    assert.deepEqual(Object.keys(normalize()).sort(), ['commissionIntervalHours', 'enabled', 'exchangePriority']);
 });
 
 test('partial patch merges config without changing unrelated automation or sharing arrays', () => {
-    store.applyConfigSnapshot({ automation: { farm: true }, sweetPotatoAutomation: { enabled: false, keepCount: 23, exchangePriority: [6, 2] } }, { accountId: 'one', persist: false });
+    store.applyConfigSnapshot({ automation: { farm: true }, sweetPotatoAutomation: { enabled: false, exchangePriority: [6, 2] } }, { accountId: 'one', persist: false });
     store.applyConfigSnapshot({ sweetPotatoAutomation: { commissionIntervalHours: 8 } }, { accountId: 'one', persist: false });
     const actual = store.getSweetPotatoAutomation('one');
-    assert.deepEqual(actual, { ...defaults, enabled: false, keepCount: 23, commissionIntervalHours: 8, exchangePriority: [6, 2] });
+    assert.deepEqual(actual, { ...defaults, enabled: false, commissionIntervalHours: 8, exchangePriority: [6, 2] });
     actual.exchangePriority.push(3);
     store.getConfigSnapshot('one').sweetPotatoAutomation.exchangePriority.push(4);
     assert.deepEqual(store.getSweetPotatoAutomation('one').exchangePriority, [6, 2]);
@@ -79,10 +78,10 @@ test('runtime refuses corrupt state and failed pre-submit writes', () => {
 });
 
 test('default account plans carry configuration with isolated ordered lists', () => {
-    store.setUserDefaultAccountPlan('sweet-user', { sweetPotatoAutomation: { sellTime: '22:30', exchangePriority: [8, 7] } });
+    store.setUserDefaultAccountPlan('sweet-user', { sweetPotatoAutomation: { commissionIntervalHours: 12, exchangePriority: [8, 7] } });
     const account = store.addOrUpdateAccount({ username: 'sweet-user', name: 'offline test', code: 'offline-test' }).accounts.at(-1);
     assert.deepEqual(store.getSweetPotatoAutomation(account.id).exchangePriority, [8, 7]);
-    assert.equal(store.getSweetPotatoAutomation(account.id).sellTime, '22:30');
+    assert.equal(store.getSweetPotatoAutomation(account.id).commissionIntervalHours, 12);
     const plan = store.getUserDefaultAccountPlan('sweet-user');
     plan.config.sweetPotatoAutomation.exchangePriority.push(3);
     assert.deepEqual(store.getUserDefaultAccountPlan('sweet-user').config.sweetPotatoAutomation.exchangePriority, [8, 7]);

@@ -56,7 +56,7 @@ function registerAdminWishShareActivityRoutes({ app, provider, getAccountIdFromR
     } catch (error) { sendProviderError(res, error); }
   });
   for (const [slug, getter, operator, actions] of [
-    ['sweet-potato', 'getSweetPotatoActivity', 'operateSweetPotato', ['claim', 'commission', 'sell', 'exchange', 'quotes', 'records']],
+    ['sweet-potato', 'getSweetPotatoActivity', 'operateSweetPotato', ['claim', 'commission', 'sell', 'exchange', 'records']],
     ['wish-sign', 'getWishSignActivity', 'operateWishSign', ['draw', 'claim']],
     ['share-reward', 'getShareRewardActivity', 'operateShareReward', ['daily', 'share', 'milestones']],
   ]) {

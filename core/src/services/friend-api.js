@@ -743,47 +743,47 @@ async function enterFriendFarm(gid) {
   const tokens = visitTokensByGid.get(visitKey) || [];
   tokens.push(visitToken);
   visitTokensByGid.set(visitKey, tokens);
-  const payload = types.VisitEnterRequest.encode(
-    types.VisitEnterRequest.create({ host_gid: toLong(gid), reason: 2 })
-  ).finish();
-  let body;
   try {
-    ({ body } = await sendMsgAsync('gamepb.visitpb.VisitService', 'Enter', payload));
+    const payload = types.VisitEnterRequest.encode(
+      types.VisitEnterRequest.create({ host_gid: toLong(gid), reason: 2 })
+    ).finish();
+    const { body } = await sendMsgAsync('gamepb.visitpb.VisitService', 'Enter', payload);
+    const reply = types.VisitEnterReply.decode(body);
+
+    // Extract dog info (try both parsed field and raw bytes)
+    const dogInfo = parseBriefDogInfoBytes(reply.brief_dog_info) ||
+                    extractVisitEnterBriefDogInfo(body);
+    if (dogInfo) {
+      reply.__briefDogInfo = dogInfo;
+    }
+    const accountId = process.env.FARM_ACCOUNT_ID || '';
+    updateFriendDogInfoCache(accountId, gid, {
+      dogId: toNum(dogInfo && dogInfo.dogId),
+      dogName: getDogName(dogInfo && dogInfo.dogId),
+    });
+    networkEvents.emit('friendLandsObserved', {
+      gid: toNum(gid),
+      name: reply.basic && reply.basic.name || '',
+      lands: reply.lands || [],
+      source: 'visit_enter',
+    });
+
+    return reply;
   } catch (error) {
+    const pending = (visitTokensByGid.get(visitKey) || []).filter(token => token !== visitToken);
+    if (pending.length > 0) visitTokensByGid.set(visitKey, pending);
+    else visitTokensByGid.delete(visitKey);
     releaseFriendVisitSession(visitToken);
-    const pending = visitTokensByGid.get(visitKey) || [];
-    visitTokensByGid.set(visitKey, pending.filter(token => token !== visitToken));
     throw error;
   }
-  const reply = types.VisitEnterReply.decode(body);
-
-  // Extract dog info (try both parsed field and raw bytes)
-  const dogInfo = parseBriefDogInfoBytes(reply.brief_dog_info) ||
-                  extractVisitEnterBriefDogInfo(body);
-  if (dogInfo) {
-    reply.__briefDogInfo = dogInfo;
-  }
-  const accountId = process.env.FARM_ACCOUNT_ID || '';
-  updateFriendDogInfoCache(accountId, gid, {
-    dogId: toNum(dogInfo && dogInfo.dogId),
-    dogName: getDogName(dogInfo && dogInfo.dogId),
-  });
-  networkEvents.emit('friendLandsObserved', {
-    gid: toNum(gid),
-    name: reply.basic && reply.basic.name || '',
-    lands: reply.lands || [],
-    source: 'visit_enter',
-  });
-
-  return reply;
 }
 
 /** Leave a friend's farm. */
 async function leaveFriendFarm(gid) {
-  const payload = types.VisitLeaveRequest.encode(
-    types.VisitLeaveRequest.create({ host_gid: toLong(gid) })
-  ).finish();
   try {
+    const payload = types.VisitLeaveRequest.encode(
+      types.VisitLeaveRequest.create({ host_gid: toLong(gid) })
+    ).finish();
     await sendMsgAsync('gamepb.visitpb.VisitService', 'Leave', payload);
   } catch (_) {
     // Ignore leave errors

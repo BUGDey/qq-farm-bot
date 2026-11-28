@@ -53,29 +53,46 @@ const OPERATION_KEYS = [
     'taskClaim', 'sell', 'upgrade', 'tongQiGift'
 ];
 
+// Keep real requests in flight until settlement, even after the reader deadline.
+const diagnosticCollections = new WeakMap();
 async function collectRuntimeDiagnostics({ workers, callWorkerApi, readThreadMemory, collectSystem, collectHost, mapLimited,
     dataProvider, workerManager, globalLogs, accountLogs, runtimeMode, hostState = {},
     identity = () => require('./diagnostic-identity').getDiagnosticIdentity(), now = Date.now,
-    monotonicNow = () => require('node:perf_hooks').performance.now() }) {
+    monotonicNow = () => require('node:perf_hooks').performance.now(), deadlineMs = 8000, workerTimeoutMs = 2000 }) {
     const sampleStartedAt = now();
     const started = monotonicNow();
+    const realNow = () => require('node:perf_hooks').performance.now();
+    const deadline = realNow() + deadlineMs;
+    let state = diagnosticCollections.get(workers);
+    if (!state) { state = { components: new Map(), workers: new Map() }; diagnosticCollections.set(workers, state); }
+    const remaining = () => Math.max(0, deadline - realNow());
+    const wait = (promise, ms, reason) => new Promise((resolve, reject) => {
+        const timer = setTimeout(() => reject(Object.assign(new Error(reason), { diagnosticReason: reason })), Math.max(1, ms));
+        promise.then(value => { clearTimeout(timer); resolve(value); }, error => { clearTimeout(timer); reject(error); });
+    });
     const componentErrors = [];
     const entries = Object.entries(workers);
     const read = async (component, fn) => {
         try {
-            const value = await fn();
+            if (!remaining()) throw Object.assign(new Error('deadline'), { diagnosticReason: 'collection_deadline' });
+            if (state.components.has(component)) throw Object.assign(new Error('in flight'), { diagnosticReason: 'collection_in_flight' });
+            const probe = Promise.resolve().then(fn);
+            state.components.set(component, probe);
+            const cleanup = () => { if (state.components.get(component) === probe) state.components.delete(component); };
+            probe.then(cleanup, cleanup);
+            const value = await wait(probe, remaining(), 'collection_deadline');
             if (value == null) throw new Error('diagnostic component unavailable');
             return value;
         }
-        catch {
-            componentErrors.push({ component, code: 'LOCAL_COLLECTION_UNAVAILABLE' });
+        catch (error) {
+            componentErrors.push({ component, code: 'LOCAL_COLLECTION_UNAVAILABLE', reason: error.diagnosticReason || 'unavailable' });
             return null;
         }
     };
-    const main = await read('main', () => readThreadMemory({ includeRss: true }));
-    const diagnosticIdentity = await read('identity', identity);
-    const localCounts = await read('dataProvider', () => dataProvider.getLocalDiagnosticCounts?.() ?? null);
-    const manager = await read('workerManager', () => workerManager.getDiagnosticState?.() ?? null);
+    const mainPromise = read('main', () => readThreadMemory({ includeRss: true }));
+    const identityPromise = read('identity', identity);
+    const localCountsPromise = read('dataProvider', () => dataProvider.getLocalDiagnosticCounts?.() ?? null);
+    const managerPromise = read('workerManager', () => workerManager.getDiagnosticState?.() ?? null);
     // Start all remote/local probes together: a slow host must not shift worker
     // windows by seconds, nor should one component erase the remaining evidence.
     const systemPromise = read('system', collectSystem);
@@ -90,8 +107,17 @@ async function collectRuntimeDiagnostics({ workers, callWorkerApi, readThreadMem
         const finish = result => ({ ...result, sampleCompletedAt: now(),
             durationMs: Math.max(0, monotonicNow() - requestStart), requestLatencyMs: Math.max(0, monotonicNow() - requestStart) });
         if (worker.stopping) return finish({ ...base, partial: true, reason: 'stopping', errorCode: 'DIAGNOSTIC_STOPPING' });
+        const partial = reason => finish({ ...base, partial: true, reason, errorCode: 'DIAGNOSTIC_' + reason.toUpperCase() });
+        if (!remaining()) return partial('collection_deadline');
+        if (state.workers.has(worker)) return partial('collection_in_flight');
+        if (state.workers.size >= 4) return partial('collection_busy');
         try {
-            const result = await callWorkerApi(accountId, 'getMemoryDiagnostics', { _timeoutMs: 2000 });
+            const timeoutMs = Math.max(1, Math.min(workerTimeoutMs, remaining()));
+            const probe = Promise.resolve().then(() => callWorkerApi(accountId, 'getMemoryDiagnostics', { _timeoutMs: timeoutMs }));
+            state.workers.set(worker, probe);
+            const cleanup = () => { if (state.workers.get(worker) === probe) state.workers.delete(worker); };
+            probe.then(cleanup, cleanup);
+            const result = await wait(probe, timeoutMs, timeoutMs < workerTimeoutMs ? 'collection_deadline' : 'worker_timeout');
             if (workers[accountId] !== worker) return finish({ ...base, partial: true, reason: 'worker_replaced',
                 observedGeneration: workers[accountId]?.generation ?? null, errorCode: 'DIAGNOSTIC_WORKER_REPLACED' });
             if (!result || typeof result !== 'object') return finish({ ...base, partial: true, reason: 'unsupported', errorCode: 'DIAGNOSTIC_UNSUPPORTED' });
@@ -104,11 +130,12 @@ async function collectRuntimeDiagnostics({ workers, callWorkerApi, readThreadMem
             return finish({ ...result, ...base, collection, partial: result.partial === true || componentErrors.length > 0,
                 componentErrors, errorCode: componentErrors.length ? 'DIAGNOSTIC_COMPONENT_UNAVAILABLE' : null });
         } catch (error) {
+            if (error.diagnosticReason) return partial(error.diagnosticReason);
             const details = require('../session/ipc').diagnosticError(error);
             return finish({ ...base, partial: true, ...details });
         }
     });
-    let [system, host, workerSamples] = await Promise.all([systemPromise, hostPromise, workerPromise]);
+    let [system, host, workerSamples, main, diagnosticIdentity, localCounts, manager] = await Promise.all([systemPromise, hostPromise, workerPromise, mainPromise, identityPromise, localCountsPromise, managerPromise]);
     if (!system) system = { partial: true, reason: 'unavailable', errorCode: 'DIAGNOSTIC_COMPONENT_UNAVAILABLE' };
     if (!host) host = { partial: true, reason: 'unavailable', errorCode: 'DIAGNOSTIC_COMPONENT_UNAVAILABLE', main: null, counts: null, sessions: [] };
     if (host.hostInstanceId) {
@@ -120,7 +147,7 @@ async function collectRuntimeDiagnostics({ workers, callWorkerApi, readThreadMem
     return { sampleStartedAt, sampleCompletedAt, durationMs: Math.max(0, monotonicNow() - started),
         partial: componentErrors.length > 0 || workerSamples.some(item => item.partial) || host.partial === true || system.partial === true,
         componentErrors,
-        sampling: { workerConcurrency: 4, workerTimeoutMs: 2000, hostTimeoutMs: collectHost ? 5000 : null,
+        sampling: { deadlineMs, deadlineReached: remaining() <= 0, inFlightWorkers: state.workers.size, workerConcurrency: 4, workerTimeoutMs, hostTimeoutMs: collectHost ? 5000 : null,
             expectedWorkers: entries.length, completedWorkers: workerSamples.filter(row => row.memory).length,
             partialWorkers: workerSamples.filter(row => row.partial).length },
         backend: { role: 'backend', diagnosticIdentity, main, system, workers: workerSamples, manager, localCounts,
@@ -279,14 +306,15 @@ function createRuntimeEngine(options = {}) {
     const dataProvider = createDataProvider(dataProviderDeps);
     const { createMemoryDiagnostics, readThreadMemory, mapLimited } = require('./memory-diagnostics');
     const diagnosticHostState = {};
-    const memoryDiagnostics = createMemoryDiagnostics({ collect: () => collectRuntimeDiagnostics({
+    const memoryDiagnostics = createMemoryDiagnostics({ storageDir: require('../config/runtime-paths').getDataFile('diagnostics'), collect: () => collectRuntimeDiagnostics({
         workers, callWorkerApi, readThreadMemory, mapLimited, dataProvider, workerManager, globalLogs, accountLogs, runtimeMode,
         hostState: diagnosticHostState,
         collectSystem: () => require('./system-memory-diagnostics').collectSystemMemoryDiagnostics(),
         collectHost: managed ? () => require('../session/ipc').getHostedMemoryDiagnostics({ timeoutMs: 5000 }) : null,
     }) });
     dataProvider.sampleMemoryDiagnostics = memoryDiagnostics.sample;
-    dataProvider.getMemoryDiagnostics = memoryDiagnostics.report;
+    dataProvider.getMemoryDiagnostics = options => memoryDiagnostics.report(options);
+    dataProvider.getMemoryDiagnosticsSummary = () => memoryDiagnostics.report({ summary: true });
 
     // 绑定全局日志事件
     runtimeEvents.on('log', (entry) => {

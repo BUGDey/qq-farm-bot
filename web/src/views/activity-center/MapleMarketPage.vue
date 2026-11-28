@@ -15,7 +15,6 @@ import { isWithinActivityWindowMs, SWEET_POTATO_ACTIVITY_WINDOW } from '@/consta
 import { getMapleMarketErrorMessage } from '@/utils/maple-market-api'
 import './maple-market-theme.css'
 import ActivityRulesDialog from '@/components/activity/ActivityRulesDialog.vue'
-import MapleMarketCompare from '@/components/activity/MapleMarketCompare.vue'
 import CommerceItemImage from '@/components/commerce/CommerceItemImage.vue'
 import PurchaseDialog from '@/components/commerce/PurchaseDialog.vue'
 import EmptyState from '@/components/ui/EmptyState.vue'
@@ -79,7 +78,7 @@ interface PurchaseRecord {
   commission: number
 }
 
-type MainTab = 'shop' | 'exchange' | 'compare'
+type MainTab = 'shop' | 'exchange'
 
 defineEmits<{ back: [] }>()
 
@@ -115,7 +114,6 @@ let lifecycle = new AbortController()
 const tabs = computed<Array<{ key: MainTab, label: string, dot?: boolean }>>(() => [
   { key: 'shop', label: '红薯小铺', dot: !!(state.value?.canClaimSeed || state.value?.canClaimCommission) },
   { key: 'exchange', label: '兑换商店' },
-  { key: 'compare', label: '好友比价' },
 ])
 
 const periodText = computed(() => state.value
@@ -303,6 +301,7 @@ async function openPurchaseLog() {
     const { data } = await api.post('/api/activity/sweet-potato/operate', { action: 'records' }, {
       headers: { 'x-account-id': String(accountId) },
       skipErrorToast: true,
+      timeout: 60_000,
       signal,
     } as any)
     if (signal.aborted)
@@ -338,7 +337,7 @@ async function request(action: 'read' | 'claim' | 'commission' | 'sell' | 'excha
   const revision = ++sequence
   pending.value = action
   error.value = ''
-  const options = { headers: { 'x-account-id': String(accountId) }, skipErrorToast: true, signal: lifecycle.signal } as any
+  const options = { headers: { 'x-account-id': String(accountId) }, skipErrorToast: true, timeout: 60_000, signal: lifecycle.signal } as any
   const path = '/api/activity/sweet-potato'
   try {
     if (action === 'claim') {
@@ -697,10 +696,6 @@ onUnmounted(() => {
                 <p v-else class="maple-cashier__empty">
                   {{ state.phase !== 'active' ? '当前阶段已停止收购蜜薯' : '暂无可出售的蜜薯，收获后再来' }}
                 </p>
-                <button v-if="state.phase === 'active'" type="button" class="maple-link" :disabled="!!pending" @click="activeTab = 'compare'">
-                  好友出价可能更高，去比价
-                  <span class="i-carbon-arrow-right" aria-hidden="true" />
-                </button>
               </section>
             </aside>
           </div>
@@ -751,25 +746,6 @@ onUnmounted(() => {
                 </div>
               </li>
             </ul>
-          </section>
-
-          <!-- Tab 3: 好友比价（保持挂载，切换页签不中断后台查价） -->
-          <section v-show="activeTab === 'compare'">
-            <MapleMarketCompare
-              v-if="state.phase === 'active' && currentAccountId"
-              :key="currentAccountId"
-              :account-id="currentAccountId"
-              :own-quote="state.quote"
-              :stock="state.sellableCropStock"
-              :activity-busy="!!pending"
-              @sold="request()"
-            />
-            <EmptyState
-              v-else
-              title="当前阶段暂不支持好友比价"
-              description="仅活动进行期间可查询并出售给好友红薯小铺"
-              icon="i-carbon-time"
-            />
           </section>
         </template>
       </main>
@@ -1384,35 +1360,6 @@ onUnmounted(() => {
   background: var(--ui-surface-soft);
   font-size: 13px;
   text-align: center;
-}
-
-.maple-link {
-  display: inline-flex;
-  align-self: center;
-  align-items: center;
-  gap: 4px;
-  padding: 2px 4px;
-  border: 0;
-  border-radius: 6px;
-  color: var(--ui-muted);
-  background: transparent;
-  font: inherit;
-  font-size: 12px;
-  cursor: pointer;
-}
-
-.maple-link:hover:not(:disabled) {
-  color: var(--ui-primary);
-}
-
-.maple-link:focus-visible {
-  outline: 2px solid var(--ui-primary);
-  outline-offset: 2px;
-}
-
-.maple-link:disabled {
-  cursor: not-allowed;
-  opacity: 0.5;
 }
 
 /* —— 兑换商店 —— */

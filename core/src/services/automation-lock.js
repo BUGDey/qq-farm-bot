@@ -32,6 +32,8 @@ class AutomationBusyError extends Error {
 
 const heldStore = new AsyncLocalStorage();
 const locks = new Map();
+// 手动意图登记：auto 任务拿锁前检查，已有手动排队时主动让路；不抢占已持锁任务。
+const manualIntents = new Map();
 let diagnosticGeneration = 0;
 
 function getAutomationLockDiagnostics() {
@@ -70,7 +72,7 @@ function getLock(key) {
     return lock;
 }
 
-function takeTurn(lock, timeoutMs, name, requestGeneration) {
+function takeTurn(lock, timeoutMs, name, requestGeneration, priority) {
     if (!lock.locked) {
         lock.locked = true;
         lock.current = name;
@@ -81,7 +83,7 @@ function takeTurn(lock, timeoutMs, name, requestGeneration) {
         return Promise.reject(new AutomationBusyError(`自动任务排队过多（${lock.waiters.length}），本轮跳过`));
     }
     return new Promise((resolve, reject) => {
-        const waiter = { resolve, timer: null, queuedAt: workDiagnostics.now() };
+        const waiter = { resolve, timer: null, queuedAt: workDiagnostics.now(), priority };
         const finish = (fn, value) => {
             if (waiter.timer) {
                 clearTimeout(waiter.timer);
@@ -104,7 +106,13 @@ function takeTurn(lock, timeoutMs, name, requestGeneration) {
         }, waitMs);
         // 不阻止进程退出
         if (waiter.timer.unref) waiter.timer.unref();
-        lock.waiters.push(waiter);
+        // 手动优先：只在入队时插到普通等待者前面；releaseTurn 的交接语义保持不变。
+        if (priority === 'manual') {
+            const firstNormal = lock.waiters.findIndex(w => w.priority !== 'manual');
+            if (firstNormal >= 0) lock.waiters.splice(firstNormal, 0, waiter);
+            else lock.waiters.push(waiter);
+        }
+        else lock.waiters.push(waiter);
     });
 }
 
@@ -168,7 +176,7 @@ function runWithTimeout(task, timeoutMs, name, entry) {
  * 在全局互斥锁内执行一个自动任务。
  * @param {string} name 任务名（用于日志/诊断）
  * @param {() => Promise<any>|any} task 任务体
- * @param {{key?: string, accountId?: string, lockTimeoutMs?: number, taskTimeoutMs?: number}} [options]
+ * @param {{key?: string, accountId?: string, lockTimeoutMs?: number, taskTimeoutMs?: number, priority?: 'manual'}} [options]
  */
 async function withAutomationLock(name, task, options = {}) {
     if (typeof task !== 'function') throw new TypeError('withAutomationLock 需要一个函数');
@@ -177,6 +185,7 @@ async function withAutomationLock(name, task, options = {}) {
     const requestedAt = workDiagnostics.now();
     const requestGeneration = diagnosticGeneration;
     workDiagnostics.record('automation', label, 'requested');
+    const priority = options.priority === 'manual' ? 'manual' : 'normal';
 
     // 可重入：同一 async 调用链里已经持有该账号的锁。
     // 必须同时检查 active：锁释放后，原来的 async 上下文（例如任务里注册的定时器、
@@ -194,8 +203,15 @@ async function withAutomationLock(name, task, options = {}) {
         }
     }
 
+    // 手动最高优先级：有手动意图登记时，新来的自动任务直接本轮让路（不排队、不抢占）。
+    // 已经持锁的自动任务不会被中断；manual 以 priority 入队，当前任务释放后第一时间交接。
+    if (priority !== 'manual' && hasManualIntent(key)) {
+        if (requestGeneration === diagnosticGeneration) workDiagnostics.record('automation', label, 'manualYield');
+        throw new AutomationBusyError('手动操作进行中，自动任务本轮让路');
+    }
+
     const lock = getLock(key);
-    await takeTurn(lock, options.lockTimeoutMs, label, requestGeneration);
+    await takeTurn(lock, options.lockTimeoutMs, label, requestGeneration, priority);
 
     const nextHeld = new Map(held || []);
     const acquiredAt = workDiagnostics.now();
@@ -248,6 +264,27 @@ function isAutomationBusy(accountId) {
     return !!(lock && (lock.locked || lock.waiters.length > 0));
 }
 
+/**
+ * 手动操作意图登记：网页上用户手动点击查询/比价时调用，auto 任务拿锁前据此让路。
+ * 幂等计数，多次 begin/end 成对；超时兜底由调用方 finally 保证 end 一定被调用。
+ */
+function beginManualIntent(accountId) {
+    const key = String(accountId || process.env.FARM_ACCOUNT_ID || 'default');
+    manualIntents.set(key, (manualIntents.get(key) || 0) + 1);
+}
+
+function endManualIntent(accountId) {
+    const key = String(accountId || process.env.FARM_ACCOUNT_ID || 'default');
+    const next = (manualIntents.get(key) || 0) - 1;
+    if (next > 0) manualIntents.set(key, next);
+    else manualIntents.delete(key);
+}
+
+function hasManualIntent(accountId) {
+    const key = String(accountId || process.env.FARM_ACCOUNT_ID || 'default');
+    return (manualIntents.get(key) || 0) > 0;
+}
+
 /** 诊断快照：后台可展示"当前在跑什么、排队几个" */
 function getAutomationLockStats() {
     const result = [];
@@ -269,6 +306,7 @@ function resetAutomationLocks() {
     diagnosticGeneration++;
     workDiagnostics.clearActive('automation');
     locks.clear();
+    manualIntents.clear();
 }
 
 module.exports = {
@@ -277,6 +315,9 @@ module.exports = {
     // Fire-and-forget work must queue independently, never borrow its creator's lease.
     detachedAutomation: task => heldStore.exit(task),
     isAutomationBusy,
+    beginManualIntent,
+    endManualIntent,
+    hasManualIntent,
     getAutomationLockStats,
     getAutomationLockDiagnostics,
     resetAutomationLocks,

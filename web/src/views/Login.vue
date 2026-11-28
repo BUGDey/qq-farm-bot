@@ -8,6 +8,7 @@ import { APP_VERSION } from '@/data/update-log'
 import { useAppStore } from '@/stores/app'
 import { useToastStore } from '@/stores/toast'
 import {
+  formatCardValue,
   useUserStore,
 } from '@/stores/user'
 
@@ -395,7 +396,7 @@ onMounted(() => {
               <div v-else-if="cardPreview" class="mt-1.5 flex items-center gap-1.5 text-xs" :class="cardPreview.ok ? 'text-green-600' : 'text-red-500'">
                 <div :class="cardPreview.ok ? 'i-carbon-checkmark-filled' : 'i-carbon-warning-filled'" />
                 <span v-if="cardPreview.ok">
-                  {{ cardPreview.data?.type === 'quota' ? `额度卡 · +${cardPreview.data?.value} 个账号` : `加时卡 · ${cardPreview.data?.isPermanent ? '永久' : `${cardPreview.data?.durationValue}${cardPreview.data?.durationUnit === 'hour' ? ' 小时' : ' 天'}`}` }}
+                  {{ cardPreview.data?.type === 'quota' ? `额度卡 · +${cardPreview.data?.value} 个账号` : `加时卡 · ${formatCardValue(cardPreview.data)}` }}
                 </span>
                 <span v-else>{{ cardPreview.error }}</span>
               </div>

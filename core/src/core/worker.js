@@ -16,7 +16,7 @@ if (process.send || parentPort) {
     });
 }
 
-const { withAutomationLock, AutomationBusyError } = require('../services/automation-lock');
+const { withAutomationLock, AutomationBusyError, beginManualIntent, endManualIntent } = require('../services/automation-lock');
 const { classifyError } = require('../utils/error-classifier');
 
 const { CONFIG } = require('../config/config');
@@ -2208,7 +2208,7 @@ function holdFriendSyncPause() {
     friendSyncPaused = true;
 }
 
-function scheduleFriendSyncResume(reason = '批量加好友') {
+function scheduleFriendSyncResume(reason = '批量加好友', graceMs = BATCH_INVITE_RESUME_GRACE_MS) {
     if (friendSyncResumeTimer) clearTimeout(friendSyncResumeTimer);
     friendSyncResumeTimer = setTimeout(() => {
         friendSyncResumeTimer = null;
@@ -2216,7 +2216,7 @@ function scheduleFriendSyncResume(reason = '批量加好友') {
         log('系统', `${reason}结束，已恢复自动化进程`, {
             module: 'system', event: '批量加好友恢复'
         });
-    }, BATCH_INVITE_RESUME_GRACE_MS);
+    }, graceMs);
     if (friendSyncResumeTimer.unref) friendSyncResumeTimer.unref();
 }
 
@@ -2287,20 +2287,43 @@ async function handleApiCall(msg) {
         return handleApiCallInternal(msg);
     }
     const method = String(msg.method);
-    const comparing = method === 'operateSweetPotato' && msg.args?.[0] === 'quotes';
+    const readOnlyRecords = method === 'operateSweetPotato' && msg.args?.[0] === 'records';
+    // 活动查询、领取、兑换和出售均登记手动意图；在当前安全边界让自动化让路。
+    const manualPriority = method === 'operateSweetPotato';
+    const lockTimeoutMs = manualPriority ? 30000 : 5000;
+    let manualRegistered = false;
+    let paused = false;
+    if (manualPriority) {
+        beginManualIntent();
+        manualRegistered = true;
+        holdFriendSyncPause();
+        paused = true;
+    }
     try {
-        // Read-only comparison still shares the account mutex and takes it BEFORE
-        // the scene lease. A slow automatic RPC can legitimately take 20 seconds.
-        return await withAutomationLock(`manual.${method}`, () => handleApiCallInternal(msg), { lockTimeoutMs: comparing ? 30000 : 5000, taskTimeoutMs: 120000 });
+        // Records only reads GetGroup / purchase log. Queue its manual farm lease
+        // directly: it still drains behind the active scene transaction and uses
+        // foreground, serialized RPCs, without waiting for an entire automation
+        // batch's account mutex. Never acquire that mutex from inside this lease.
+        if (readOnlyRecords) return await handleApiCallInternal(msg);
+        // Take the account mutex before the scene lease; keep an in-flight RPC
+        // alive until it drains rather than interrupting a submitted mutation.
+        return await withAutomationLock(`manual.${method}`, () => handleApiCallInternal(msg), {
+            lockTimeoutMs,
+            taskTimeoutMs: 120000,
+            ...(manualPriority ? { priority: 'manual' } : {}),
+        });
     } catch (err) {
         if (err && err.errorType === 'automation_busy') {
-            if (comparing) err.message = /等待自动任务锁超时/.test(err.message)
-                ? '好友比价等待账号空闲超时（最多 30 秒），本次未读取报价、未提交出售，请稍后继续查询'
-                : `好友比价未开始：${err.message}；本次未提交出售，请稍后继续查询`;
+            if (manualPriority && /等待自动任务锁超时/.test(err.message))
+                err.message = '手动活动操作等待账号空闲超时（最多 30 秒），本次未提交操作，请稍后重试';
             sendToMaster({ type: 'api_response', id: msg.id, result: null, error: err.message, errorType: classifyError(err, { phase: 'manual' }).errorType, errorDetails: serializeWorkerError(err) });
             return;
         }
         throw err;
+    } finally {
+        if (manualRegistered) endManualIntent();
+        // 手动查询结束后尽早恢复自动化（不给 10s 批量邀请宽限期）。
+        if (paused) scheduleFriendSyncResume('手动查询', 100);
     }
 }
 

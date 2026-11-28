@@ -345,13 +345,45 @@ async function mapLimited(items, concurrency, fn) {
 
 function createMemoryDiagnostics({ collect, intervalMs = INTERVAL_MS, maxSamples = MAX_SAMPLES,
     maxSerializedBytes = MAX_SERIALIZED_BYTES, now = Date.now, setIntervalFn = setInterval, clearIntervalFn = clearInterval,
-    onDispose = () => defaultThreadDiagnostics.dispose() } = {}) {
+    onDispose = () => defaultThreadDiagnostics.dispose(), sampleTimeoutMs = 10000, storageDir = null } = {}) {
     if (!Number.isInteger(maxSamples) || maxSamples < 1 || !Number.isSafeInteger(maxSerializedBytes) || maxSerializedBytes < 1) {
         throw new RangeError('Invalid diagnostic retention bounds');
     }
+    if (!Number.isFinite(sampleTimeoutMs) || sampleTimeoutMs < 1) throw new RangeError('Invalid diagnostic sample timeout');
     const samples = [];
     let retainedSerializedBytes = 0; let evictedSamples = 0; let oversizedSamples = 0;
     let pending = null;
+    let collectorInFlight = null;
+    let writing = null; let dirty = false;
+    const persistence = { enabled: Boolean(storageDir), loadedSamples: 0, lastError: null };
+    const historyFile = storageDir ? require('node:path').join(storageDir, 'memory-history.json') : null;
+    const historyLimit = maxSerializedBytes + 64 * 1024;
+    // Only diagnostic snapshots are persisted. Never serialize exceptions, config or credentials.
+    const persistReplacer = (key, value) => /password|passwd|secret|credential|authorization|cookie|access.?token|refresh.?token|session.?key|login.?code|^token$/i.test(key) ? undefined : value;
+    function persist() {
+        if (!historyFile) return Promise.resolve();
+        dirty = true;
+        if (writing) return writing;
+        writing = (async () => {
+            const fs = require('node:fs/promises');
+            const temp = historyFile + '.' + process.pid + '.tmp';
+            try {
+                await fs.mkdir(storageDir, { recursive: true, mode: 0o700 });
+                while (dirty) {
+                    dirty = false;
+                    const body = '{"schemaVersion":3,"samples":[' + samples.map(row => row.serialized).join(',') + ']}';
+                    if (Buffer.byteLength(body) > historyLimit) throw Error('budget');
+                    await fs.writeFile(temp, body, { encoding: 'utf8', mode: 0o600 });
+                    await fs.rename(temp, historyFile);
+                    persistence.lastError = null;
+                }
+            } catch {
+                persistence.lastError = 'history_write_failed';
+                try { await fs.unlink(temp); } catch { /* preserve last good history */ }
+            }
+        })().finally(() => { writing = null; });
+        return writing;
+    }
     let timer = null;
     let disposed = false;
     function retain(serialized, sampledAt) {
@@ -367,25 +399,66 @@ function createMemoryDiagnostics({ collect, intervalMs = INTERVAL_MS, maxSamples
             retainedSerializedBytes -= samples.shift().bytes; evictedSamples++;
         }
     }
+    if (historyFile) {
+        try {
+            const fs = require('node:fs');
+            // Read from a bounded descriptor, not an unchecked file-sized allocation.
+            const fd = fs.openSync(historyFile, 'r');
+            let body;
+            try {
+                const size = fs.fstatSync(fd).size;
+                if (size > historyLimit) throw Error('budget');
+                const buffer = Buffer.alloc(size + 1);
+                const bytes = fs.readSync(fd, buffer, 0, buffer.length, 0);
+                if (bytes > historyLimit) throw Error('budget');
+                body = JSON.parse(buffer.toString('utf8', 0, bytes));
+            } finally { fs.closeSync(fd); }
+            const history = Array.isArray(body) ? body : body.samples;
+            if (!Array.isArray(history)) throw Error('schema');
+            for (const entry of history.slice(-maxSamples)) {
+                if (!entry || typeof entry !== 'object' || !Number.isFinite(entry.sampledAt) || entry.sampledAt < 0) continue;
+                retain(JSON.stringify(entry, persistReplacer), entry.sampledAt);
+            }
+            persistence.loadedSamples = samples.length;
+        } catch (error) { if (error.code !== 'ENOENT') persistence.lastError = 'history_read_failed'; }
+    }
     function sample() {
         if (disposed) return Promise.reject(new Error('内存诊断已停止'));
         if (pending) return pending;
-        pending = Promise.resolve().then(collect).then(data => {
+        const blocked = Boolean(collectorInFlight);
+        let deadlineTimer;
+        let result;
+        if (blocked) result = Promise.resolve({ partial: true, reason: 'collection_in_flight' });
+        else {
+            const probe = Promise.resolve().then(collect);
+            collectorInFlight = probe;
+            const cleanup = () => { if (collectorInFlight === probe) collectorInFlight = null; };
+            probe.then(cleanup, cleanup);
+            result = Promise.race([probe, new Promise(resolve => {
+                deadlineTimer = setTimeout(() => resolve({ partial: true, reason: 'collection_deadline',
+                    errorCode: 'DIAGNOSTIC_COLLECTION_DEADLINE' }), sampleTimeoutMs);
+            })]);
+        }
+        pending = result.then(data => {
             const entry = { ...data, sampledAt: now() };
-            const serialized = JSON.stringify(entry);
-            if (!disposed) retain(serialized, entry.sampledAt);
+            const serialized = JSON.stringify(entry, persistReplacer);
+            if (!disposed) { retain(serialized, entry.sampledAt); void persist(); }
             // JSON storage keeps callers/collectors from mutating retained state.
             return JSON.parse(serialized);
-        }).finally(() => { pending = null; });
+        }).finally(() => { clearTimeout(deadlineTimer); pending = null; });
         return pending;
     }
     return {
         sample,
-        report: () => {
+        flush: () => writing || Promise.resolve(),
+        report: (options = {}) => {
             const { analyzeDiagnosticHistory } = require('./diagnostic-findings');
-            const snapshots = samples.map(row => JSON.parse(row.serialized));
-            return { schemaVersion: 3, intervalMs, maxSamples, samples: snapshots,
-            analysis: analyzeDiagnosticHistory(snapshots),
+            const summary = options.summary === true;
+            const snapshots = (summary ? samples.slice(-1) : samples).map(row => JSON.parse(row.serialized));
+            return { schemaVersion: 3, intervalMs, maxSamples, samples: snapshots, sampleCount: samples.length,
+            collection: { inFlight: Boolean(pending), collectorInFlight: Boolean(collectorInFlight), sampleTimeoutMs },
+            persistence: { ...persistence },
+            analysis: summary || options.includeAnalysis === false ? null : analyzeDiagnosticHistory(snapshots),
             retention: { maxSerializedBytes, retainedSerializedBytes, evictedSamples, oversizedSamples }, notes: [
         'All memory sizes are bytes; v8HeapStatistics and v8HeapSpaces are numeric snapshots.',
         'GC metrics start at observingSince during diagnostic module initialization in each thread; earlier collections are unavailable. No forced GC or heap snapshot is taken.',
@@ -399,7 +472,7 @@ function createMemoryDiagnostics({ collect, intervalMs = INTERVAL_MS, maxSamples
         'Active resource counts and listener counts describe this isolate/process view; resources are type counts only and excess distinct types are grouped in otherCount.',
         'RSS is process-wide; do not sum RSS for threads sharing a pid. arrayBuffers is included in external; do not add them together.',
         'History is bounded by maxSamples and retention.maxSerializedBytes (serialized JSON bytes); oldest samples are evicted and a single oversized sample becomes a partial marker if the marker fits. History may cover less than 24 hours.',
-        'Samples and bounded GC history reset when the backend restarts.'] };
+        'When persistence is enabled, bounded diagnostic snapshots are restored across backend restarts; GC trackers and CPU baselines still restart with each process. Persistence errors do not clear retained history.'] };
         },
         start() {
             if (timer || disposed) return;

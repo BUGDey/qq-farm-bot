@@ -43,7 +43,7 @@ const mugeSettings = [
   { key: 'muge_handbook_claim', label: '自动领取成长手册奖励' },
   { key: 'muge_auto_answer', label: '自动答题并领取' },
 ]
-const sweetPotatoKeys = ['sweet_potato_seed_claim', 'sweet_potato_commission_claim', 'sweet_potato_auto_share', 'sweet_potato_plant_priority', 'sweet_potato_auto_sell', 'sweet_potato_auto_exchange']
+const sweetPotatoKeys = ['sweet_potato_seed_claim', 'sweet_potato_commission_claim', 'sweet_potato_auto_share', 'sweet_potato_plant_priority', 'sweet_potato_auto_exchange']
 const editSnapshot = ref<{ strategy: any, automation: any } | null>(null)
 const qixiFriends = ref<Array<{ gid: number, name: string }>>([])
 const SHOW_STAR_ACTIVITY = false

@@ -357,6 +357,10 @@ function manualHarness(overrides = {}) {
         classifyError: err => ({ errorType: err.errorType }),
         serializeWorkerError: require('../src/utils/worker-api-error').serializeWorkerError,
         AutomationBusyError: require('../src/services/automation-lock').AutomationBusyError,
+        beginManualIntent() { events.push('manual:begin'); },
+        endManualIntent() { events.push('manual:end'); },
+        holdFriendSyncPause() { h.state.friendSyncPaused = true; events.push('manual:pause'); },
+        scheduleFriendSyncResume(reason, graceMs) { h.state.friendSyncPaused = false; events.push(`manual:resume:${reason}:${graceMs}`); },
         setTimeout, clearTimeout,
         ...overrides,
     });
@@ -389,8 +393,10 @@ for (const [method, scene, write] of [
         const result = await h.state.handleApiCall({ id: 1, method, args: [] });
         assert.equal(result, method);
         assert.deepEqual(h.events, [
+            ...(method === 'operateSweetPotato' ? ['manual:begin'] : []),
             ...(write ? [`lock:manual.${method}`] : []),
             'detached', `${scene}:true`, 'foreground', `business:${method}`,
+            ...(method === 'operateSweetPotato' ? ['manual:end'] : []),
         ]);
         if (write) assert.equal(h.stats().locked, false);
     });
@@ -519,22 +525,17 @@ test('manual scene failure responds once and releases account lock for the next 
 });
 
 
-test('manual quote read keeps the account mutex and grants a longer bounded wait without retry', async () => {
+test('manual records bypasses the automation mutex but retains the manual scene and foreground sequence', async () => {
     const h = manualHarness();
-    let calls = 0;
-    h.state.withAutomationLock = async (_name, _run, options) => {
-        calls++;
-        assert.equal(options.lockTimeoutMs, 30000);
-        throw new h.state.AutomationBusyError('等待自动任务锁超时（30s），本轮跳过');
-    };
-    await h.state.handleApiCall({ id: 20, method: 'operateSweetPotato', args: ['quotes', { offset: 4 }] });
-    assert.equal(calls, 1);
-    assert.equal(h.events.length, 0, 'no scene or RPC before account-lock acquisition');
-    assert.equal(h.responses.length, 1);
-    assert.match(h.responses[0].error, /30 秒.*未读取报价、未提交出售/);
+    h.state.withAutomationLock = async () => { assert.fail('read-only records must not wait for the account mutex'); };
+    await h.state.handleApiCall({ id: 20, method: 'operateSweetPotato', args: ['records', { offset: 4 }] });
+    assert.deepEqual(h.events, [
+        'manual:begin', 'detached', 'farm:true', 'foreground', 'business:operateSweetPotato', 'manual:end',
+    ]);
+    assert.equal(h.responses.length, 0);
 });
 
-test('manual quote read takes account lock before scene and preserves the requested cursor', async () => {
+test('manual records read preserves its cursor while an automatic batch still holds the account mutex', async () => {
     const entered = deferred();
     const finish = deferred();
     const h = manualHarness({ runFarmTick: async () => { entered.resolve(); await finish.promise; } });
@@ -543,15 +544,50 @@ test('manual quote read takes account lock before scene and preserves the reques
     h.events.length = 0;
     let cursor;
     h.state.handleApiCallInScene = async msg => { cursor = msg.args[1].offset; };
-    const manual = h.state.handleApiCall({ id: 21, method: 'operateSweetPotato', args: ['quotes', { offset: 4 }] });
-    await flush();
-    assert.deepEqual(h.events, []);
-    finish.resolve();
-    await Promise.all([automatic, manual]);
-    assert.equal(cursor, 4);
-    assert.deepEqual(h.events, ['lock:manual.operateSweetPotato', 'detached', 'farm:true', 'foreground']);
+    const manual = h.state.handleApiCall({ id: 21, method: 'operateSweetPotato', args: ['records', { offset: 4 }] });
+    try {
+        await manual;
+        assert.equal(h.stats().locked, true, 'record read must finish without releasing the automatic batch mutex');
+        assert.equal(h.stats().waiting, 0);
+        assert.equal(cursor, 4);
+        assert.deepEqual(h.events, [
+            'manual:begin', 'detached', 'farm:true', 'foreground', 'manual:end',
+        ]);
+    } finally {
+        finish.resolve();
+        await automatic;
+    }
 });
 
+
+for (const action of ['claim', 'commission', 'exchange', 'sell']) {
+    test(`manual activity ${action} pauses automation and gets manual queue priority`, async () => {
+        const h = manualHarness();
+        let calls = 0;
+        h.state.withAutomationLock = async (_label, run, options) => {
+            calls++;
+            assert.equal(options.lockTimeoutMs, 30000);
+            assert.equal(options.priority, 'manual');
+            assert.equal(h.state.friendSyncPaused, true);
+            assert.deepEqual(h.events, ['manual:begin']);
+            return run();
+        };
+        await h.state.handleApiCall({ id: 50, method: 'operateSweetPotato', args: [action, {}] });
+        assert.equal(calls, 1);
+        assert.equal(h.events.at(-1), 'manual:end');
+    });
+}
+
+test('manual activity lock timeout never enters the scene or retries the mutation', async () => {
+    const h = manualHarness();
+    h.state.withAutomationLock = async () => {
+        throw new h.state.AutomationBusyError('等待自动任务锁超时（30s），本轮跳过');
+    };
+    await h.state.handleApiCall({ id: 51, method: 'operateSweetPotato', args: ['claim', {}] });
+    assert.deepEqual(h.events, ['manual:begin', 'manual:end']);
+    assert.equal(h.responses.length, 1);
+    assert.match(h.responses[0].error, /30 秒.*未提交操作/);
+});
 
 test('disabled unified groups neither acquire permits nor contribute expired deadlines', async () => {
     let now = 10000;

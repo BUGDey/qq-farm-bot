@@ -1,5 +1,16 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const vm = require('node:vm');
+const { createRequire } = require('node:module');
+// Fresh service closure, retaining host prototypes for strict receipt assertions.
+function loadService() {
+    const filename = require.resolve('../src/services/sweet-potato');
+    const isolated = { exports: {} };
+    const source = require('node:fs').readFileSync(filename, 'utf8');
+    vm.runInThisContext('(function(require, module, exports) {' + source + '\n})', { filename })(createRequire(filename), isolated, isolated.exports);
+    return isolated.exports;
+}
+
 const { SWEET_POTATO_WINDOW } = require('../src/config/sweet-potato');
 const proto = require('../src/utils/proto');
 
@@ -12,8 +23,7 @@ const activity = { id: ACTIVITY_ID, visible: true, start_time: startTime, end_ti
 
 function freshService() {
     const modulePath = require.resolve('../src/services/sweet-potato');
-    delete require.cache[modulePath];
-    return require(modulePath);
+    return loadService();
 }
 
 test('maple market operates share boost through proto field 198', async () => {
@@ -133,7 +143,7 @@ test('share boost validates availability, daily state and server result', async 
     const reports = [];
     share.checkCanShare = async () => {
         if (shouldReport === 'throw-check') throw new Error('share center unavailable');
-        return { can_share: shouldReport === true };
+        return { can_share: shouldReport === true || shouldReport === 'throw' };
     };
     share.reportActivityShare = async (source, scene) => {
         if (shouldReport === 'throw') throw new Error('report failed');
@@ -142,7 +152,6 @@ test('share boost validates availability, daily state and server result', async 
     t.after(() => {
         share.checkCanShare = original.checkCanShare;
         share.reportActivityShare = original.reportActivityShare;
-        delete share.checkCanShare;
     });
 
     const { operateSweetPotato } = freshService();
@@ -169,6 +178,7 @@ test('share boost validates availability, daily state and server result', async 
     assert.deepEqual(await operateSweetPotato('share'), {
         ok: true, changed: true, boost: 15, finalPrice: 115, priceRateBp: 11500,
         seed: { id: 20307, count: 3, name: '红薯种子' }, price: 115,
+        shareReported: true, shareReportError: '',
         message: '分享暴击成功，收购价 +15 福气币',
     });
     assert.deepEqual(writes, [SHARE_CMD]);
@@ -192,23 +202,36 @@ test('share boost validates availability, daily state and server result', async 
     assert.equal((await operateSweetPotato('share')).priceRateBp, 11500);
     shouldReport = true;
     assert.equal(writes.length, 5);
-    assert.deepEqual(reports, [[28, 2017]]);
+    // cmd98 与 ShareService 是完整序列；异常业务状态只在上报后再读分组核对，仍不能误报成功。
+    assert.deepEqual(reports, Array.from({ length: 4 }, () => [28, 2017]));
+    const reportCount = reports.length;
 
     shouldReport = 'throw';
     const failedReport = await operateSweetPotato('share');
     assert.equal(failedReport.changed, true);
-    assert.deepEqual(reports, [[28, 2017]]);
+    assert.equal(failedReport.shareReported, false);
+    assert.equal(failedReport.shareReportError, 'report failed');
+    assert.match(failedReport.message, /分享上报失败.*report failed/);
     shouldReport = 'throw-check';
-    assert.equal((await operateSweetPotato('share')).changed, true);
+    const failedCheck = await operateSweetPotato('share');
+    assert.equal(failedCheck.changed, true);
+    assert.equal(failedCheck.shareReported, false);
+    assert.equal(failedCheck.shareReportError, 'share center unavailable');
     shouldReport = false;
-    assert.equal((await operateSweetPotato('share')).changed, true);
-    assert.deepEqual(reports, [[28, 2017]]);
+    const denied = await operateSweetPotato('share');
+    assert.equal(denied.changed, true);
+    assert.equal(denied.shareReported, false);
+    assert.match(denied.shareReportError, /CheckCanShare/);
+    assert.equal(reports.length, reportCount);
 
-    // 分享检查函数未导出时仍应上报一次（协议成功即代表已分享）。
+    // 未导出检查函数时无法确认分享资格，必须显式透出失败且不能越过检查上报。
     shouldReport = true;
     delete share.checkCanShare;
-    assert.equal((await operateSweetPotato('share')).changed, true);
-    assert.deepEqual(reports, [[28, 2017], [28, 2017]]);
+    const missingCheck = await operateSweetPotato('share');
+    assert.equal(missingCheck.changed, true);
+    assert.equal(missingCheck.shareReported, false);
+    assert.match(missingCheck.shareReportError, /分享检查接口不可用/);
+    assert.equal(reports.length, reportCount);
 });
 
 test('trade returns quote, balance and exchange details with existing guards', async t => {
@@ -218,10 +241,8 @@ test('trade returns quote, balance and exchange details with existing guards', a
     t.mock.method(Date, 'now', () => clock);
     const network = require('../src/utils/network');
     const warehouse = require('../src/services/warehouse');
-    const friend = require('../src/services/friend');
     t.mock.method(network, 'isConnected', () => true);
     t.mock.method(network, 'getUserState', () => ({ gid: 100 }));
-    t.mock.method(friend, 'getFriendsList', async () => [{ gid: 200, name: '好友' }]);
     t.mock.method(warehouse, 'getBag', async () => ({ items: [{ id: 1032, count: 40 }] }));
 
     let balance = 100;
@@ -318,9 +339,9 @@ test('trade returns quote, balance and exchange details with existing guards', a
     assert.ok(String(snapshot.offers[0].description || '').trim().length > 0);
     assert.ok(String(snapshot.offers[0].items[0].description || '').trim().length > 0);
 
-    await assert.rejects(operate('sell', { gid: 300, count: 1, expectedUnitPrice: 100 }), /没有此好友/);
-    await assert.rejects(operate('sell', { gid: 200, count: 1, expectedUnitPrice: 81 }), /收购价/);
-    await assert.rejects(operate('sell', { gid: 200, count: 2, expectedUnitPrice: 100 }), /额度不足/);
+    await assert.rejects(operate('sell', { gid: 300, count: 1, expectedUnitPrice: 100 }), /仅支持向自家/);
+    for (const action of ['quotes', 'siteQuotes', 'siteSell']) await assert.rejects(operate(action), /无法执行/);
+    await assert.rejects(operate('sell', { count: 1, expectedUnitPrice: 81 }), /收购价/);
     await assert.rejects(operate('exchange', { goodsId: 999, count: 1, expectedUnitPrice: 1 }), /暂不可兑换/);
     await assert.rejects(operate('exchange', { goodsId: 1, count: 2, expectedUnitPrice: 80 }), /限购/);
     const saved = balance;
@@ -333,7 +354,7 @@ test('trade returns quote, balance and exchange details with existing guards', a
         ok: true, changed: true, claimedCoin: 10, claimedCount: 1, coinBalance: 110,
         message: '已领取 10 福气币',
     });
-    assert.deepEqual(await operate('sell', { gid: 200, count: 1, expectedUnitPrice: 100 }), {
+    assert.deepEqual(await operate('sell', { gid: 100, count: 1, expectedUnitPrice: 100 }), {
         ok: true, changed: true, sold: 1, unitPrice: 100, income: 100, coinBalance: 210, remainingQuota: 0,
         message: '已出售 1 个蜜薯，获得 100 福气币',
     });

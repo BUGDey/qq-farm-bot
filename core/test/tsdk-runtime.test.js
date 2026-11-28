@@ -83,6 +83,36 @@ test('official wrapper lifecycle hooks update runtime metrics', async (t) => {
     assert.equal(status.userBound, true);
 });
 
+test('destroy during WASM instantiation prevents binding or bootstrapping the late instance', async (t) => {
+    const runtime = createRuntime('destroy-during-init');
+    const instantiate = WebAssembly.instantiate;
+    let completeInstantiation;
+    let started;
+    const entered = new Promise(resolve => { started = resolve; });
+    const gate = new Promise(resolve => { completeInstantiation = resolve; });
+    t.mock.method(WebAssembly, 'instantiate', async (...args) => {
+        const result = await instantiate(...args);
+        started();
+        await gate;
+        return result;
+    });
+    let bindings = 0;
+    const bindExports = runtime.bindExports.bind(runtime);
+    runtime.bindExports = (...args) => { bindings++; return bindExports(...args); };
+    t.after(() => runtime.destroy());
+    const initializing = runtime.init();
+    await entered;
+    runtime.destroy();
+    completeInstantiation();
+    await assert.rejects(initializing, /destroyed/);
+    assert.equal(bindings, 0, 'a destroyed runtime must not rebind late WASM exports');
+    assert.equal(runtime.instance, null);
+    assert.equal(runtime.memory, null);
+    assert.equal(runtime.exports, null);
+    assert.equal(runtime.getStatus().memoryBytes, 0);
+    await assert.rejects(runtime.init(), /destroyed/);
+});
+
 test('rejects wrong WASM versions and use after destroy', async () => {
     const wrong = new TsdkRuntime({
         accountId: 'bad-wasm',

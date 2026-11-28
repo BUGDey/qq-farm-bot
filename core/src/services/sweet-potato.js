@@ -4,7 +4,7 @@ const { types } = require('../utils/proto');
 const { getServerTimeSec, toNum } = require('../utils/utils');
 const { getBag, getBagItems } = require('./warehouse');
 const { ranchSession } = require('./ranch-session');
-const { withAutomationLock, detachedAutomation, getAutomationLockStats } = require('./automation-lock');
+const { withAutomationLock, detachedAutomation, getAutomationLockStats, hasManualIntent } = require('./automation-lock');
 
 const { getItemById, getItemImageById } = require('../config/gameConfig');
 const { goods, priceTiers } = require('../activity-data/maple-market-20261125.json');
@@ -34,11 +34,6 @@ let pendingClaim;
 let retryAfter = 0;
 let marketWritePending = false;
 let marketRetryAfter = 0;
-let quoteCacheDay = '';
-let quoteCacheOwner = '';
-const completeQuotes = new Map();
-const quoteDayFormatter = new Intl.DateTimeFormat('sv-SE', { timeZone: 'Asia/Shanghai', dateStyle: 'short' });
-
 function normalizeSweetPotato(node, now = getServerTimeSec()) {
     if (toNum(node?.activity?.id) !== ACTIVITY_ID || !node.sweet_potato?.claims) {
         throw new Error('以薯换福活动数据暂不可用');
@@ -57,9 +52,16 @@ function normalizeSweetPotato(node, now = getServerTimeSec()) {
         endTime: endTime * 1000,
         phase: settlement ? 'settlement' : active ? 'active' : now < startTime ? 'upcoming' : 'ended',
         seedClaimed: state.claims.seed_claimed === true,
-        canClaimSeed: active && state.red_dots?.seed_unclaimed === true && !state.claims.seed_claimed,
+        // protobufjs exposes omitted booleans as prototype defaults. Only an own
+        // false red dot closes the entry; claims remains the source of claim state.
+        canClaimSeed: active && !settlement && state.claims.seed_claimed !== true
+            && !(Object.prototype.hasOwnProperty.call(state.red_dots || {}, 'seed_unclaimed') && state.red_dots.seed_unclaimed === false),
         shared: state.claims.shared === true,
-        canShare: active && state.red_dots?.share_unclaimed === true && state.claims.shared !== true,
+        // red_dots.share_unclaimed 不是所有平台都会下发（微信账号可能缺这个字段），
+        // 严格要求 === true 会让分享暴击永远走不到触发分支；缺省按"可分享"处理，
+        // 只在服务端明确返回 false 时才认定入口关闭（与参考实现的 active && !shared 一致）。
+        canShare: active && !settlement && state.claims.shared !== true
+            && !(Object.prototype.hasOwnProperty.call(state.red_dots || {}, 'share_unclaimed') && state.red_dots.share_unclaimed === false),
         boost: toNum(state.bonus_price),
         commission: toNum(state.pending_commission_coin),
         commissionCount: toNum(state.pending_commission_count),
@@ -252,25 +254,17 @@ async function trade(action, input, canContinue = () => true) {
     }
 }
 
-async function sell({ gid, count, expectedUnitPrice, beforeSubmit, keepCount = 0 }, progress, canContinue) {
+async function sell({ gid, count, expectedUnitPrice }, progress, canContinue) {
     if (progress.settlement) throw new Error('当前阶段无法出售蜜薯');
     const ownGid = getUserState().gid;
     const target = gid ?? ownGid;
-    if (target !== ownGid) {
-        const friends = await require('./friend').getFriendsList();
-        if (!friends.some(friend => friend.gid === target)) throw new Error('当前账号没有此好友');
-    }
+    if (target !== ownGid) throw new Error('仅支持向自家小铺出售蜜薯');
     const [quote, bag] = await Promise.all([getQuote(target, canContinue), getBag()]);
     if (!quote?.canSell || quote.unitPrice !== expectedUnitPrice) {
         throw Object.assign(new Error('收购价已变化或小铺暂不可收购'), { code: 'SWEET_POTATO_QUOTE_CHANGED' });
     }
-    if (target !== ownGid && count > quote.remaining) {
-        throw Object.assign(new Error('好友小铺剩余接收额度不足'), { code: 'SWEET_POTATO_QUOTE_CHANGED' });
-    }
-    if (count > Math.max(0, stock(getBagItems(bag).filter(item => !item.locked), HONEY_ID) - keepCount)) throw new Error('蜜薯库存不足或低于保留量');
+    if (count > stock(getBagItems(bag).filter(item => !item.locked), HONEY_ID)) throw new Error('蜜薯库存不足');
     if (!isConnected() || !canContinue()) throw new Error('以薯换福当前不可用');
-    if (beforeSubmit) await beforeSubmit();
-    completeQuotes.delete(target);
     const { result, state } = await operateMarket('sale', { target_gid: target, sell_count: count }, true, canContinue);
     const income = toNum(result.activity_coin_income);
     if (!state || toNum(result.sold_count) !== count || toNum(result.final_price) !== expectedUnitPrice
@@ -322,63 +316,47 @@ async function getRecords() {
     }).sort((a, b) => b.timestamp - a.timestamp);
 }
 
-async function getFriendQuotes(offset, canContinue = () => true, fresh = false, deadline = Date.now() + 5_000) {
-    if (!Number.isSafeInteger(offset) || offset < 0) throw new Error('好友比价页码无效');
-    const friends = await require('./friend').getFriendsList();
-    const day = quoteDayFormatter.format(getServerTimeSec() * 1000);
-    const owner = `${process.env.FARM_ACCOUNT_ID || 'default'}:${getUserState().gid}`;
-    if (day !== quoteCacheDay || owner !== quoteCacheOwner) {
-        completeQuotes.clear();
-        quoteCacheDay = day;
-        quoteCacheOwner = owner;
-    }
-    // Yield between RPCs: a single game request already has a 20s network
-    // timeout. Do not multiply that wait by ten or shorten it (which disconnects
-    // the game session on timeout). Always allow one row so slow pages advance.
-    const page = friends.slice(offset, offset + 10);
-    const rows = [];
-    for (const friend of page) {
-        if (!isConnected() || !isSweetPotatoActive() || !canContinue() || (rows.length && Date.now() >= deadline)) break;
-        try {
-            const cached = fresh ? null : completeQuotes.get(friend.gid);
-            const quote = cached || await getQuote(friend.gid, canContinue);
-            if (quote?.complete && !cached) completeQuotes.set(friend.gid, quote);
-            rows.push({ name: friend.name, gid: friend.gid, quote, reused: !!cached });
-        } catch {
-            rows.push({ name: friend.name, gid: friend.gid, quote: null });
-        }
-    }
-    const next = offset + rows.length;
-    return { rows, total: friends.length, nextOffset: next < friends.length ? next : null };
-}
-
-async function shareBoost(progress) {
-    if (!progress.active || progress.settlement) throw new Error('以薯换福当前不可用');
-    if (!progress.canShare) {
-        return { ok: true, changed: false, message: progress.shared ? '今日分享暴击已触发' : '当前不可触发分享暴击' };
-    }
-    const { result, state } = await operateMarket('share', {}, true);
-    const boost = toNum(result.boost_value);
-    const finalPrice = toNum(result.final_price);
-    // 回执里的 price_rate_bp 可能不下发，缺省时用状态值兜底，不据此判定失败。
-    const priceRateBp = toNum(result.price_rate_bp) || toNum(state?.price_rate_bp);
-    const seed = toNum(result.seed?.count) > 0
-        ? { id: toNum(result.seed.id), count: toNum(result.seed.count), name: '红薯种子' }
-        : null;
-    if (!(boost > 0) || !(finalPrice > 0) || !state || state.claims?.shared !== true
-        || toNum(state.bonus_price) !== boost) {
-        throw new Error('分享暴击结果待核对');
-    }
+// Activity action and share report are separate receipts; neither failure is hidden.
+async function reportShareBoost(canContinue = () => true) {
     try {
         const share = require('./share');
-        // 分享暴击成功即代表已在游戏内分享；检查能力缺失时按可上报处理。
-        const check = typeof share.checkCanShare === 'function' ? await share.checkCanShare() : null;
-        if (check?.can_share !== false && typeof share.reportActivityShare === 'function') await share.reportActivityShare(28, 2017);
-    } catch { /* The protocol result is already authoritative; share analytics are best-effort. */ }
+        if (!canContinue()) throw new Error('分享已取消');
+        if (typeof share.checkCanShare !== 'function') throw new Error('分享检查接口不可用');
+        const check = await share.checkCanShare();
+        if (!canContinue()) throw new Error('分享已取消');
+        if (check?.can_share !== true) throw new Error('当前分享入口不可用（CheckCanShare 未确认可分享）');
+        if (typeof share.reportActivityShare !== 'function') throw new Error('分享上报接口不可用');
+        await share.reportActivityShare(28, 2017);
+        return { reported: true, error: '' };
+    } catch (error) {
+        return { reported: false, error: String(error?.message || '分享上报失败') };
+    }
+}
+
+async function shareBoost(progress, canContinue = () => true) {
+    if (!progress.active || progress.settlement || !canContinue()) throw new Error('以薯换福当前不可用');
+    if (!progress.canShare) return { ok: true, changed: false,
+        message: progress.shared ? '今日分享暴击已触发' : '当前不可触发分享暴击' };
+    const { result, state } = await operateMarket('share', {}, true, canContinue);
+    // Complete the protocol sequence before validating the resulting bonus: some
+    // servers only publish the final activity state after ReportShare.
+    const report = await reportShareBoost(canContinue);
+    let boost = toNum(result.boost_value);
+    let finalPrice = toNum(result.final_price);
+    let confirmed = boost > 0 && finalPrice > 0 && state?.claims?.shared === true && toNum(state.bonus_price) === boost;
+    if (!confirmed && report.reported && canContinue()) {
+        const refreshed = await readGroup(canContinue);
+        confirmed = refreshed.shared && refreshed.boost > 0;
+        if (confirmed) { boost = refreshed.boost; finalPrice = refreshed.price; }
+    }
+    if (!confirmed) throw new Error(`分享暴击结果待核对${report.error ? `；分享上报失败：${report.error}` : ''}`);
     return {
-        ok: true, changed: true, boost, finalPrice, priceRateBp, seed,
-        price: toNum(state.base_price) + boost,
-        message: `分享暴击成功，收购价 +${boost} 福气币`,
+        ok: true, changed: true, boost, finalPrice,
+        priceRateBp: toNum(result.price_rate_bp) || toNum(state?.price_rate_bp),
+        seed: toNum(result.seed?.count) > 0 ? { id: toNum(result.seed.id), count: toNum(result.seed.count), name: '红薯种子' } : null,
+        shareReported: report.reported, shareReportError: report.error,
+        price: finalPrice,
+        message: report.error ? `分享暴击已触发，但分享上报失败：${report.error}` : `分享暴击成功，收购价 +${boost} 福气币`,
     };
 }
 
@@ -386,12 +364,10 @@ async function operateSweetPotato(action, input = {}) {
     if (action === 'claim') return { ok: true, ...await claimSweetPotatoSeeds() };
     if (!isSweetPotatoActive() || !isConnected()) throw new Error('以薯换福当前不可用');
     if (['commission', 'sell', 'exchange'].includes(action)) return trade(action, input);
-    const quoteDeadline = Date.now() + 5_000;
     const progress = await readGroup();
     if (!progress.active) throw new Error('以薯换福当前不可用');
     if (action === 'share') return shareBoost(progress);
     if (action === 'records') return { ok: true, records: await getRecords() };
-    if (action === 'quotes' && !progress.settlement) return { ok: true, ...await getFriendQuotes(input.offset ?? 0, undefined, false, quoteDeadline) };
     throw new Error('当前阶段无法执行此操作');
 }
 
@@ -402,16 +378,9 @@ const automationLedgers = new Map();
 
 function automationConfig(value = {}) {
     const interval = Number(value.commissionIntervalHours);
-    const diff = Number(value.minFriendPriceDiff);
-    const keep = Number(value.keepCount);
     return {
         enabled: value.enabled !== false,
         commissionIntervalHours: Number.isFinite(interval) && interval > 0 ? interval : 6,
-        compareAt10: value.compareAt10 === true,
-        compareAtNight: value.compareAtNight === true,
-        sellTime: /^([01]\d|2[0-3]):[0-5]\d$/.test(value.sellTime) ? value.sellTime : '23:00',
-        minFriendPriceDiff: Number.isSafeInteger(diff) && diff >= 1 ? diff : 1,
-        keepCount: Number.isSafeInteger(keep) && keep >= 0 ? keep : 0,
         exchangePriority: Array.isArray(value.exchangePriority)
             ? [...new Set(value.exchangePriority.filter(id => positiveInteger(id) && goods.some(row => row.id === id)))]
             : [1, 2, 6, 7, 8, 9, 5, 10, 4, 3],
@@ -425,40 +394,47 @@ function automationClock() {
 }
 
 function manualWaiting() {
-    return getAutomationLockStats().some(lock =>
-        lock.accountId === String(process.env.FARM_ACCOUNT_ID || 'default') && lock.waiting > 0);
+    const account = String(process.env.FARM_ACCOUNT_ID || 'default');
+    // 手动意图一登记就视为"有人在操作"，自动任务立即停止推进；不一定要等到对方排进锁队列。
+    return hasManualIntent(account) || getAutomationLockStats().some(lock =>
+        lock.accountId === account && lock.waiting > 0);
+}
+
+// 每天只提示一次未执行的分享原因，避免每分钟轮询刷屏，又让用户能在活动日志里看到为什么没分享。
+function noticeOnce(ledger, day, key, message) {
+    const field = `${key}NoticeDay`;
+    if (ledger[field] === day) return undefined;
+    ledger[field] = day;
+    return { changed: true, message };
 }
 
 async function shareSweetPotato(allowed, ledger, day) {
-    // The bot cannot establish that a user really shared. Only observe the game
-    // result; never manufacture a share/click report or claim its reward.
     const progress = await readGroup(allowed);
-    if (allowed() && progress.active && !progress.settlement && progress.shared && ledger.shareDay !== day) {
+    if (!allowed() || !progress.active || progress.settlement) return;
+    if (ledger.shareRetryAfter > Date.now()) return;
+    if (progress.shared) {
+        if (ledger.shareReportPending) {
+            ledger.shareRetryAfter = Date.now() + 300_000;
+            const report = await reportShareBoost(allowed);
+            if (!report.reported) throw new Error(`分享上报失败：${report.error}`);
+            ledger.shareReportPending = false;
+        }
+        if (ledger.shareDay === day) return;
         ledger.shareDay = day;
-        return { changed: true, message: '已确认真实分享状态；无需自动上报，请在游戏内完成分享暴击' };
+        return { changed: true, message: '今日分享暴击已触发，无需重复分享' };
     }
-}
-
-async function compareAutomaticQuotes(allowed, scan) {
-    const page = await getFriendQuotes(scan.offset, allowed, true);
-    if (!allowed()) return false;
-    for (const row of page.rows) {
-        if (row.quote) scan.quotes.set(row.gid, row.quote);
-    }
-    scan.offset = page.nextOffset;
-    return scan.offset === null;
-}
-
-async function selectAutomaticSale(allowed, config, quotes) {
-    const owned = Math.max(0, stock(getBagItems(await getBag()).filter(item => !item.locked), HONEY_ID) - config.keepCount);
-    if (!owned || !allowed()) return null;
-    const own = await getQuote(getUserState().gid, allowed);
-    if (!positiveInteger(own?.unitPrice) || !allowed()) return null;
-    const best = [...quotes.values()].filter(quote => quote.gid !== getUserState().gid
-        && quote.canSell && quote.remaining > 0 && positiveInteger(quote.unitPrice)
-        && quote.unitPrice >= own.unitPrice + config.minFriendPriceDiff)
-        .sort((a, b) => b.unitPrice - a.unitPrice || a.gid - b.gid)[0];
-    return best ? { gid: best.gid, count: Math.min(owned, best.remaining), expectedUnitPrice: best.unitPrice } : null;
+    if (!progress.canShare) return noticeOnce(ledger, day, 'share', '分享暴击未执行：服务端未开放分享入口，稍后自动重试');
+    if (ledger.shareAttemptDay === day) return noticeOnce(ledger, day, 'shareUncertain', '上次分享暴击结果待核对，已暂停重复触发，请刷新活动状态核实');
+    if (!allowed()) return;
+    // Mark before sending: uncertain receipts must not trigger a mutation loop.
+    ledger.shareAttemptDay = day;
+    ledger.shareRetryAfter = Date.now() + 300_000;
+    ledger.shareReportPending = true;
+    const result = await shareBoost(progress, allowed);
+    ledger.shareReportPending = result.shareReported !== true;
+    if (result.shareReportError) throw new Error(`分享暴击已触发，但分享上报失败：${result.shareReportError}`);
+    if (result.changed) ledger.shareDay = day;
+    return result;
 }
 
 async function exchangeAutomaticGoods(allowed, priority, ledger, persist) {
@@ -509,17 +485,13 @@ async function runAutomaticActions({ getSettings = () => ({}), getConfig = () =>
     let ledger = automationLedgers.get(account);
     if (!ledger) { ledger = { commissionAt: null, ...(getRuntime() || {}) }; automationLedgers.set(account, ledger); }
     if (ledger.day !== clock.day) {
-        Object.assign(ledger, { day: clock.day, morning: null, night: null, sold: false, saleAttempted: false, exchangeDone: false });
+        Object.assign(ledger, { day: clock.day, sold: false, saleAttempted: false, exchangeDone: false,
+            shareReportPending: false, shareRetryAfter: 0, shareAttemptDay: '' });
     }
     const persist = () => setRuntime({ day: ledger.day, saleAttempted: ledger.saleAttempted === true,
         sold: ledger.sold === true, exchangeDone: ledger.exchangeDone === true, commissionAt: ledger.commissionAt,
         exchangeAwaiting: ledger.exchangeAwaiting || null });
     const config = configNow();
-    const sellMinute = Number(config.sellTime.slice(0, 2)) * 60 + Number(config.sellTime.slice(3));
-    const inSaleWindow = () => {
-        const now = automationClock();
-        return now.day === clock.day && now.minute >= sellMinute && now.minute < Math.min(1440, sellMinute + 60);
-    };
     const enabled = key => getSettings()[key] === true;
     const actions = [
         ['sweet_potato_seed_claim', '自动领种子', () => true, allowed => claimSweetPotatoSeeds(allowed)],
@@ -529,39 +501,13 @@ async function runAutomaticActions({ getSettings = () => ({}), getConfig = () =>
             return trade('commission', {}, allowed);
         }],
         ['sweet_potato_auto_share', '分享暴击状态', () => ledger.shareDay !== clock.day, allowed => shareSweetPotato(allowed, ledger, clock.day)],
-        [null, '10点好友比价', () => config.compareAt10 && clock.minute >= 600 && clock.minute < 660 && ledger.morning?.offset !== null, async allowed => {
-            ledger.morning ||= { offset: 0, quotes: new Map() };
-            if (await compareAutomaticQuotes(allowed, ledger.morning)) return { changed: true, message: `10点好友比价完成，共 ${ledger.morning.quotes.size} 个有效报价` };
-        }],
-        [null, '晚间好友比价', () => config.compareAtNight && inSaleWindow() && ledger.night?.offset !== null, async allowed => {
-            ledger.night ||= { offset: 0, quotes: new Map() };
-            if (await compareAutomaticQuotes(allowed, ledger.night)) return { changed: true, message: `晚间好友比价完成，共 ${ledger.night.quotes.size} 个有效报价` };
-        }],
-        ['sweet_potato_auto_sell', '晚间出售蜜薯', () => inSaleWindow() && !ledger.saleAttempted && !ledger.sold && !ledger.exchangeAwaiting, async allowed => {
-            if (config.compareAtNight && ledger.night?.offset !== null) return;
-            const quotes = config.compareAtNight ? ledger.night.quotes
-                : (ledger.morning?.quotes || (quoteCacheDay === clock.day && quoteCacheOwner === account ? completeQuotes : new Map()));
-            return trade('sell', async progress => {
-                if (progress.settlement) return null;
-                const sale = await selectAutomaticSale(allowed, configNow(), quotes);
-                if (!sale || !allowed()) return null;
-                return { ...sale, keepCount: configNow().keepCount, beforeSubmit: async () => { ledger.saleAttempted = true; await persist(); } };
-            }, allowed).then(async result => {
-                if (result?.sold > 0) { ledger.sold = true; await persist(); }
-                return result;
-            });
-        }],
         ['sweet_potato_auto_exchange', '售后自动兑换', () => !!ledger.exchangeAwaiting || (ledger.sold && !ledger.exchangeDone), allowed => exchangeAutomaticGoods(allowed, configNow().exchangePriority, ledger, persist)],
     ];
     nextAutomationCheck = Date.now() + 60_000;
     automationRunning = true;
     try {
         for (const [key, title, due, run] of actions) {
-            const allowed = () => canRunNow() && !manualWaiting() && (!key || enabled(key))
-                && (key !== 'sweet_potato_auto_sell' || inSaleWindow())
-                && (title !== '晚间好友比价' || (configNow().compareAtNight && inSaleWindow()))
-                && (title !== '10点好友比价' || (configNow().compareAt10 && automationClock().day === clock.day
-                    && automationClock().minute >= 600 && automationClock().minute < 660));
+            const allowed = () => canRunNow() && !manualWaiting() && (!key || enabled(key));
             if (!allowed() || !due() || pendingClaim || marketWritePending) continue;
             try {
                 const result = await withAutomationLock(`sweet-potato.${key || title}`, () => ranchSession.inFarm(() => {

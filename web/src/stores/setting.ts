@@ -10,7 +10,6 @@ export interface AutomationConfig {
   sweet_potato_commission_claim?: boolean
   sweet_potato_auto_share?: boolean
   sweet_potato_plant_priority?: boolean
-  sweet_potato_auto_sell?: boolean
   sweet_potato_auto_exchange?: boolean
   farm?: boolean
   farm_push?: boolean
