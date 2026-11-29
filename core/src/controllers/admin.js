@@ -36,6 +36,7 @@ const {
   registerAdminAccountRuntimeRoutes,
 } = require("./admin-account-runtime-routes");
 const { registerAdminAccountRoutes } = require("./admin-account-routes");
+const { registerLoginFeatureFlagsRoutes } = require("./login-feature-flags-routes");
 const { registerAdminAnalyticsRoutes } = require("./admin-analytics-routes");
 const {
   createAdminAccountAccess,
@@ -761,6 +762,7 @@ function startAdminServer(dataProvider) {
   });
   // 登录页「账号续费」：未登录也能用「账号 + 卡密」给过期账号续费
   registerPublicRenewRoutes({ app });
+  registerLoginFeatureFlagsRoutes({ app, store, requireAdminRole });
   registerAdminAccountRoutes({
     app,
     provider,

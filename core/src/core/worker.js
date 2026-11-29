@@ -1977,6 +1977,8 @@ async function startBot(config) {
         process.once('disconnect', () => stopBot(true).catch(() => exitWorker(0)));
     }
 
+    // Per-start state: reconnects reuse it; a newly started HAR worker hydrates once.
+    let harFriendsHydrated = false;
     // 登录成功回调
     const onReady = async () => {
         if (!isRunning) return;
@@ -2090,6 +2092,21 @@ async function startBot(config) {
             Number(userState.coupon || 0)
         );
         resetSessionGains();
+
+        // HAR GIDs were persisted before this worker started. Hydrate through
+        // the normal batched reader once; reconnects must not repeat the import read.
+        if (loginType === 'har' && !harFriendsHydrated) {
+            harFriendsHydrated = true;
+            try {
+                await getFriendsList(true);
+            } catch {
+                if (!isCurrentLogin()) return;
+                log('好友', 'HAR 好友导入后刷新资料失败', {
+                    module: 'friend', event: 'HAR好友导入后刷新', result: 'error',
+                });
+            }
+            if (!isCurrentLogin()) return;
+        }
 
         // Saved-profile authorization may supply QQ friend OpenIDs. Import only
         // after game authentication; keep this local to login initialization.

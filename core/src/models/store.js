@@ -979,6 +979,7 @@ const globalConfig = {
     systemConfig: null,
     loginLinks: null,
     captureConfig: null,
+    loginFeatureFlags: { harLogin: false },
     deviceProtocol: null,
     userDeviceProtocols: {},
     antiResaleConfig: null,
@@ -1348,6 +1349,8 @@ function loadGlobalConfig() {
         }
 
         // Code/GID 抓取服务配置
+        globalConfig.loginFeatureFlags = { harLogin: data.loginFeatureFlags?.harLogin === true };
+
         if (data.captureConfig && typeof data.captureConfig === 'object') {
             captureDefaultsMigrated = data.captureConfig.defaultsVersion !== DEFAULT_CAPTURE_CONFIG.defaultsVersion;
             globalConfig.captureConfig = {
@@ -2359,6 +2362,23 @@ function setLoginLinks(config) {
 
 // ==================== Code/GID 抓取服务配置 ====================
 
+function getLoginFeatureFlags() {
+    return { harLogin: globalConfig.loginFeatureFlags?.harLogin === true };
+}
+
+function setLoginFeatureFlags(config) {
+    if (!config || typeof config.harLogin !== 'boolean') return null;
+    const previous = globalConfig.loginFeatureFlags;
+    globalConfig.loginFeatureFlags = { harLogin: config.harLogin };
+    try {
+        saveGlobalConfig({ throwOnError: true });
+    } catch (error) {
+        globalConfig.loginFeatureFlags = previous;
+        throw error;
+    }
+    return getLoginFeatureFlags();
+}
+
 function getCaptureConfig() {
     return globalConfig.captureConfig
         ? { ...DEFAULT_CAPTURE_CONFIG, ...globalConfig.captureConfig }
@@ -2591,6 +2611,8 @@ module.exports = {
     getLoginLinks,
     setLoginLinks,
     DEFAULT_LOGIN_LINKS,
+    getLoginFeatureFlags,
+    setLoginFeatureFlags,
     getCaptureConfig,
     setCaptureConfig,
     DEFAULT_CAPTURE_CONFIG,

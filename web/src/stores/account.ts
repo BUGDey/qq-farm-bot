@@ -50,6 +50,15 @@ export interface Account {
   // Add other fields as discovered
 }
 
+export interface HarAccountPayload {
+  id?: string
+  name: string
+  code: string
+  platform: 'qq' | 'wx'
+  loginType: 'har'
+  knownFriendGids: string[]
+}
+
 export interface RefreshWxCodesResult {
   total: number
   success: number

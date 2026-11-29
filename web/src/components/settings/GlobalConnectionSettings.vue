@@ -3,6 +3,7 @@ import { onMounted } from 'vue'
 import AdminSystemPanel from '@/components/admin/AdminSystemPanel.vue'
 import DeviceProtocolCard from '@/components/settings/DeviceProtocolCard.vue'
 import YYBConfigCard from '@/components/settings/YYBConfigCard.vue'
+import HarLoginSettingsCard from '@/components/settings/HarLoginSettingsCard.vue'
 import { useUserSettings } from '@/composables/settings/useUserSettings'
 import { useAdminSystemConfig } from '@/composables/useAdminSystemConfig'
 import { useToastStore } from '@/stores/toast'
@@ -63,6 +64,8 @@ onMounted(() => {
 
 <template>
   <div class="space-y-4">
+
+    <HarLoginSettingsCard />
 
     <YYBConfigCard
       v-model:config="yybConfig"

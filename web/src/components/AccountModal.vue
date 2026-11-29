@@ -2,6 +2,9 @@
 import { useEventListener, useIntervalFn } from '@vueuse/core'
 import { computed, reactive, ref, useId, watch } from 'vue'
 import QqLoginPanel from '@/components/QqLoginPanel.vue'
+import HarLoginPanel from '@/components/HarLoginPanel.vue'
+import type { HarAccountPayload } from '@/stores/account'
+import { useLoginFeatureFlagsStore } from '@/stores/login-feature-flags'
 import api from '@/api'
 import { DEFAULT_YYB_PARAMS, getCodeFromYYB } from '@/api/yyb'
 import BaseButton from '@/components/ui/BaseButton.vue'
@@ -48,7 +51,59 @@ interface CaptureFlowState {
   }
 }
 
-const activeTab = ref<'wx' | 'qq' | 'capture' | 'manual' | 'yyb'>('manual')
+const loginFeatureFlags = useLoginFeatureFlagsStore()
+const activeTab = ref<'wx' | 'qq' | 'capture' | 'manual' | 'yyb' | 'har'>('manual')
+watch(() => loginFeatureFlags.harLogin, (enabled) => {
+  if (!enabled && activeTab.value === 'har')
+    activeTab.value = 'manual'
+}, { flush: 'sync' })
+watch(() => props.editData?.id, () => {
+  if (activeTab.value === 'har')
+    activeTab.value = 'manual'
+}, { flush: 'sync' })
+
+const harChecking = ref(false)
+let harGeneration = 0
+watch(() => [props.show, props.editData?.id, activeTab.value], () => {
+  ++harGeneration
+  harChecking.value = false
+}, { flush: 'sync' })
+async function submitHar(payload: HarAccountPayload) {
+  if (loading.value || harChecking.value || !props.show || activeTab.value !== 'har')
+    return
+  harChecking.value = true
+  const accountId = props.editData?.id
+  const generation = harGeneration
+  const isCurrent = () => generation === harGeneration && props.show && activeTab.value === 'har' && accountId === props.editData?.id
+  errorMessage.value = ''
+  try {
+    const enabled = await loginFeatureFlags.load()
+    if (!isCurrent())
+      return
+    if (!enabled) {
+      errorMessage.value = 'HAR 登录入口已关闭，请重新选择登录方式'
+      return
+    }
+    const { data } = await api.post('/api/accounts', payload)
+    if (!isCurrent())
+      return
+    if (data?.ok) {
+      emit('saved')
+      close()
+    }
+    else {
+      errorMessage.value = `保存失败: ${data?.error || '未知错误'}`
+    }
+  }
+  catch (error: any) {
+    if (isCurrent())
+      errorMessage.value = `保存失败: ${error.response?.data?.error || error.message}`
+  }
+  finally {
+    if (isCurrent())
+      harChecking.value = false
+  }
+}
 const loading = ref(false)
 const wxChecking = ref(false)
 const errorMessage = ref('')
@@ -537,6 +592,7 @@ watch(() => props.show, (newVal) => {
     captureAccountName.value = props.editData?.name || ''
     capturePlatform.value = props.editData?.platform === 'wx' ? 'wx' : 'qq'
     captureHelpMode.value = localStorage.getItem(CAPTURE_SUCCESS_STORAGE_KEY) === '1' ? 'daily' : 'first'
+    void loginFeatureFlags.load()
     void loadCaptureConfig()
     void loadQqCapability()
     void loadYybCapability()
@@ -566,6 +622,10 @@ watch(() => props.show, (newVal) => {
 })
 
 watch(activeTab, (tab) => {
+  if (tab === 'har' && !loginFeatureFlags.harLogin) {
+    activeTab.value = 'manual'
+    return
+  }
   if (tab === 'capture' && !captureEnabled.value) {
     activeTab.value = 'manual'
     return
@@ -612,7 +672,7 @@ useModalFocus(() => props.show, modalSurface, close)
             {{ errorMessage }}
           </div>
 
-          <div class="mb-4 flex border-b" :style="{ borderColor: 'color-mix(in srgb, var(--theme-text) 10%, transparent)' }">
+          <div class="mb-4 flex flex-wrap border-b" :style="{ borderColor: 'color-mix(in srgb, var(--theme-text) 10%, transparent)' }">
             <button
               v-if="qqEnabled"
               class="flex-1 py-2 text-center text-sm font-medium transition-colors"
@@ -668,7 +728,26 @@ useModalFocus(() => props.show, modalSurface, close)
             >
               抓包登录
             </button>
+            <button
+              v-if="loginFeatureFlags.harLogin"
+              class="flex-1 whitespace-nowrap px-2 py-2 text-center text-sm font-medium transition-colors"
+              :class="activeTab === 'har' ? 'border-b-2' : 'opacity-60'"
+              :style="{ color: activeTab === 'har' ? 'var(--theme-primary)' : 'var(--theme-text)', borderColor: 'var(--theme-primary)' }"
+              @click="activeTab = 'har'"
+            >
+              HAR 登录
+            </button>
           </div>
+
+          <HarLoginPanel
+            v-if="activeTab === 'har' && loginFeatureFlags.harLogin"
+            :key="String(editData?.id || 'new')"
+            :account-id="editData?.id"
+            :account-name="editData?.name"
+            :enabled="loginFeatureFlags.harLogin"
+            :saving="loading || harChecking"
+            @save="submitHar"
+          />
 
           <div v-if="activeTab === 'qq'" class="space-y-4">
             <div

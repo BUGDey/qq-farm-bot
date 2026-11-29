@@ -17,6 +17,7 @@ function fixture() {
       if (id === '@vueuse/core') return { useEventListener() {}, useIntervalFn: () => ({ pause() {}, resume() {} }) }
       if (id === '@/api') return { default: api }
       if (id === '@/stores/wx-login') return { useWxLoginStore: () => ({}) }
+      if (id === '@/stores/login-feature-flags') return { useLoginFeatureFlagsStore: () => ({ harLogin: false, load: async () => false }) }
       if (id === '@/composables/useModalFocus') return { useModalFocus() {} }
       return {}
     }, mod.exports, mod, () => ({ show: true, editData: { id: 'fixture' } }), () => (...args) => events.push(args), {}, { setItem() {}, getItem() {} },
