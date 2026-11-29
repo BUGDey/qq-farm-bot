@@ -7,6 +7,13 @@ const { EventEmitter } = require('node:events');
 
 function harness(t, loginType = 'napcat_open_auth', accountOverrides = {}) {
   const timers = new Map(); const events = []; const workers = {}; const processes = [];
+  const savedGids = new Map([['fake', [10, 20]], ['other', [99]]]);
+  const writes = [];
+  const fakeStore = {
+    getKnownFriendGids: id => [...(savedGids.get(id) || [])],
+    setKnownFriendGids: (id, gids) => { savedGids.set(id, Array.from(gids)); writes.push([id, Array.from(gids)]); },
+    addFriendToBlacklist: () => {},
+  };
   const account = { id: 'fake', platform: 'qq', loginType, username: 'owner', uin: '123456',
     qqFriendOpenIds: { openIds: ['AABBCCDD'] }, ...accountOverrides };
   const module = { exports: {} };
@@ -22,7 +29,7 @@ function harness(t, loginType = 'napcat_open_auth', accountOverrides = {}) {
       if (id.endsWith('/feature-flag')) return { PLUGIN_SYSTEM_ENABLED: false };
       if (id.endsWith('/kick-guard')) return { shouldStopAutoRelogin: () => false };
       if (id.endsWith('/qq-friend-import-result')) return require('../src/services/qq-friend-import-result');
-      if (id.endsWith('/store')) return {};
+      if (id.endsWith('/store')) return fakeStore;
       if (id.endsWith('/worker-api-error')) return { workerApiError: () => new Error('fake'), restoreWorkerError: () => new Error('fake') };
       if (id === './worker-api-timeouts') return { DEFAULT_API_TIMEOUT_MS: 10000, getApiTimeoutMs: () => 10000 };
       throw new Error(`Unexpected dependency: ${id}`);
@@ -35,16 +42,50 @@ function harness(t, loginType = 'napcat_open_auth', accountOverrides = {}) {
     },
     runtimeMode: 'fork', processRef: { env: {} }, workers, globalLogs: [],
     getAccounts: () => ({ accounts: [account] }), addOrUpdateAccount() {}, deleteAccount() {},
-    normalizeStatusForPanel: x => x, buildConfigSnapshotForAccount: () => ({}),
+    normalizeStatusForPanel: x => x, buildConfigSnapshotForAccount: id => ({ knownFriendGids: fakeStore.getKnownFriendGids(id) }),
     getOfflineAutoDeleteMs: () => Infinity, triggerOfflineReminder() {}, log() {}, addAccountLog() {},
     scheduleAutoRelogin: (id, reason) => events.push(['schedule', id, reason]),
     cancelAutoRelogin: id => events.push(['cancel', id]),
     refreshAccountCode: () => events.push('immediate-refresh'),
   });
   manager.startWorker(account); t.after(() => manager.dispose());
-  return { manager, workers, processes, account, events, timers,
+  return { manager, workers, processes, account, events, timers, savedGids, writes,
     send: msg => processes[0].emit('message', msg) };
 }
+
+test('imported GIDs survive later blacklist config synchronization', t => {
+  const h = harness(t);
+  const imported = Array.from({ length: 239 }, (_, i) => 1000 + i);
+  h.send({ type: 'known_friend_gids_sync', gids: imported });
+  assert.deepEqual(h.savedGids.get('fake'), [10, 20, ...imported]);
+  assert.deepEqual(h.savedGids.get('other'), [99]);
+  h.send({ type: 'friend_blacklist_add', gid: 1000 });
+  const config = h.processes[0].sent.at(-1).config;
+  assert.deepEqual(config.knownFriendGids, [10, 20, ...imported]);
+  h.send({ type: 'known_friend_gids_sync', gids: imported });
+  assert.equal(h.writes.length, 1, 'duplicate imports do not rewrite persistent configuration');
+});
+
+test('GID sync rejects malformed values and removal preserves other GIDs', t => {
+  const h = harness(t);
+  h.send({ type: 'known_friend_gids_sync', gids: [30, 30, 0, -1, NaN, Infinity, 1.5, '40', null, {}] });
+  assert.deepEqual(h.savedGids.get('fake'), [10, 20, 30]);
+  h.send({ type: 'known_friend_gid_remove', gid: 20 });
+  assert.deepEqual(h.savedGids.get('fake'), [10, 30]);
+  assert.deepEqual(h.processes[0].sent.at(-1).config.knownFriendGids, [10, 30]);
+  h.send({ type: 'known_friend_gid_remove', gid: '10' });
+  h.send({ type: 'known_friend_gids_sync', gids: 'invalid' });
+  assert.equal(h.writes.length, 2);
+});
+
+test('old worker GID messages cannot modify a replacement worker configuration', t => {
+  const h = harness(t);
+  h.workers.fake.process = new EventEmitter();
+  h.send({ type: 'known_friend_gids_sync', gids: [50] });
+  h.send({ type: 'known_friend_gid_remove', gid: 10 });
+  assert.deepEqual(h.savedGids.get('fake'), [10, 20]);
+  assert.equal(h.writes.length, 0);
+});
 
 test('saved QQ code 400 stops fake worker and requests delayed recovery only', t => {
   const h = harness(t);

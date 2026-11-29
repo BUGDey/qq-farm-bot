@@ -1245,6 +1245,24 @@ function createWorkerManager(deps) {
             } else {
                 apiCallDiagnostics.lateResponses++;
             }
+        } else if (msg.type === 'known_friend_gids_sync' || msg.type === 'known_friend_gid_remove') {
+            const store = require('../models/store');
+            const current = store.getKnownFriendGids(accountId);
+            const validGid = value => typeof value === 'number' && Number.isSafeInteger(value) && value > 0;
+            let next;
+            if (msg.type === 'known_friend_gids_sync') {
+                if (!Array.isArray(msg.gids)) return;
+                next = [...new Set([...current, ...msg.gids.filter(validGid)])];
+            } else {
+                if (!validGid(msg.gid)) return;
+                next = current.filter(gid => gid !== msg.gid);
+            }
+            if (next.length !== current.length || next.some((gid, index) => gid !== current[index])) {
+                store.setKnownFriendGids(accountId, next);
+            }
+            // Persist before sending any configuration back to the worker. Later
+            // blacklist/settings updates must include the newly imported GIDs.
+            proc.send({ type: 'config_sync', config: buildConfigSnapshotForAccount(accountId) });
         } else if (msg.type === 'friend_blacklist_add') {
             // 好友黑名单添加
             const gid = Number(msg.gid) || 0;
