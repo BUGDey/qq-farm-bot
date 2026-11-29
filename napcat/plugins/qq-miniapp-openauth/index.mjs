@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import friendProtocol from './farm-openid-protocol.cjs';
 import os from 'node:os';
 import path from 'node:path';
 import { createProfileStore, createQuickLoginClient, normalizeUin } from './quick-login.mjs';
@@ -148,7 +149,26 @@ export async function plugin_init(ctx) {
         if (code) {
           let quickLoginSaved = false;
           try { quickLoginSaved = saveCurrent(); } catch (error) { ctx.logger?.warn?.(`Quick login snapshot failed: ${error.message}`); }
-          return res.json({ ok: true, operation, code, quickLoginSaved, ...selfProfile(ctx) });
+          let friendOpenIds = null;
+          let friendOpenIdsError = '';
+          try {
+            // Same entry and Buffer response as NapCat's send_packet action.
+            const transport = ctx?.core?.apis?.PacketApi?.pkt?.operation;
+            if (typeof transport?.sendPacket !== 'function') throw new Error('QQ friend packet API unavailable');
+            let timer;
+            let bytes;
+            try {
+              bytes = await Promise.race([
+                transport.sendPacket({ cmd: friendProtocol.FARM_FRIEND_OPENID_COMMAND,
+                  data: friendProtocol.encodeFarmFriendOpenIdRequest(appId) }, true),
+                new Promise((_, reject) => { timer = setTimeout(() => reject(new Error('Friend extraction timeout')), 5000); }),
+              ]);
+            } finally { clearTimeout(timer); }
+            const decoded = friendProtocol.decodeFarmFriendOpenIdResponse(bytes);
+            friendOpenIds = { openIds: decoded.openIds, qqFriendCount: decoded.userCount,
+              convertedCount: decoded.openIds.length, failedCount: decoded.invalidCount };
+          } catch { friendOpenIdsError = '读取 QQ 好友 OpenID 失败，请检查授权通道支持与服务端日志'; }
+          return res.json({ ok: true, operation, code, quickLoginSaved, friendOpenIds, friendOpenIdsError, ...selfProfile(ctx) });
         }
       } catch (error) { attempts.push({ operation, error: error?.message || String(error) }); }
     }

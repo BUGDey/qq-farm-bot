@@ -253,6 +253,22 @@ function accountAvatar(acc: any) {
           </div>
         </div>
 
+        <div
+          v-if="acc.qqFriendImportResult && isOwnedAccount(acc)"
+          class="mt-3 rounded-lg bg-gray-50 px-3 py-2 text-xs text-gray-600 dark:bg-gray-800 dark:text-gray-300"
+          role="status"
+        >
+          <p class="font-medium">
+            QQ 好友导入：{{ acc.qqFriendImportResult.status === 'pending' ? '等待游戏登录后转换' : acc.qqFriendImportResult.status === 'success' ? '已完成' : acc.qqFriendImportResult.status === 'partial' ? '部分完成' : '未完成' }}
+          </p>
+          <p class="mt-1">
+            获取 {{ acc.qqFriendImportResult.total }} · 转换 {{ acc.qqFriendImportResult.converted }} · 导入 {{ acc.qqFriendImportResult.imported }} · 失败 {{ acc.qqFriendImportResult.failed }}
+          </p>
+          <p v-if="acc.qqFriendImportResult.error" class="mt-1 break-words text-amber-700 dark:text-amber-400">
+            {{ acc.qqFriendImportResult.error }}
+          </p>
+        </div>
+
         <div class="mt-4 flex items-center justify-between border-t border-gray-100 pt-4 dark:border-gray-700">
           <div class="hidden shrink-0 items-center gap-2 whitespace-nowrap text-sm text-gray-500 sm:flex">
             <span class="flex items-center gap-1">

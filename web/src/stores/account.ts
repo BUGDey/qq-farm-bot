@@ -19,6 +19,15 @@ export interface Account {
   owner?: string
   platform?: string
   loginType?: string
+  qqFriendImportResult?: {
+    status: 'pending' | 'success' | 'partial' | 'failed'
+    total: number
+    converted: number
+    imported: number
+    failed: number
+    error: string
+    updatedAt: number
+  }
   running?: boolean
   online?: boolean
   workerAlive?: boolean

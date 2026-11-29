@@ -889,6 +889,7 @@ async function syncFriendsFromOpenIds(openIds, options = {}) {
   const errors = [];
   let batches = 0;
   let recommended = 0;
+  let failed = 0;
 
   for (let cursor = 0; cursor < ids.length; cursor += batchSize) {
     const slice = ids.slice(cursor, cursor + batchSize);
@@ -924,6 +925,7 @@ async function syncFriendsFromOpenIds(openIds, options = {}) {
         recommended += 1;
       }
     } catch (err) {
+      failed += slice.length;
       errors.push(`第 ${batches} 批失败：${(err && err.message) || err}`);
     }
   }
@@ -939,6 +941,8 @@ async function syncFriendsFromOpenIds(openIds, options = {}) {
 
   return {
     requested: ids.length,
+    failed,
+    remembered: !errors.some(error => error.startsWith('写入已知 GID 失败')),
     batches,
     recommended,
     returned: list.length,

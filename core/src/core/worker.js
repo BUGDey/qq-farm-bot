@@ -2092,32 +2092,45 @@ async function startBot(config) {
 
         // Saved-profile authorization may supply QQ friend OpenIDs. Import only
         // after game authentication; keep this local to login initialization.
-        if (loginType === 'napcat_open_auth') {
+        if (loginType === 'napcat_open_auth' && config.qqFriendImportCompleted !== true) {
             const supplied = config.qqFriendOpenIds;
             const openIds = Array.isArray(supplied) ? supplied
                 : (Array.isArray(supplied?.openIds) ? supplied.openIds : []);
             config.qqFriendOpenIds = null;
             const openIdError = String(config.friendOpenIdsError || '');
             config.friendOpenIdsError = '';
+            const result = { status: 'success', total: Number(supplied?.qqFriendCount) || openIds.length,
+                converted: 0, imported: 0, failed: Number(supplied?.failedCount) || 0,
+                error: Number(supplied?.failedCount) > 0 ? '部分 QQ 好友 OpenID 无效' : '', updatedAt: Date.now() };
             try {
+                if (openIdError) throw new Error(openIdError);
+                if (!supplied) throw new Error('未取得 QQ 好友 OpenID');
                 if (openIds.length) {
                     const imported = await require('../services/friend-api').syncFriendsFromOpenIds(openIds);
                     if (!isCurrentLogin()) return;
-                    log('好友', `登录后已同步 QQ 好友 OpenID 对应的 ${imported.returned || 0} 个 GID`, {
-                        module: 'friend', event: 'QQ好友OpenID导入', result: 'ok',
-                        count: imported.returned || 0,
+                    result.converted = imported.returned || 0;
+                    result.imported = imported.remembered === false ? 0 : result.converted;
+                    if (imported.errors?.length) {
+                        result.failed += imported.failed || Math.max(1, imported.remembered === false ? result.converted : 0);
+                        result.error = '部分好友 GID 转换或保存失败';
+                    }
+                    log('好友', '登录后已同步 QQ 好友 OpenID 对应的 ' + result.imported + ' 个 GID', {
+                        module: 'friend', event: 'QQ好友OpenID导入', result: result.error ? 'error' : 'ok', count: result.imported,
                     });
-                } else if (openIdError) {
-                    throw new Error(openIdError);
                 }
-                if (!isCurrentLogin()) return;
-                await bootstrapQqFriendGids();
-            } catch (err) {
-                log('好友', `登录后QQ好友GID导入失败: ${err.message}`, {
-                    module: 'friend', event: 'QQ好友OpenID导入', result: 'error',
-                });
+            } catch {
+                result.error = openIdError ? '读取 QQ 好友 OpenID 失败' : 'QQ 好友 GID 转换失败或未取得 OpenID';
+                result.failed = Math.max(1, result.failed);
+                log('好友', result.error, { module: 'friend', event: 'QQ好友OpenID导入', result: 'error' });
             }
             if (!isCurrentLogin()) return;
+            // Keep the existing farm-side discovery even when QQ extraction failed.
+            try { await bootstrapQqFriendGids(); }
+            catch { result.error = result.error || '农场好友 GID 补全失败'; result.failed = Math.max(1, result.failed); }
+            if (!isCurrentLogin()) return;
+            result.status = result.error || result.failed ? (result.imported ? 'partial' : 'failed') : 'success';
+            config.qqFriendImportCompleted = true;
+            sendToMaster({ type: 'qq_friend_import_result', result });
         }
 
         // NapCat only supplies Code/UIN. Bootstrap farm-side GIDs after the

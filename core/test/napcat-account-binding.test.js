@@ -68,6 +68,15 @@ for (const options of [{ expired: true }, { saveThrows: true }, { pending: { acc
     assert.equal(f.calls.includes('consume'), false);
   });
 }
+test('object friend capture and extraction error survive server binding with pending zero GID counts', async () => {
+  const f = fixture({ pending: { friendOpenIds: { openIds: ['A'.repeat(32)], qqFriendCount: 2, failedCount: 1 }, friendOpenIdsError: 'capture failed' } });
+  await f.save({ napcatLoginTaskId: 'task-alice', qqFriendImportResult: { status: 'success', imported: 999 }, friendOpenIdsError: 'forged' });
+  assert.equal(f.saved[0].qqFriendOpenIds.openIds.length, 1);
+  assert.equal(f.saved[0].friendOpenIdsError, 'capture failed');
+  assert.equal(f.saved[0].qqFriendImportResult.status, 'pending');
+  assert.equal(f.saved[0].qqFriendImportResult.converted, 0);
+  assert.equal(f.saved[0].qqFriendImportResult.imported, 0);
+});
 test('other user cannot consume QQ pending task', async () => {
   const f = fixture();
   assert.equal((await f.save({ napcatLoginTaskId: 'task-alice' }, 'bob')).statusCode, 400);

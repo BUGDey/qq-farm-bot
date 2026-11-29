@@ -922,6 +922,13 @@ function createWorkerManager(deps) {
         } else if (msg.type === 'task_permit_release') {
             activePermits.delete(permitKey(accountId, wrk.generation, msg.token));
             drainPermitQueue();
+        } else if (msg.type === 'qq_friend_import_result') {
+            const account = findAccount(accountId);
+            const result = require('../services/qq-friend-import-result').normalizeResult(msg.result);
+            if (account?.loginType === 'napcat_open_auth' && result) {
+                addOrUpdateAccount({ id: accountId, qqFriendImportResult: result,
+                    qqFriendOpenIds: null, friendOpenIdsError: '' });
+            }
         } else if (msg.type === 'qq_code_consumed') {
             if (wrk) wrk.codeConsumedAt = Date.now();
             maybeReleaseNapcatQq();

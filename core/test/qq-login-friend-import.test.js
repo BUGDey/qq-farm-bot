@@ -6,27 +6,28 @@ const vm = require('node:vm');
 
 // Evaluate just the login import block with fake game RPCs, not the worker entry.
 const source = fs.readFileSync(path.join(__dirname, '../src/core/worker.js'), 'utf8');
-const start = source.indexOf("        if (loginType === 'napcat_open_auth') {");
+const start = source.indexOf("        if (loginType === 'napcat_open_auth' && config.qqFriendImportCompleted !== true) {");
 const end = source.indexOf('        // NapCat only supplies Code/UIN.', start);
 assert.ok(start > 0 && end > start);
 const block = source.slice(start, end);
 
-async function runImport(config, { staleAfterSync = false } = {}) {
-  const calls = []; const logs = []; let current = true;
+async function runImport(config, { staleAfterSync = false, syncResult, syncError } = {}) {
+  const calls = []; const logs = []; const messages = []; let current = true;
   await vm.runInNewContext(`(async () => { ${block} })()`, {
     config, loginType: config.loginType, isCurrentLogin: () => current,
     bootstrapQqFriendGids: async () => calls.push(['bootstrap']),
-    log: (...args) => logs.push(args),
+    log: (...args) => logs.push(args), sendToMaster: msg => messages.push(JSON.parse(JSON.stringify(msg))),
     require: id => {
       assert.equal(id, '../services/friend-api');
       return { syncFriendsFromOpenIds: async ids => {
         calls.push(['sync', Array.from(ids)]);
         if (staleAfterSync) current = false;
-        return { returned: 2, matched: [{ gid: 1 }, { gid: 2 }], errors: [] };
+        if (syncError) throw new Error(syncError);
+        return syncResult || { returned: 2, matched: [{ gid: 1 }, { gid: 2 }], errors: [] };
       } };
     },
   });
-  return { calls, logs };
+  return { calls, logs, messages };
 }
 
 test('saved-profile friend OpenIDs import after login then run existing GID bootstrap', async () => {
@@ -54,7 +55,48 @@ test('friend OpenID failure is logged locally without aborting login', async () 
   assert.equal(result.logs[0][2].result, 'error');
 });
 
+test('same worker reconnect does not overwrite completed statistics after consuming capture', async () => {
+  const config = { loginType: 'napcat_open_auth', qqFriendOpenIds: ['A'] };
+  const first = await runImport(config);
+  assert.equal(first.messages[0].result.status, 'success');
+  const second = await runImport(config);
+  assert.deepEqual(second.calls, []);
+  assert.deepEqual(second.messages, []);
+});
 test('other login types do not enter saved-profile import', async () => {
   const result = await runImport({ loginType: 'wx_qr', qqFriendOpenIds: ['AABBCCDD'] });
   assert.deepEqual(result.calls, []);
+});
+
+
+test('partial batches stay partial and conversion counts are real game results', async () => {
+  const result = await runImport({ loginType: 'napcat_open_auth', qqFriendOpenIds: { openIds: ['A', 'B', 'C'], qqFriendCount: 4, failedCount: 1 } },
+    { syncResult: { returned: 1, remembered: true, failed: 2, errors: ['raw-secret'] } });
+  const stats = result.messages[0].result;
+  assert.equal(stats.status, 'partial'); assert.equal(stats.total, 4);
+  assert.equal(stats.converted, 1); assert.equal(stats.imported, 1); assert.equal(stats.failed, 3);
+  assert.equal(JSON.stringify(stats).includes('raw-secret'), false);
+});
+test('failed extraction still bootstraps and never reports successful import', async () => {
+  const result = await runImport({ loginType: 'napcat_open_auth', friendOpenIdsError: 'secret' });
+  assert.deepEqual(result.calls, [['bootstrap']]);
+  assert.equal(result.messages[0].result.status, 'failed');
+  assert.equal(result.messages[0].result.error.includes('secret'), false);
+});
+test('failed storage does not count converted GIDs as imported', async () => {
+  const result = await runImport({ loginType: 'napcat_open_auth', qqFriendOpenIds: ['A'] },
+    { syncResult: { returned: 2, remembered: false, errors: ['write failed'] } });
+  assert.equal(result.messages[0].result.converted, 2);
+  assert.equal(result.messages[0].result.imported, 0);
+  assert.equal(result.messages[0].result.status, 'failed');
+});
+test('rejected GID conversion still bootstraps and records failure', async () => {
+  const result = await runImport({ loginType: 'napcat_open_auth', qqFriendOpenIds: ['A'] }, { syncError: 'secret RPC response' });
+  assert.deepEqual(result.calls, [['sync', ['A']], ['bootstrap']]);
+  assert.equal(result.messages[0].result.status, 'failed');
+  assert.equal(JSON.stringify(result.messages).includes('secret RPC'), false);
+});
+test('late old login result never emits persistent statistics', async () => {
+  const result = await runImport({ loginType: 'napcat_open_auth', qqFriendOpenIds: ['A'] }, { staleAfterSync: true });
+  assert.deepEqual(result.messages, []);
 });

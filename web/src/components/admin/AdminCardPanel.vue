@@ -456,10 +456,10 @@ defineExpose({ load })
                     周
                   </option>
                   <option value="month">
-                    月（1个月）
+                    月
                   </option>
                   <option value="quarter">
-                    季（3个月）
+                    季
                   </option>
                   <option value="year">
                     年
@@ -479,8 +479,8 @@ defineExpose({ load })
                 <label class="mb-1 block text-xs text-gray-500">额度有效期</label>
                 <select v-model="createForm.quotaDurationUnit" class="form-input" style="width: 100%;">
                   <option value="week">周</option>
-                  <option value="month">月（1个月）</option>
-                  <option value="quarter">季（3个月）</option>
+                  <option value="month">月</option>
+                  <option value="quarter">季</option>
                   <option value="permanent">永久</option>
                 </select>
               </div>

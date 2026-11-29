@@ -244,6 +244,8 @@ function registerAdminAccountRoutes({
       if (gateway) body.code = gateway.code;
       delete body.gatewayUrl;
       delete body.qqFriendOpenIds;
+      delete body.friendOpenIdsError;
+      delete body.qqFriendImportResult;
       delete body.napcatChannelId;
       let qqBinding = null;
       const qqTaskId = String(body.napcatLoginTaskId || "").trim();
@@ -277,7 +279,11 @@ function registerAdminAccountRoutes({
           uin: String(qqBinding.uin),
           ...(qqBinding.openId ? { openId: String(qqBinding.openId) } : {}),
           napcatChannelId: String(qqBinding.channelId || "default"),
-          qqFriendOpenIds: Array.isArray(qqBinding.friendOpenIds) ? [...qqBinding.friendOpenIds] : [],
+          qqFriendOpenIds: qqBinding.friendOpenIds || null,
+          friendOpenIdsError: qqBinding.friendOpenIdsError || '',
+          qqFriendImportResult: { status: 'pending', total: Number(qqBinding.friendOpenIds?.qqFriendCount) || 0,
+            converted: 0,
+            imported: 0, failed: 0, error: '', updatedAt: Date.now() },
         });
       }
       delete body.napcatLoginTaskId;

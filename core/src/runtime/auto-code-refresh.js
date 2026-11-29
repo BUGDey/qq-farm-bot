@@ -146,7 +146,11 @@ function createAutoCodeRefreshService(deps) {
         }
       }
       const nextAccount = { ...findAccount(accountId), code,
-        ...(qq && result.friendOpenIds ? { qqFriendOpenIds: result.friendOpenIds } : {}),
+        ...(qq ? { qqFriendOpenIds: result.friendOpenIds || null,
+          friendOpenIdsError: result.friendOpenIdsError || '',
+          qqFriendImportResult: { status: 'pending', total: Number(result.friendOpenIds?.qqFriendCount) || 0,
+            converted: 0,
+            imported: 0, failed: 0, error: '', updatedAt: Date.now() } } : {}),
         ...(qq && result.channelId ? { napcatChannelId: String(result.channelId) } : {}) };
       addOrUpdateAccount(nextAccount);
 

@@ -120,3 +120,35 @@ test('supervisor waits for owned process exit before restore, scopes signals and
   assert.ok(events.includes('supervisor-exit:1'));
   await supervisor.stop();
 });
+
+
+test('miniapp extracts QQ friend OpenIDs using verified packet API and keeps auth code on packet failure', async t => {
+  const plugin = await load('plugins/qq-miniapp-openauth/index.mjs');
+  const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'napcat-friends-'));
+  t.after(() => { plugin.plugin_cleanup(); fs.rmSync(temp, { recursive: true, force: true }); });
+  const configPath = path.join(temp, 'config.json');
+  fs.writeFileSync(configPath, JSON.stringify({ token: 'test', qqRoot: path.join(temp, 'QQ'), quickLoginRoot: path.join(temp, 'profiles') }));
+  const field = (n, bytes) => Buffer.concat([Buffer.from([n * 8 + 2, bytes.length]), bytes]);
+  const openId = 'A'.repeat(32);
+  const payload = field(4, Buffer.concat([field(2, field(3, Buffer.from(openId))), field(2, field(3, Buffer.from('invalid')))]));
+  const routes = new Map(); let fail = false; let packets = 0;
+  await plugin.plugin_init({ configPath, core: { selfInfo: { uin: '12345' }, apis: { PacketApi: { pkt: { operation: {
+    sendPacket: async (request, response) => {
+      packets++; assert.equal(response, true);
+      assert.equal(request.cmd, 'LightAppSvc.mini_app_cloudstorage.GetFriendCloudStorage');
+      assert.equal(request.data.toString('hex'), '2213120a313131323338363032391a0573636f7265');
+      if (fail) throw new Error('secret packet body'); return payload;
+    },
+  } } } }, context: { session: { getNodeMiscService: () => ({ checkSessionForMiniApp: async () => ({ code: 'fake-code' }) }) } } }, router: {
+    getNoAuth: (url, fn) => routes.set(url, fn), postNoAuth: (url, fn) => routes.set(url, fn),
+  } });
+  const invoke = async () => { const res = { status() { return this; }, json(data) { this.data = data; } };
+    await routes.get('/miniapp')({ headers: { authorization: 'Bearer test' }, body: { appId: '1112386029' } }, res); return res.data; };
+  const good = await invoke();
+  assert.deepEqual(good.friendOpenIds, { openIds: [openId], qqFriendCount: 2, convertedCount: 1, failedCount: 1 });
+  assert.equal(good.friendOpenIdsError, '');
+  fail = true; const bad = await invoke();
+  assert.equal(bad.code, 'fake-code'); assert.equal(bad.friendOpenIds, null);
+  assert.ok(bad.friendOpenIdsError); assert.equal(JSON.stringify(bad).includes('secret packet'), false);
+  assert.equal(packets, 2);
+});

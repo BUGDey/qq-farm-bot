@@ -2070,6 +2070,8 @@ function addOrUpdateAccount(account) {
             loginType: account.loginType || 'manual',
             napcatChannelId: String(account.napcatChannelId || ''),
             qqFriendOpenIds: account.qqFriendOpenIds || null,
+            friendOpenIdsError: account.friendOpenIdsError || '',
+            qqFriendImportResult: account.qqFriendImportResult || null,
             wxid: account.wxid ? String(account.wxid) : '',
             loginBuffer: account.loginBuffer ? String(account.loginBuffer) : '',
             refreshtoken: account.refreshtoken ? String(account.refreshtoken) : '',

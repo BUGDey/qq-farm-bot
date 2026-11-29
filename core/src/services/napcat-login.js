@@ -633,7 +633,7 @@ async function code(id, owner) {
       if (task.uin && task.uin !== identity.uin) throw loginError('QQ 授权身份与目标账号不一致', 409);
       task.result = { code: authCode, ...identity };
       for (const [key, entry] of pendingQqInfo) if (entry.expiresAt <= Date.now()) pendingQqInfo.delete(key);
-      pendingQqInfo.set(task.id, { owner: task.owner, expiresAt: Date.now() + 10 * 60 * 1000, result: { ...task.result, taskId: task.id, channelId: task.channel.id, accountId: task.accountId || '', appId: APP_ID, openId: String(result.openId || result.openid || ''), ...(result.friendOpenIds ? { friendOpenIds: result.friendOpenIds } : {}) } });
+      pendingQqInfo.set(task.id, { owner: task.owner, expiresAt: Date.now() + 10 * 60 * 1000, result: { ...task.result, taskId: task.id, channelId: task.channel.id, accountId: task.accountId || '', appId: APP_ID, openId: String(result.openId || result.openid || ''), ...(result.friendOpenIds ? { friendOpenIds: result.friendOpenIds } : {}), friendOpenIdsError: result.friendOpenIdsError ? '读取 QQ 好友 OpenID 失败' : '' } });
       task.status = 'cleaning';
       delete task.passwordMd5;
       if (task.timer) clearTimeout(task.timer);
@@ -679,7 +679,7 @@ async function refreshSavedAccount(account) {
         const result = await channelContext.run(internal.channel, () => taskContext.run(internal, () => code(task.taskId, owner)));
         const pending = consumePendingQqInfo(task.taskId, owner);
         if (result.uin !== selected.uin) throw loginError('QQ 授权身份与目标账号不一致', 409);
-        return { ...result, appId: APP_ID, channelId: internal.channel.id, ...(pending?.openId ? { openId: pending.openId } : {}), ...(pending?.friendOpenIds ? { friendOpenIds: pending.friendOpenIds } : {}) };
+        return { ...result, appId: APP_ID, channelId: internal.channel.id, ...(pending?.openId ? { openId: pending.openId } : {}), ...(pending?.friendOpenIds ? { friendOpenIds: pending.friendOpenIds } : {}), friendOpenIdsError: pending?.friendOpenIdsError || '' };
       }
       await new Promise(resolve => setTimeout(resolve, 500));
     }

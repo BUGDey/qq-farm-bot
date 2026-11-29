@@ -515,6 +515,8 @@ function createDataProvider(deps) {
                 delete acc.refreshtoken;
                 delete acc.accesstoken;
                 delete acc.qqFriendOpenIds;
+                delete acc.friendOpenIdsError;
+                acc.qqFriendImportResult = require('../services/qq-friend-import-result').normalizeResult(acc.qqFriendImportResult);
                 delete acc.napcatChannelId;
                 acc.credentialValidityHours = validityHours;
                 const credentialUpdatedAt = Number(acc.credentialUpdatedAt) || 0;
