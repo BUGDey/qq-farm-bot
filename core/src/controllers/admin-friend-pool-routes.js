@@ -13,6 +13,8 @@
 const friendPool = require('../services/friend-pool');
 const { parseShareLink } = require('../services/invite');
 
+const MAX_DELETE_ITEMS = 10000;
+
 
 /**
  * 把一行文本解析成号池条目：
@@ -222,8 +224,8 @@ function registerAdminFriendPoolRoutes({
         res.status(400).json({ ok: false, error: '没有要删除的 uid' });
         return;
       }
-      if (uids.length > MAX_IMPORT_ITEMS) {
-        res.status(400).json({ ok: false, error: `单次最多删除 ${MAX_IMPORT_ITEMS} 条，请分批处理` });
+      if (uids.length > MAX_DELETE_ITEMS) {
+        res.status(400).json({ ok: false, error: `单次最多删除 ${MAX_DELETE_ITEMS} 条，请分批处理` });
         return;
       }
       let removed = 0;
