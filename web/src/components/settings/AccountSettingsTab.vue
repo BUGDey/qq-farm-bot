@@ -4,6 +4,9 @@ import AccountModal from '@/components/AccountModal.vue'
 import ConfirmModal from '@/components/ConfirmModal.vue'
 import BaseButton from '@/components/ui/BaseButton.vue'
 import { getPlatformClass, getPlatformLabel } from '@/stores/account'
+import { useQqImportVisibilityStore } from '@/stores/qq-import-visibility'
+
+const qqImportVisibility = useQqImportVisibilityStore()
 
 const props = defineProps<{
   accounts: any[]
@@ -254,7 +257,7 @@ function accountAvatar(acc: any) {
         </div>
 
         <div
-          v-if="acc.qqFriendImportResult && isOwnedAccount(acc)"
+          v-if="acc.qqFriendImportResult && isOwnedAccount(acc) && qqImportVisibility.isVisible(acc.id)"
           class="mt-3 rounded-lg bg-gray-50 px-3 py-2 text-xs text-gray-600 dark:bg-gray-800 dark:text-gray-300"
           role="status"
         >

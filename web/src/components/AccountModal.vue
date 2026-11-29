@@ -5,6 +5,7 @@ import QqLoginPanel from '@/components/QqLoginPanel.vue'
 import HarLoginPanel from '@/components/HarLoginPanel.vue'
 import type { HarAccountPayload } from '@/stores/account'
 import { useLoginFeatureFlagsStore } from '@/stores/login-feature-flags'
+import { useQqImportVisibilityStore } from '@/stores/qq-import-visibility'
 import api from '@/api'
 import { DEFAULT_YYB_PARAMS, getCodeFromYYB } from '@/api/yyb'
 import BaseButton from '@/components/ui/BaseButton.vue'
@@ -457,6 +458,11 @@ async function addAccount(data: any) {
   try {
     const res = await api.post('/api/accounts', data)
     if (res.data.ok) {
+      if (data.napcatLoginTaskId) {
+        const savedId = data.id || res.data.data?.accounts?.at(-1)?.id
+        if (savedId)
+          useQqImportVisibilityStore().showAfterLogin(savedId)
+      }
       emit('saved')
       close()
     }
