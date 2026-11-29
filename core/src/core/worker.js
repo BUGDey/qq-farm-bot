@@ -2150,6 +2150,19 @@ async function startBot(config) {
             config.qqFriendImportResult = result;
             config.qqFriendImportCompleted = true;
             sendToMaster({ type: 'qq_friend_import_result', result });
+            // Hydrate newly imported GIDs through the existing batched list reader.
+            // Persist completion first so reconnects never repeat this one-time read.
+            if (hasCaptureAttempt && result.imported > 0) {
+                try {
+                    await getFriendsList(true);
+                } catch {
+                    if (!isCurrentLogin()) return;
+                    log('好友', 'QQ 好友导入后刷新资料失败', {
+                        module: 'friend', event: 'QQ好友导入后刷新', result: 'error',
+                    });
+                }
+                if (!isCurrentLogin()) return;
+            }
         }
 
         // NapCat only supplies Code/UIN. Bootstrap farm-side GIDs after the

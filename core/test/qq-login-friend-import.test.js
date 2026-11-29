@@ -11,13 +11,25 @@ const end = source.indexOf('        // NapCat only supplies Code/UIN.', start);
 assert.ok(start > 0 && end > start);
 const block = source.slice(start, end);
 
-async function runImport(config, { staleAfterSync = false, syncResult, syncError,
+async function runImport(config, { staleAfterSync = false, staleAfterBootstrap = false,
+  staleAfterRefresh = false, syncResult, syncError, refreshError, refreshGate,
   bootstrapResult = { discoveredCount: 33, addedCount: 33, verifiedCount: 33, errors: [] }, bootstrapError } = {}) {
-  const calls = []; const logs = []; const messages = []; let current = true;
-  await vm.runInNewContext(`(async () => { ${block} })()`, {
+  const calls = []; const logs = []; const messages = []; let current = true; let continued = false;
+  await vm.runInNewContext(`(async () => { ${block}; onContinue(); })()`, {
     config, loginType: config.loginType, isCurrentLogin: () => current,
+    onContinue: () => { continued = true; },
+    getFriendsList: async force => {
+      calls.push(['friends', force]);
+      assert.equal(config.qqFriendImportCompleted, true);
+      assert.equal(messages.length, 1);
+      if (refreshGate) await refreshGate;
+      if (staleAfterRefresh) current = false;
+      if (refreshError) throw new Error(refreshError);
+      return [{ gid: 1, name: 'server friend', level: 20 }];
+    },
     bootstrapQqFriendGids: async () => {
       calls.push(['bootstrap']);
+      if (staleAfterBootstrap) current = false;
       if (bootstrapError) throw new Error(bootstrapError);
       return bootstrapResult;
     },
@@ -33,13 +45,13 @@ async function runImport(config, { staleAfterSync = false, syncResult, syncError
       } };
     },
   });
-  return { calls, logs, messages };
+  return { calls, logs, messages, continued };
 }
 
-test('saved-profile friend OpenIDs import after login then run existing GID bootstrap', async () => {
+test('saved-profile friend OpenIDs import then bootstrap and force-refresh list once', async () => {
   const config = { loginType: 'napcat_open_auth', qqFriendOpenIds: { openIds: ['AABBCCDD'] } };
   const result = await runImport(config);
-  assert.deepEqual(result.calls, [['sync', ['AABBCCDD']], ['bootstrap']]);
+  assert.deepEqual(result.calls, [['sync', ['AABBCCDD']], ['bootstrap'], ['friends', true]]);
   assert.equal(result.logs[0][2].count, 2);
   assert.equal(config.qqFriendOpenIds, null);
   assert.equal(config.friendOpenIdsError, '');
@@ -154,4 +166,84 @@ test('farm bootstrap partial statistics retain capture outcome', async () => {
 test('late old login result never emits persistent statistics', async () => {
   const result = await runImport({ loginType: 'napcat_open_auth', qqFriendOpenIds: ['A'] }, { staleAfterSync: true });
   assert.deepEqual(result.messages, []);
+});
+
+test('refresh failure retains saved import result and lets login startup continue', async () => {
+  const config = { loginType: 'napcat_open_auth', qqFriendOpenIds: ['A'] };
+  const result = await runImport(config, { refreshError: 'private refresh response' });
+  assert.deepEqual(result.calls, [['sync', ['A']], ['bootstrap'], ['friends', true]]);
+  assert.equal(result.continued, true);
+  assert.equal(config.qqFriendImportCompleted, true);
+  assert.equal(config.qqFriendImportResult.status, 'success');
+  assert.equal(config.qqFriendImportResult.imported, 2);
+  assert.equal(config.qqFriendImportResult.failed, 0);
+  assert.equal(result.messages.length, 1);
+  assert.equal(JSON.stringify(result).includes('private refresh response'), false);
+  assert.equal((await runImport(config)).calls.length, 0);
+});
+
+test('partially imported capture refreshes real imported GIDs', async () => {
+  const result = await runImport({ loginType: 'napcat_open_auth', qqFriendOpenIds: ['A', 'B'] },
+    { syncResult: { returned: 1, remembered: true, failed: 1, errors: ['conversion failed'] } });
+  assert.deepEqual(result.calls, [['sync', ['A', 'B']], ['bootstrap'], ['friends', true]]);
+  assert.equal(result.messages[0].result.status, 'partial');
+  assert.equal(result.messages[0].result.imported, 1);
+});
+
+test('failed bootstrap still refreshes successfully imported GIDs', async () => {
+  const result = await runImport({ loginType: 'napcat_open_auth', qqFriendOpenIds: ['A'] },
+    { bootstrapError: 'bootstrap unavailable' });
+  assert.deepEqual(result.calls, [['sync', ['A']], ['bootstrap'], ['friends', true]]);
+  assert.equal(result.continued, true);
+  assert.equal(result.messages[0].result.status, 'success');
+  assert.equal(result.messages[0].result.bootstrap.status, 'failed');
+});
+
+for (const syncResult of [
+  { returned: 0, remembered: true, errors: [] },
+  { returned: 2, remembered: false, errors: ['storage failed'] },
+]) {
+  test(`no persisted imported GIDs skips forced refresh (returned=${syncResult.returned})`, async () => {
+    const result = await runImport({ loginType: 'napcat_open_auth', qqFriendOpenIds: ['A'] }, { syncResult });
+    assert.deepEqual(result.calls, [['sync', ['A']], ['bootstrap']]);
+    assert.equal(result.continued, true);
+  });
+}
+
+for (const bootstrapError of [undefined, 'late bootstrap failure']) {
+  test(`stale bootstrap skips refresh and startup (rejected=${!!bootstrapError})`, async () => {
+    const config = { loginType: 'napcat_open_auth', qqFriendOpenIds: ['A'] };
+    const result = await runImport(config, { staleAfterBootstrap: true, bootstrapError });
+    assert.deepEqual(result.calls, [['sync', ['A']], ['bootstrap']]);
+    assert.equal(result.continued, false);
+    assert.deepEqual(result.messages, []);
+    assert.equal(config.qqFriendImportCompleted, undefined);
+  });
+}
+
+for (const refreshError of [undefined, 'late refresh failure']) {
+  test(`late refresh stops old login startup (rejected=${!!refreshError})`, async () => {
+    const result = await runImport({ loginType: 'napcat_open_auth', qqFriendOpenIds: ['A'] },
+      { staleAfterRefresh: true, refreshError });
+    assert.equal(result.continued, false);
+    assert.equal(result.messages.length, 1);
+    assert.equal(result.logs.length, 1);
+    assert.equal(result.messages[0].result.status, 'success');
+  });
+}
+
+test('reconnect during pending refresh does not repeat conversion, bootstrap or list read', async () => {
+  let releaseRefresh;
+  const refreshGate = new Promise(resolve => { releaseRefresh = resolve; });
+  const config = { loginType: 'napcat_open_auth', qqFriendOpenIds: ['A'] };
+  const pending = runImport(config, { refreshGate });
+  // Both RPC awaits in the extracted source settle before the list read starts.
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(config.qqFriendImportCompleted, true);
+  const reconnect = await runImport(config);
+  assert.deepEqual(reconnect.calls, []);
+  assert.deepEqual(reconnect.messages, []);
+  releaseRefresh();
+  const first = await pending;
+  assert.deepEqual(first.calls, [['sync', ['A']], ['bootstrap'], ['friends', true]]);
 });

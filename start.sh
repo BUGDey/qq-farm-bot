@@ -927,6 +927,10 @@ run_gateway() {
   prepare_env
   maybe_migrate_data
   mkdir -p "${APP_DIR}/data/logs"
+  # 首次安装和已有网关部署都补齐 QQ 登录配置。
+  enable_napcat || return 1
+  prepare_napcat_dirs
+  install_napcat_restart_cron || true
   # 已在运行时，3 等同在线更新：只替换前后端，会话宿主原样保留，游戏不掉线。
   if run_gateway_command live; then
     log "自动网关模式已在运行：在线更新前后端（保留游戏会话，账号不掉线）"
@@ -934,15 +938,12 @@ run_gateway() {
       err "在线更新失败，已保留原版本与在线会话；可执行 ./start.sh status 查看状态"
       return 1
     fi
-    print_summary "false"
+    wait_napcat_ready
+    print_summary "true"
     log "前后端已更新，游戏会话仍在原宿主内运行；需要升级会话宿主时用 ./start.sh gateway-upgrade-host --confirm-reconnect"
     return 0
   fi
-  # 自动配置并启用 NapCat（与「2) QQ 登录版」一致），首次启动后农场服务与扫码容器一起拉起。
-  enable_napcat || return 1
-  maybe_migrate_data
-  prepare_napcat_dirs
-  install_napcat_restart_cron || true
+  # 首次启动后农场服务与扫码容器一起拉起。
   if port_in_use "$NAPCAT_PORT"; then
     warn "端口 ${NAPCAT_PORT} 已被占用，NapCat WebUI 可能无法启动"
   fi

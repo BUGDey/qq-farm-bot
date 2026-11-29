@@ -31,6 +31,7 @@ case "$*" in
 esac
 exit 0
 `, { mode: 0o755 });
+  if (options.napcat) fs.writeFileSync(path.join(dir, '.env'), 'NAPCAT_LOGIN_ENABLED=true\n');
   if (options.marker) fs.writeFileSync(path.join(dir, 'data/.docker-gateway-mode'), '');
   const result = spawnSync('bash', ['tools/docker-gateway.sh', command, ...(options.confirm ? ['--confirm-reconnect'] : [])], {
     cwd: dir, encoding: 'utf8', env: { ...process.env, PATH: `${path.join(dir, 'bin')}${path.delimiter}${process.env.PATH}`,
@@ -47,6 +48,16 @@ test('Docker gateway first start pins host and checks candidate before starting 
   assert.ok(check >= 0 && backend > check);
   assert.ok(result.calls.some(s => s.endsWith('up -d --no-recreate --wait session-host')));
 });
+test('Enabled NapCat is built and started on initial gateway installation and online update', { skip: !bashAvailable }, t => {
+  for (const command of ['start', 'update']) {
+    const result = fixture(t, command, { napcat: true, host: command === 'update' });
+    assert.equal(result.status, 0, result.stderr);
+    assert.ok(result.calls.some(s => s.endsWith('--profile napcat build napcat')));
+    assert.ok(result.calls.some(s => s.endsWith('--profile napcat up -d --no-deps napcat')));
+    if (command === 'update') assert.ok(!result.calls.some(s => s.includes('up -d --no-recreate') || s.includes(' stop ') || s.includes(' down')));
+  }
+});
+
 test('Docker online update never recreates or retags host', { skip: !bashAvailable }, t => {
   const result = fixture(t, 'update', { marker: true, host: true });
   assert.equal(result.status, 0, result.stderr);

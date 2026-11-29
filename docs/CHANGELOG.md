@@ -52,10 +52,19 @@ flowchart TB
     CK --> CL[2026-11-26 · v2.19.1<br/>内存诊断与采样导出]
     CL --> CM[2026-11-27 · v2.19.2<br/>安卓兼容与资源更新]
     CM --> CN[2026-11-28 · v2.19.3<br/>App 登录与活动领取修复]
-    class A,B,C,D,E,F,G,H,I,J,K,L,M,N,O,P,Q,R,S,T,U,V,W,X,Y,Z,AA,AB,AC,AD,AE,AF,AG,AH,AI,AJ,AK,AL,AM,AN,AO,AP,AQ,AR,AS,AT,AU,AV,AW,AX,AY,AZ,BC,BE,BG,BH,BI,BK,BL,BM,BN,BO,BP,BQ,BR,BS,BT,BU,BV,BW,BX,BY,BZ,CA,CB,CC,CD,CE,CF,CG,CH,CI,CJ,CK,CL,CM,CN seed;
+    CN --> CO[2026-11-29 · v2.19.4<br/>QQ 登录与好友导入完善]
+    class A,B,C,D,E,F,G,H,I,J,K,L,M,N,O,P,Q,R,S,T,U,V,W,X,Y,Z,AA,AB,AC,AD,AE,AF,AG,AH,AI,AJ,AK,AL,AM,AN,AO,AP,AQ,AR,AS,AT,AU,AV,AW,AX,AY,AZ,BC,BE,BG,BH,BI,BK,BL,BM,BN,BO,BP,BQ,BR,BS,BT,BU,BV,BW,BX,BY,BZ,CA,CB,CC,CD,CE,CF,CG,CH,CI,CJ,CK,CL,CM,CN,CO seed;
 ```
 
 ## 详细记录
+
+### 2026-11-29 · v2.19.4 · QQ 登录与好友导入完善
+
+- QQ 登录新增密码、安全验证码与新设备验证；密码仅用于本次登录，不写入账号配置，验证状态与后续操作提示在面板展示。
+- 当前用户可使用已保存的 QQ 资料一键登录，登录成功后更新原账号；登录任务按通道隔离，完善初始化与状态轮询，关闭或取消后不再接收迟到结果。
+- QQ 离线恢复遵循自动重登开关与分钟间隔，已在线账号跳过，手动停止后保持停止，避免自动恢复重新拉起已停账号。
+- QQ 好友 OpenID 导入补充结果统计与农场好友引导同步，区分导入结果，便于核对好友同步状态。
+- 修复已保存的 QQ 好友 GID 被后续配置更新覆盖的问题；首次导入完成后自动刷新好友列表，及时显示导入结果。
 
 ### 2026-11-28 · v2.19.3 · App 登录与活动领取修复
 

@@ -25,6 +25,18 @@ ensure_host() {
   fi
   "${COMPOSE[@]}" up -d --no-recreate --wait session-host
 }
+ensure_napcat() {
+  # start.sh 2/3 share the same opt-in configuration; direct gateway commands
+  # also honor it without ever recreating the game session host.
+  local enabled="${NAPCAT_LOGIN_ENABLED:-}"
+  if [ -z "$enabled" ] && [ -f .env ]; then
+    enabled="$(grep -E '^NAPCAT_LOGIN_ENABLED=' .env | tail -1 | cut -d= -f2- || true)"
+    enabled="${enabled%$'\r'}"
+  fi
+  [ "$enabled" = "true" ] || return 0
+  "${COMPOSE[@]}" --profile napcat build napcat
+  "${COMPOSE[@]}" --profile napcat up -d --no-deps napcat
+}
 check_candidate() {
   "${COMPOSE[@]}" run --rm --no-deps --entrypoint node qq-farm-bot src/session/check-host.js
 }
@@ -58,6 +70,7 @@ case "${1:-start}" in
     ;;
   start)
     "${COMPOSE[@]}" build qq-farm-bot
+    ensure_napcat
     ensure_host
     mkdir -p data
     touch data/.docker-gateway-mode
@@ -76,6 +89,7 @@ case "${1:-start}" in
     fi
     "${COMPOSE[@]}" build qq-farm-bot
     check_candidate
+    ensure_napcat
     if ! "${COMPOSE[@]}" up -d --no-deps --wait qq-farm-bot; then
       diagnose_backend
       echo '新后端未通过健康检查，恢复之前镜像；会话宿主保持运行。' >&2
