@@ -40,6 +40,94 @@ function fixture(t, pool = false) {
   return { login, calls, states };
 }
 
+test('failed remote cleanup releases the local slot and clears private task state', async t => {
+  const { login, states } = fixture(t);
+  const first = await login.create('alice');
+  states.get('one.test').loggedIn = true;
+  states.get('one.test').uin = '12345';
+  await login.status(first.taskId, 'alice');
+  const base = global.fetch;
+  global.fetch = async (url, options) => {
+    if (url.endsWith('/logout')) throw new Error('cleanup unavailable');
+    return base(url, options);
+  };
+  await assert.rejects(login.cancel(first.taskId, 'alice'), /cleanup unavailable/);
+  await assert.rejects(login.status(first.taskId, 'alice'), /不存在或已过期/);
+  states.get('one.test').loggedIn = false;
+  global.fetch = base;
+  const second = await login.create('bob');
+  assert.notEqual(second.taskId, first.taskId);
+  await login.cancel(first.taskId, 'alice');
+  assert.equal((await login.status(second.taskId, 'bob')).taskId, second.taskId);
+  await login.cancel(second.taskId, 'bob');
+});
+
+test('cleanup keeps its channel reserved until it settles and duplicate cancel shares cleanup', async t => {
+  const { login, states, calls } = fixture(t);
+  const first = await login.create('alice');
+  Object.assign(states.get('one.test'), { loggedIn: true, uin: '12345' });
+  await login.status(first.taskId, 'alice');
+  const base = global.fetch;
+  let rejectLogout;
+  let entered;
+  const started = new Promise(resolve => { entered = resolve; });
+  global.fetch = async (url, options) => {
+    if (url.endsWith('/logout')) {
+      entered();
+      return new Promise((resolve, reject) => { rejectLogout = reject; });
+    }
+    return base(url, options);
+  };
+  const cancel = login.cancel(first.taskId, 'alice');
+  await started;
+  const duplicate = login.cancel(first.taskId, 'alice');
+  await assert.rejects(login.create('bob'), /所有 QQ 登录通道正在使用/);
+  rejectLogout(new Error('cleanup unavailable'));
+  await Promise.all([assert.rejects(cancel), assert.rejects(duplicate)]);
+  global.fetch = base;
+  states.get('one.test').loggedIn = false;
+  const next = await login.create('bob');
+  await login.cancel(next.taskId, 'bob');
+  assert.equal(calls.filter(call => call.path.endsWith('/GetQQLoginQrcode')).length, 2);
+});
+
+test('expired QR tasks are reclaimed on create even before the expiry timer runs', async t => {
+  const { login } = fixture(t);
+  const old = await login.create('alice');
+  const now = Date.now;
+  Date.now = () => now() + 180000;
+  try {
+    const next = await login.create('bob');
+    assert.notEqual(next.taskId, old.taskId);
+    await login.cancel(next.taskId, 'bob');
+  } finally { Date.now = now; }
+});
+
+test('old creation completion cannot clear a new generation channel reservation', async t => {
+  const { login } = fixture(t);
+  const base = global.fetch;
+  const pending = [];
+  global.fetch = async (url, options) => {
+    if (url.endsWith('/GetQQLoginQrcode')) return new Promise(resolve => pending.push(resolve));
+    return base(url, options);
+  };
+  const old = login.create('alice');
+  // Wait for the deferred QR request without advancing real task timers.
+  while (pending.length < 1) await new Promise(resolve => setImmediate(resolve));
+  login.beginMaintenance();
+  login.invalidateForMaintenance();
+  login.endMaintenance();
+  const next = login.create('bob');
+  while (pending.length < 2) await new Promise(resolve => setImmediate(resolve));
+  const rejected = assert.rejects(old, /自动维护/);
+  pending[0](json({ code: 0, data: { qrcode: 'https://qr.test/old' } }));
+  await rejected;
+  await assert.rejects(login.create('carol'), /所有 QQ 登录通道正在使用/);
+  pending[1](json({ code: 0, data: { qrcode: 'https://qr.test/new' } }));
+  const task = await next;
+  await login.cancel(task.taskId, 'bob');
+});
+
 test('QR status preserves actual initialization, failure and ready phases', async t => {
   const { login } = fixture(t);
   const task = await login.create('alice');

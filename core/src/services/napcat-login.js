@@ -39,14 +39,23 @@ function withTaskChannel(fn) {
 async function createOnChannel(owner, options) {
   requireOwner(owner);
   const list = channels();
-  const existing = [...tasks.values()].find(t => t.owner === owner && t.expiresAt > Date.now());
+  // Timers may be delayed; expired entries must not keep a channel occupied.
+  for (const task of [...tasks.values()]) {
+    if (task.expiresAt <= Date.now()) {
+      await channelContext.run(task.channel, () => release(task,
+        task.mode && task.mode !== 'qr' || task.status === 'confirmed' ? 'logout'
+          : task.status === 'scanned' ? 'restart' : '')).catch(() => {});
+    }
+  }
+  const existing = [...tasks.values()].find(t => !t.cancelled && t.owner === owner && t.expiresAt > Date.now());
   if (existing && options?.background) throw loginError('此用户已有交互登录任务', 409);
   const selected = existing?.channel || list.find(ch => (!options?.channelId || options.channelId === ch.id) && !ch.creating && ![...tasks.values()].some(t => t.channel === ch));
   if (!selected || selected.creating) throw Object.assign(loginError('所有 QQ 登录通道正在使用，请稍后再试', 409), { busy: true, retryAfterMs: 1000 });
-  selected.creating = true;
+  const reservation = {};
+  selected.creating = reservation;
   return channelContext.run(selected, async () => {
     try { return await guarded(create, { creating: true })(owner, options); }
-    finally { selected.creating = false; }
+    finally { if (selected.creating === reservation) selected.creating = false; }
   });
 }
 const MAINTENANCE_ERROR = 'NapCat 正在自动维护，请稍后重新扫码';
@@ -392,16 +401,28 @@ async function clearStaleSession() {
   }
 }
 
-const release = guarded(async function release(task, cleanup = '') {
-  if (task.generation !== generation) return;
+async function release(task, cleanup = '') {
+  // Retire stale task objects locally, but never touch a newer channel session.
+  if (task.releasePromise) return task.releasePromise;
   task.cancelled = true;
   if (task.timer) clearTimeout(task.timer);
   delete task.passwordMd5;
-  if (cleanup === 'logout') await taskContext.run(null, () => logout());
-  else if (cleanup === 'restart') await taskContext.run(null, () => resetNapcat());
-  tasks.delete(task.id);
-  if (task.channel.activeTaskId === task.id) task.channel.activeTaskId = '';
-});
+  const current = tasks.get(task.id) === task && task.generation === generation;
+  task.releasePromise = (async () => {
+    try {
+      if (!current || maintenance) return;
+      await guarded(async () => {
+        if (cleanup === 'logout') await taskContext.run(null, () => logout());
+        else if (cleanup === 'restart') await taskContext.run(null, () => resetNapcat());
+      })();
+    } finally {
+      // Keep the slot reserved until remote cleanup settles, even on failure.
+      if (tasks.get(task.id) === task) tasks.delete(task.id);
+      if (task.channel.activeTaskId === task.id) task.channel.activeTaskId = '';
+    }
+  })();
+  return task.releasePromise;
+}
 
 async function create(owner, options = {}) {
   requireOwner(owner);
