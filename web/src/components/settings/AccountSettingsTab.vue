@@ -259,14 +259,25 @@ function accountAvatar(acc: any) {
           role="status"
         >
           <p class="font-medium">
-            QQ 好友导入：{{ acc.qqFriendImportResult.status === 'pending' ? '等待游戏登录后转换' : acc.qqFriendImportResult.status === 'success' ? '已完成' : acc.qqFriendImportResult.status === 'partial' ? '部分完成' : '未完成' }}
+            QQ OpenID 导入：{{ acc.qqFriendImportResult.status === 'not_requested' ? '本次未提供待导入数据' : acc.qqFriendImportResult.status === 'pending' ? '等待游戏登录后转换' : acc.qqFriendImportResult.status === 'success' ? '已完成' : acc.qqFriendImportResult.status === 'partial' ? '部分完成' : '未完成' }}
           </p>
-          <p class="mt-1">
+          <p v-if="acc.qqFriendImportResult.status !== 'not_requested'" class="mt-1">
             获取 {{ acc.qqFriendImportResult.total }} · 转换 {{ acc.qqFriendImportResult.converted }} · 导入 {{ acc.qqFriendImportResult.imported }} · 失败 {{ acc.qqFriendImportResult.failed }}
           </p>
           <p v-if="acc.qqFriendImportResult.error" class="mt-1 break-words text-amber-700 dark:text-amber-400">
             {{ acc.qqFriendImportResult.error }}
           </p>
+          <template v-if="acc.qqFriendImportResult.bootstrap">
+            <p class="mt-2 font-medium">
+              农场 GID 引导同步：{{ acc.qqFriendImportResult.bootstrap.status === 'success' ? '已完成' : acc.qqFriendImportResult.bootstrap.status === 'partial' ? '部分完成' : '未完成' }}
+            </p>
+            <p class="mt-1">
+              发现 {{ acc.qqFriendImportResult.bootstrap.discovered }} · 新增 {{ acc.qqFriendImportResult.bootstrap.added }} · 已核验 {{ acc.qqFriendImportResult.bootstrap.verified }}
+            </p>
+            <p v-if="acc.qqFriendImportResult.bootstrap.error" class="mt-1 text-amber-700 dark:text-amber-400">
+              {{ acc.qqFriendImportResult.bootstrap.error }}
+            </p>
+          </template>
         </div>
 
         <div class="mt-4 flex items-center justify-between border-t border-gray-100 pt-4 dark:border-gray-700">

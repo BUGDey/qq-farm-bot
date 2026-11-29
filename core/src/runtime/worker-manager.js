@@ -590,6 +590,8 @@ function createWorkerManager(deps) {
                     loginType: account.loginType || 'manual',
                     napcatChannelId: String(account.napcatChannelId || ''),
                     qqFriendOpenIds: account.qqFriendOpenIds || null,
+                    qqFriendImportResult: account.qqFriendImportResult
+                        ? require('../services/qq-friend-import-result').normalizeResult(account.qqFriendImportResult) : null,
                     friendOpenIdsError: String(account.friendOpenIdsError || '')
                 }
             });

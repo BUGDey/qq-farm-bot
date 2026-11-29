@@ -5,10 +5,10 @@ const path = require('node:path');
 const vm = require('node:vm');
 const { EventEmitter } = require('node:events');
 
-function harness(t, loginType = 'napcat_open_auth') {
+function harness(t, loginType = 'napcat_open_auth', accountOverrides = {}) {
   const timers = new Map(); const events = []; const workers = {}; const processes = [];
   const account = { id: 'fake', platform: 'qq', loginType, username: 'owner', uin: '123456',
-    qqFriendOpenIds: { openIds: ['AABBCCDD'] } };
+    qqFriendOpenIds: { openIds: ['AABBCCDD'] }, ...accountOverrides };
   const module = { exports: {} };
   vm.runInNewContext(fs.readFileSync(path.join(__dirname, '../src/runtime/worker-manager.js'), 'utf8'), {
     module, process: { env: {}, platform: 'test' },
@@ -21,6 +21,7 @@ function harness(t, loginType = 'napcat_open_auth') {
       if (id.endsWith('/ipc')) return { accountSessionKey: a => a.id };
       if (id.endsWith('/feature-flag')) return { PLUGIN_SYSTEM_ENABLED: false };
       if (id.endsWith('/kick-guard')) return { shouldStopAutoRelogin: () => false };
+      if (id.endsWith('/qq-friend-import-result')) return require('../src/services/qq-friend-import-result');
       if (id.endsWith('/store')) return {};
       if (id.endsWith('/worker-api-error')) return { workerApiError: () => new Error('fake'), restoreWorkerError: () => new Error('fake') };
       if (id === './worker-api-timeouts') return { DEFAULT_API_TIMEOUT_MS: 10000, getApiTimeoutMs: () => 10000 };
@@ -73,6 +74,16 @@ test('terminal QQ host close requests delayed recovery', t => {
 test('QQ friend OpenIDs are forwarded as runtime start configuration', t => {
   const h = harness(t);
   assert.deepEqual(h.processes[0].sent.find(x => x.type === 'start').config.qqFriendOpenIds, h.account.qqFriendOpenIds);
+});
+
+test('new worker receives persisted capture and independent bootstrap after consumption', t => {
+  const saved = { status: 'failed', total: 4, failed: 1, error: 'private error', updatedAt: 1234,
+    bootstrap: { status: 'success', discovered: 33, added: 33, verified: 33, updatedAt: 1234 } };
+  const h = harness(t, 'napcat_open_auth', { qqFriendOpenIds: null, qqFriendImportResult: saved });
+  const config = h.processes[0].sent.find(x => x.type === 'start').config;
+  assert.equal(config.qqFriendOpenIds, null);
+  assert.deepEqual(config.qqFriendImportResult, require('../src/services/qq-friend-import-result').normalizeResult(saved));
+  assert.equal(JSON.stringify(config).includes('private error'), false);
 });
 
 test('transient QQ drop schedules recovery and online cancels it', t => {

@@ -20,13 +20,21 @@ export interface Account {
   platform?: string
   loginType?: string
   qqFriendImportResult?: {
-    status: 'pending' | 'success' | 'partial' | 'failed'
+    status: 'pending' | 'success' | 'partial' | 'failed' | 'not_requested'
     total: number
     converted: number
     imported: number
     failed: number
     error: string
     updatedAt: number
+    bootstrap?: {
+      status: 'success' | 'partial' | 'failed'
+      discovered: number
+      added: number
+      verified: number
+      error: string
+      updatedAt: number
+    }
   }
   running?: boolean
   online?: boolean

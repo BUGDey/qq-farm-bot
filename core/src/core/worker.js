@@ -2099,36 +2099,55 @@ async function startBot(config) {
             config.qqFriendOpenIds = null;
             const openIdError = String(config.friendOpenIdsError || '');
             config.friendOpenIdsError = '';
-            const result = { status: 'success', total: Number(supplied?.qqFriendCount) || openIds.length,
-                converted: 0, imported: 0, failed: Number(supplied?.failedCount) || 0,
-                error: Number(supplied?.failedCount) > 0 ? '部分 QQ 好友 OpenID 无效' : '', updatedAt: Date.now() };
-            try {
-                if (openIdError) throw new Error(openIdError);
-                if (!supplied) throw new Error('未取得 QQ 好友 OpenID');
-                if (openIds.length) {
-                    const imported = await require('../services/friend-api').syncFriendsFromOpenIds(openIds);
-                    if (!isCurrentLogin()) return;
-                    result.converted = imported.returned || 0;
-                    result.imported = imported.remembered === false ? 0 : result.converted;
-                    if (imported.errors?.length) {
-                        result.failed += imported.failed || Math.max(1, imported.remembered === false ? result.converted : 0);
-                        result.error = '部分好友 GID 转换或保存失败';
+            const hasCaptureAttempt = !!supplied || !!openIdError;
+            const previous = require('../services/qq-friend-import-result').normalizeResult(config.qqFriendImportResult);
+            const result = hasCaptureAttempt
+                ? { status: 'success', total: Number(supplied?.qqFriendCount) || openIds.length,
+                    converted: 0, imported: 0, failed: Number(supplied?.failedCount) || 0,
+                    error: Number(supplied?.failedCount) > 0 ? '部分 QQ 好友 OpenID 无效' : '', updatedAt: Date.now() }
+                : (previous || { status: 'not_requested', total: 0, converted: 0, imported: 0, failed: 0, error: '', updatedAt: 0 });
+            if (hasCaptureAttempt) {
+                try {
+                    if (openIdError) throw new Error(openIdError);
+                    if (openIds.length) {
+                        const imported = await require('../services/friend-api').syncFriendsFromOpenIds(openIds);
+                        if (!isCurrentLogin()) return;
+                        result.converted = imported.returned || 0;
+                        result.imported = imported.remembered === false ? 0 : result.converted;
+                        if (imported.errors?.length) {
+                            result.failed += imported.failed || Math.max(1, imported.remembered === false ? result.converted : 0);
+                            result.error = '部分好友 GID 转换或保存失败';
+                        }
+                        log('好友', '登录后已同步 QQ 好友 OpenID 对应的 ' + result.imported + ' 个 GID', {
+                            module: 'friend', event: 'QQ好友OpenID导入', result: result.error ? 'error' : 'ok', count: result.imported,
+                        });
                     }
-                    log('好友', '登录后已同步 QQ 好友 OpenID 对应的 ' + result.imported + ' 个 GID', {
-                        module: 'friend', event: 'QQ好友OpenID导入', result: result.error ? 'error' : 'ok', count: result.imported,
-                    });
+                } catch {
+                    result.error = openIdError ? '读取 QQ 好友 OpenID 失败' : 'QQ 好友 GID 转换失败或未取得 OpenID';
+                    result.failed = Math.max(1, result.failed);
+                    log('好友', result.error, { module: 'friend', event: 'QQ好友OpenID导入', result: 'error' });
                 }
-            } catch {
-                result.error = openIdError ? '读取 QQ 好友 OpenID 失败' : 'QQ 好友 GID 转换失败或未取得 OpenID';
-                result.failed = Math.max(1, result.failed);
-                log('好友', result.error, { module: 'friend', event: 'QQ好友OpenID导入', result: 'error' });
+                result.status = result.error || result.failed ? (result.imported ? 'partial' : 'failed') : 'success';
             }
             if (!isCurrentLogin()) return;
-            // Keep the existing farm-side discovery even when QQ extraction failed.
-            try { await bootstrapQqFriendGids(); }
-            catch { result.error = result.error || '农场好友 GID 补全失败'; result.failed = Math.max(1, result.failed); }
+            // Farm-side discovery must never change the QQ capture outcome.
+            try {
+                const bootstrap = await bootstrapQqFriendGids();
+                if (bootstrap && !bootstrap.skipped) {
+                    const hasErrors = !!bootstrap.errors?.length;
+                    result.bootstrap = {
+                        status: hasErrors ? (bootstrap.discoveredCount || bootstrap.verifiedCount ? 'partial' : 'failed') : 'success',
+                        discovered: bootstrap.discoveredCount || 0, added: bootstrap.addedCount || 0,
+                        verified: bootstrap.verifiedCount || 0,
+                        error: hasErrors ? '农场好友 GID 补全失败' : '', updatedAt: Date.now(),
+                    };
+                }
+            } catch {
+                result.bootstrap = { status: 'failed', discovered: 0, added: 0, verified: 0,
+                    error: '农场好友 GID 补全失败', updatedAt: Date.now() };
+            }
             if (!isCurrentLogin()) return;
-            result.status = result.error || result.failed ? (result.imported ? 'partial' : 'failed') : 'success';
+            config.qqFriendImportResult = result;
             config.qqFriendImportCompleted = true;
             sendToMaster({ type: 'qq_friend_import_result', result });
         }
