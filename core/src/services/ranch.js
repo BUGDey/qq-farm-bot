@@ -5,6 +5,7 @@ const { ranchOperationDetails, ranchOperationModule } = require('./ranch-operati
 const { ranchLevel, upgradeBlockReason } = require('./ranch-upgrade');
 const { createRanchProtocol, ANIMAL_STAGE_LABELS } = require('./ranch-protocol');
 const { ranchSession } = require('./ranch-session');
+const { isRanchAutomationEvent } = require('./ranch-automation-events');
 const config = resourceObject('RanchConfig.json');
 const { getAnimalVisual, getFacilityVisual } = require('./ranch-visuals');
 const { getItemImageById } = require('../config/gameConfig');
@@ -272,6 +273,17 @@ function createRanchService({ rpc, send, session = ranchSession, getUserState, g
     const QQ_RANCH_FRIEND_BATCH_SIZE = 35;
     const FRIEND_DETAILS_CACHE_TTL_MS = 30 * 1000;
     let friendDetailsCache;
+    let friendOptionsCache;
+    function rememberFriendOptions(friends, epoch, self, platform) {
+        friendOptionsCache = { friends: friends.map(row => ({ gid: String(row.gid),
+            avatar_url: row.avatar_url, big_farm_level: row.big_farm_level })), epoch, self, platform, at: now() };
+    }
+    function getCachedFriendOptions() {
+        const cached = friendOptionsCache;
+        if (!cached || cached.epoch !== session.getEpoch?.() || cached.self !== String(getUserState().gid)
+            || cached.platform !== getPlatform() || now() - cached.at > 30 * 60 * 1000) return [];
+        return cached.friends.map(row => ({ ...row }));
+    }
     async function readFriends({ scan, checkpoint = () => true, host } = {}) {
         const self = String(getUserState().gid);
         const epoch = session.getEpoch?.();
@@ -312,7 +324,11 @@ function createRanchService({ rpc, send, session = ranchSession, getUserState, g
                 }
             };
             collect(direct, all.game_friends || []);
-            if (direct.size || !seeds.length) return { friends: [...direct.values()], blocked_players: blockedPlayers };
+            if (direct.size || !seeds.length) {
+                const friends = [...direct.values()];
+                if (!host) rememberFriendOptions(friends, epoch, self, platform);
+                return { friends, blocked_players: blockedPlayers };
+            }
             const gids = seeds.filter(gid => !blocked.has(gid));
             if (host && !gids.includes(host)) return { friends: [], blocked_players: blockedPlayers };
             if (!host && friendDetailsCache?.key === key && now() - friendDetailsCache.at < FRIEND_DETAILS_CACHE_TTL_MS) {
@@ -334,7 +350,10 @@ function createRanchService({ rpc, send, session = ranchSession, getUserState, g
             if (current.offset < current.gids.length && !checkpoint(true)) return null;
         }
         const friends = [...current.friends.values()];
-        if (!host) friendDetailsCache = { key, friends, at: now() };
+        if (!host) {
+            friendDetailsCache = { key, friends, at: now() };
+            rememberFriendOptions(friends, epoch, self, platform);
+        }
         if (scan) scan.current = null;
         return { friends, blocked_players: current.blockedPlayers };
     }
@@ -876,7 +895,14 @@ function createRanchService({ rpc, send, session = ranchSession, getUserState, g
     return { connect, disconnect, action, getResource,
         getStatus, getOperationStats,
         flushTotalOperations() { loadTotalOperations(); saveTotalOperationsNow(); },
+        getCachedFriendOptions,
         getAutomationSchedule() { return scheduler.status(scheduledSettings(), normalizePolicy(getSettings().ranch_policy)); },
+        noteAutomationEvent(event) {
+            if (!isRanchAutomationEvent(event) || !getUserState().gid) return false;
+            if (planEpoch !== session.getEpoch?.()) { maturityPlan.reset(); continuations.clear(); scheduler.reset(); planEpoch = session.getEpoch?.(); }
+            scheduler.status(scheduledSettings(), normalizePolicy(getSettings().ranch_policy));
+            return scheduler.wake('farm');
+        },
         async tickAutomation() {
             observeDisabledDailyBenefit();
             if (planEpoch !== session.getEpoch?.()) { maturityPlan.reset(); continuations.clear(); scheduler.reset(); planEpoch = session.getEpoch?.(); }

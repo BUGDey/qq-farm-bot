@@ -1,4 +1,5 @@
 const { ranchSession } = require('../services/ranch-session');
+const { RANCH_NOTIFY_TYPES } = require('../services/ranch-automation-events');
 const sceneLogger = require('../services/logger').createModuleLogger('scene');
 const { Buffer } = require('node:buffer');
 const EventEmitter = require('node:events');
@@ -428,6 +429,7 @@ async function sendMsgAsync(serviceName, methodName, bodyBytes, timeout = 20000,
             timeoutMs: Math.max(1, Number(timeout) || 20000),
             priority: options.priority,
             expectedErrorCodes: options.expectedErrorCodes,
+            ...(options.scene === 'ranch' ? { scene: 'ranch' } : {}),
         }, options);
     }
     const diagnostic = rpcDiagnostics.start({ service: serviceName, method: methodName, priority: getRequestPriority(options.priority),
@@ -593,6 +595,13 @@ function handleNotify(msg) {
         const type = event.message_type || '';
         const eventBody = event.body;
 
+        // Known notification names invalidate a future patrol only. Their payload
+        // schemas are not available; never infer shop/host fields from RPC schemas.
+        if (RANCH_NOTIFY_TYPES.has(type)) {
+            networkEvents.emit('ranchAutomationInvalidate', { type });
+            return;
+        }
+
         // 通知只携带交易上下文，不在网关推送处理中追加支付查询。
         if (type.includes('RechargeInfoNotify')) {
             return;
@@ -654,6 +663,9 @@ function handleNotify(msg) {
                     const id = toNum(item.id);
                     const count = toNum(item.count);
                     const delta = toNum(itemChg.delta);
+                    if (type === 'gamepb.itempb.ItemNotify' && (id === 7002 || id === 1008) && delta > 0) {
+                        networkEvents.emit('ranchAutomationInvalidate', { type, id, count, delta });
+                    }
                     
                     // 仅使用 ID=1101 作为经验值标准
                     if (id === 1101) {

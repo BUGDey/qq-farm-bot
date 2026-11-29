@@ -1,9 +1,11 @@
 const { getAuthorizedAccountId, requireConnectedAccount } = require('./admin-activity-route-helpers');
+const { registerSweetPotatoExchangeJobs } = require('./sweet-potato-exchange-jobs');
 
 // 允许的牧歌初启写操作（与 services/muge-activity.js 的 OPERATIONS 保持一致）。
 const MUGE_ACTIONS = ['claimCelebration', 'claimFriends', 'claimTask', 'claimHandbook', 'saveAnswers', 'settle', 'claimShare'];
 
 function registerAdminWishShareActivityRoutes({ app, provider, getAccountIdFromRequest, canAccessAccount, sendProviderError }) {
+  registerSweetPotatoExchangeJobs({ app, provider, getAccountIdFromRequest, canAccessAccount, sendProviderError });
   app.get('/api/activity/solar-terms', async (req, res) => {
     const accountId = getAuthorizedAccountId(req, res, { getAccountIdFromRequest, canAccessAccount });
     if (!accountId) return;
@@ -56,7 +58,7 @@ function registerAdminWishShareActivityRoutes({ app, provider, getAccountIdFromR
     } catch (error) { sendProviderError(res, error); }
   });
   for (const [slug, getter, operator, actions] of [
-    ['sweet-potato', 'getSweetPotatoActivity', 'operateSweetPotato', ['claim', 'commission', 'sell', 'exchange', 'records']],
+    ['sweet-potato', 'getSweetPotatoActivity', 'operateSweetPotato', ['claim', 'share', 'commission', 'sell', 'exchange', 'records']],
     ['wish-sign', 'getWishSignActivity', 'operateWishSign', ['draw', 'claim']],
     ['share-reward', 'getShareRewardActivity', 'operateShareReward', ['daily', 'share', 'milestones']],
   ]) {

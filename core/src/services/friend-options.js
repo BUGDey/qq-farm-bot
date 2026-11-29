@@ -16,13 +16,21 @@ function normalizeFriendOptions(rows, selfGid) {
         if ((row.name === '小小农夫' || row.remark === '小小农夫') && Number(row.level) === 1) continue;
         if (friends.has(gid)) continue;
         const name = String(row.remark || row.name || row.nickname || row.nickName || '').trim() || `GID:${gid}`;
-        friends.set(gid, { gid, name });
+        const friend = { gid, name };
+        const avatarUrl = String(row.avatar_url || row.avatarUrl || '').trim();
+        const uin = String(row.uin || '').trim();
+        const ranchLevel = Number(row.big_farm_level);
+        if (avatarUrl) friend.avatarUrl = avatarUrl;
+        if (uin) friend.uin = uin;
+        // Farm GameFriend.level is unrelated to the ranch level (ranch.proto field 25).
+        if (Number.isSafeInteger(ranchLevel) && ranchLevel > 0) friend.ranchLevel = ranchLevel;
+        friends.set(gid, friend);
     }
     return [...friends.values()].sort((a, b) => a.name.localeCompare(b.name, 'zh-CN') || a.gid.localeCompare(b.gid));
 }
 
 /** One bounded snapshot and one refresh per account worker; reads never acquire a scene lease. */
-function createFriendOptionsSync({ getScope, refresh, now = Date.now,
+function createFriendOptionsSync({ getScope, refresh, getCachedFriends = () => [], now = Date.now,
     cacheTtlMs = CACHE_TTL_MS, syncTimeoutMs = SYNC_TIMEOUT_MS } = {}) {
     let closed = false;
     let pending = null;
@@ -72,7 +80,13 @@ function createFriendOptionsSync({ getScope, refresh, now = Date.now,
                 });
             }
         }
-        return { friends: state.friends.map(friend => ({ ...friend })), syncing: !!pending && pending.key === key,
+        const cached = new Map(normalizeFriendOptions(getCachedFriends(), scope?.gid).map(friend => [friend.gid, friend]));
+        const friends = state.friends.map(friend => {
+            const ranch = cached.get(friend.gid);
+            return { ...friend, ...(ranch?.avatarUrl ? { avatarUrl: ranch.avatarUrl } : {}),
+                ...(ranch?.ranchLevel ? { ranchLevel: ranch.ranchLevel } : {}) };
+        });
+        return { friends, syncing: !!pending && pending.key === key,
             error: state.error, updatedAt: state.updatedAt };
     }
 

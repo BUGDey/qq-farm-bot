@@ -396,7 +396,7 @@ onMounted(() => {
               <div v-else-if="cardPreview" class="mt-1.5 flex items-center gap-1.5 text-xs" :class="cardPreview.ok ? 'text-green-600' : 'text-red-500'">
                 <div :class="cardPreview.ok ? 'i-carbon-checkmark-filled' : 'i-carbon-warning-filled'" />
                 <span v-if="cardPreview.ok">
-                  {{ cardPreview.data?.type === 'quota' ? `额度卡 · +${cardPreview.data?.value} 个账号` : `加时卡 · ${formatCardValue(cardPreview.data)}` }}
+                  {{ cardPreview.data?.type === 'quota' ? `额度卡 · ${cardPreview.data?.durationUnit && cardPreview.data.durationUnit !== 'unit' ? formatCardValue(cardPreview.data) : `+${cardPreview.data?.value} 个账号`}` : `加时卡 · ${formatCardValue(cardPreview.data)}` }}
                 </span>
                 <span v-else>{{ cardPreview.error }}</span>
               </div>

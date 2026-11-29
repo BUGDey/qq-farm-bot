@@ -156,14 +156,15 @@ message SweetPotatoSeedClaim {}
 message SweetPotatoSeedClaimResult { repeated corepb.Item rewards = 1; }
 message SweetPotatoClaims { bool seed_claimed = 1; bool shared = 2; }
 message SweetPotatoState {
-    MapleMarketRedDots red_dots = 4;
-    int64 pending_commission_coin = 11;
-    int64 pending_commission_count = 13;
     SweetPotatoClaims claims = 1;
+    MapleMarketShareState share = 2;
     int64 coins = 3;
+    MapleMarketActionSlot actions = 4;
     int64 base_price = 5;
     int64 bonus_price = 6;
-    int64 price_rate_bp = 7;
+    int64 capacity = 7;
+    int64 pending_commission_coin = 11;
+    int64 commission_flag = 13;
 }
 
 message OperateRequest {

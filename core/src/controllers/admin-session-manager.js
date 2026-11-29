@@ -109,6 +109,10 @@ function createAdminSessionManager({ logger, getIo }) {
       return sendUnauthorized(res);
     req.adminToken = token;
     req.currentUser = adminSessions.get(token);
+    // 临时额度在会话存续期间也会到期，每次请求按基础额度和有效增额重算。
+    if (req.currentUser) {
+      req.currentUser.accountLimit = userStore.checkAccountQuota(req.currentUser).limit;
+    }
     const rejection = getSessionRejection(req.currentUser);
     if (rejection) {
       logSessionRejected(rejection.reason, req.currentUser?.username);
@@ -141,7 +145,9 @@ function createAdminSessionManager({ logger, getIo }) {
   }
 
   function getSession(token) {
-    return adminSessions.get(token) || null;
+    const session = adminSessions.get(token) || null;
+    if (session) session.accountLimit = userStore.checkAccountQuota(session).limit;
+    return session;
   }
 
   return {

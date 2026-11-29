@@ -16,6 +16,7 @@ import {
   selectedAccountIds,
 } from '@/stores/friend-import'
 import { useToastStore } from '@/stores/toast'
+import { getPoolLinkStatus } from '@/utils/friend-pool-status'
 
 /**
  * 设置 → 好友申请
@@ -49,6 +50,7 @@ interface PoolEntry {
   firstSeenAt: number
   updatedAt: number
   status: 'new' | 'pending' | 'friend' | 'dead'
+  linkExpired?: boolean
   visitClosed?: boolean
   visitClosedAt?: number
 }
@@ -115,17 +117,12 @@ const currentAccountName = computed(() => {
 const summary = computed(() => {
   const total = entries.value.length
   const withKey = entries.value.filter(entry => Boolean(entry.shareKey)).length
-  const visitClosed = entries.value.filter(entry => entry.visitClosed === true && !isExpired(entry)).length
-  const expired = entries.value.filter(entry => isExpired(entry)).length
+  const visitClosed = entries.value.filter(entry => getPoolLinkStatus(entry) === 'visit-closed').length
+  const expired = entries.value.filter(entry => getPoolLinkStatus(entry) === 'expired').length
   const valid = total - expired - visitClosed
   const withLevel = entries.value.filter(entry => Number(entry.level) > 0).length
   return { total, withKey, valid, expired, visitClosed, withLevel }
 })
-
-/** 已失效 = 没有 share_key 或已被判定不可加（拜访关闭单独一列，不算失效） */
-function isExpired(entry: PoolEntry) {
-  return !entry.shareKey || entry.status === 'dead'
-}
 
 /**
  * 条目的犬种：识别出品种 → 该品种；确认没有狗 → 无狗；
@@ -139,7 +136,7 @@ function breedOf(entry: PoolEntry) {
 
 /** 按「当前筛选条件」挑出待添加的条目（只发还没申请过、带 share_key 的） */
 const applyTargets = computed(() => entries.value.filter((entry) => {
-  if (entry.status !== 'new' || !entry.shareKey)
+  if (entry.status !== 'new' || getPoolLinkStatus(entry) === 'expired')
     return false
   const level = Number(entry.level) || 0
   // 没读到等级的条目只在勾选「等级查不到也加」时才参与，否则筛选结果对不上

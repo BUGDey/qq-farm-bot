@@ -152,6 +152,7 @@ function normalizeDuration(input = {}) {
     day: DAY_MS,
     week: 7 * DAY_MS,
     month: 30 * DAY_MS,
+    quarter: 90 * DAY_MS,
     year: 365 * DAY_MS,
   };
   const durationMs = Number(raw.durationMs);
@@ -311,6 +312,27 @@ function normalizeSubscription(raw, fallbackUsername = '') {
   };
 }
 
+// accountLimit 持久化为永久基础额度，临时增额独立保存，过期不改写基础额度。
+function normalizeQuotaGrants(grants) {
+  return (Array.isArray(grants) ? grants : []).filter(grant =>
+    grant && Number.isSafeInteger(Number(grant.value)) && Number(grant.value) > 0
+    && Number.isFinite(Number(grant.expiresAt)) && Number(grant.expiresAt) > 0)
+    .map(grant => ({
+      code: String(grant.code || ''),
+      value: Number(grant.value),
+      expiresAt: Number(grant.expiresAt),
+      activatedAt: Number(grant.activatedAt) || null,
+    }));
+}
+
+function getEffectiveAccountLimit(user, timestamp = now()) {
+  if (isElevatedRole(user.role)) return UNLIMITED;
+  const base = toInt(user.baseAccountLimit ?? user.accountLimit, DEFAULT_ACCOUNT_LIMIT);
+  if (base === UNLIMITED) return UNLIMITED;
+  return base + normalizeQuotaGrants(user.quotaGrants)
+    .reduce((sum, grant) => sum + (grant.expiresAt > timestamp ? grant.value : 0), 0);
+}
+
 function normalizeUser(raw) {
   const input = raw && typeof raw === 'object' ? raw : {};
   // admin 角色已移除：存量数据自动迁移为超级管理员
@@ -331,6 +353,7 @@ function normalizeUser(raw) {
     email: String(input.email || ''),
     phone: String(input.phone || ''),
     accountLimit,
+    quotaGrants: normalizeQuotaGrants(input.quotaGrants),
     subscription: normalizeSubscription(input.subscription || input.card, input.username),
     remark: String(input.remark || ''),
     vip: input.vip === true,
@@ -358,7 +381,9 @@ function toPublicUser(user, extra = {}) {
     phone: user.phone || '',
     remark: user.remark || '',
     vip: user.vip === true || isElevatedRole(user.role),
-    accountLimit: user.accountLimit,
+    accountLimit: getEffectiveAccountLimit(user),
+    baseAccountLimit: toInt(user.accountLimit, DEFAULT_ACCOUNT_LIMIT),
+    quotaGrants: normalizeQuotaGrants(user.quotaGrants),
     subscription,
     /** @deprecated 兼容旧字段，等价于 subscription */
     card: subscription,
@@ -442,10 +467,13 @@ function normalizeCard(raw) {
   if (type === CARD_TYPES.QUOTA) {
     card.value = toPositiveInt(input.value ?? input.days, 1);
     card.days = card.value;
-    card.durationValue = card.value;
-    card.durationUnit = 'unit';
-    card.durationMs = null;
-    card.isPermanent = false;
+    // 旧额度卡的 unit / 无单位始终永久，不能套用时间卡默认一天。
+    const quotaUnits = { week: 7 * DAY_MS, month: 30 * DAY_MS, quarter: 90 * DAY_MS };
+    const temporary = Object.hasOwn(quotaUnits, input.durationUnit) && input.isPermanent !== true;
+    card.durationValue = temporary ? 1 : -1;
+    card.durationUnit = temporary ? input.durationUnit : 'permanent';
+    card.durationMs = temporary ? quotaUnits[input.durationUnit] : null;
+    card.isPermanent = !temporary;
   } else {
     const duration = normalizeDuration(input);
     card.durationValue = duration.durationValue;
@@ -456,7 +484,7 @@ function normalizeCard(raw) {
     card.value = duration.isPermanent ? -1 : duration.durationValue;
   }
   card.durationText = type === CARD_TYPES.QUOTA
-    ? `+${card.value} 额度`
+    ? `+${card.value} 额度（${card.isPermanent ? '永久' : formatDuration(card)}）`
     : formatDuration(card);
   return card;
 }
@@ -464,7 +492,7 @@ function normalizeCard(raw) {
 /** 卡密面值展示：时间卡显示时长，额度卡显示配额 */
 function describeCardValue(card) {
   if (!card) return '';
-  if (card.type === CARD_TYPES.QUOTA) return `+${card.value} 个账号额度`;
+  if (card.type === CARD_TYPES.QUOTA) return `+${card.value} 个账号额度（${card.isPermanent ? '永久' : formatDuration(card)}）`;
   if (card.isPermanent) return '永久';
   return formatDuration(card);
 }
@@ -760,16 +788,24 @@ function redeemCard(username, code, { operator = '', allowQuota = true, allowTim
   const before = {
     expiresAt: user.subscription ? user.subscription.expiresAt : null,
     isPermanent: user.subscription ? user.subscription.isPermanent === true : false,
-    accountLimit: user.accountLimit,
+    accountLimit: getEffectiveAccountLimit(user, timestamp),
+    baseAccountLimit: toInt(user.accountLimit, DEFAULT_ACCOUNT_LIMIT),
+    quotaGrants: normalizeQuotaGrants(user.quotaGrants),
   };
 
   let summary = '';
   if (type === CARD_TYPES.QUOTA) {
-    const value = toPositiveInt(card.value, 1);
-    if (user.accountLimit !== UNLIMITED) {
-      user.accountLimit = toInt(user.accountLimit, DEFAULT_ACCOUNT_LIMIT) + value;
+    const quota = normalizeCard(card);
+    const value = quota.value;
+    if (user.accountLimit !== UNLIMITED && !isElevatedRole(user.role)) {
+      if (quota.isPermanent) {
+        user.accountLimit = toInt(user.accountLimit, DEFAULT_ACCOUNT_LIMIT) + value;
+      } else {
+        user.quotaGrants = normalizeQuotaGrants(user.quotaGrants);
+        user.quotaGrants.push({ code: card.code, value, activatedAt: timestamp, expiresAt: timestamp + quota.durationMs });
+      }
     }
-    summary = `额度 +${value}`;
+    summary = `额度 +${value}（${quota.isPermanent ? '永久' : formatDuration(quota)}）`;
   } else {
     const duration = normalizeDuration(card);
     const next = computeNextExpiry(user.subscription, duration, timestamp);
@@ -805,7 +841,9 @@ function redeemCard(username, code, { operator = '', allowQuota = true, allowTim
   const after = {
     expiresAt: user.subscription ? user.subscription.expiresAt : null,
     isPermanent: user.subscription ? user.subscription.isPermanent === true : false,
-    accountLimit: user.accountLimit,
+    accountLimit: getEffectiveAccountLimit(user, timestamp),
+    baseAccountLimit: toInt(user.accountLimit, DEFAULT_ACCOUNT_LIMIT),
+    quotaGrants: normalizeQuotaGrants(user.quotaGrants),
   };
 
   appendRedemption({
@@ -825,7 +863,7 @@ function redeemCard(username, code, { operator = '', allowQuota = true, allowTim
     cardType: type,
     summary,
     subscription: user.subscription,
-    accountLimit: user.accountLimit,
+    accountLimit: getEffectiveAccountLimit(user, timestamp),
     user: toPublicUser(user),
   };
 }
@@ -1054,6 +1092,8 @@ function validateUser(username, password, ip = 'unknown') {
     username: publicUser.username,
     role: publicUser.role,
     accountLimit: publicUser.accountLimit,
+    baseAccountLimit: publicUser.baseAccountLimit,
+    quotaGrants: publicUser.quotaGrants,
     subscription: publicUser.subscription,
     card: publicUser.subscription,
     vip: publicUser.vip === true,
@@ -1379,7 +1419,7 @@ function peekCard(code) {
 function createCard({ description, type = CARD_TYPES.TIME, days, durationValue, durationUnit, isPermanent, value, count = 1, createdBy = '', vip = false }) {
   const cardType = type === CARD_TYPES.QUOTA ? CARD_TYPES.QUOTA : CARD_TYPES.TIME;
   const requested = Number(cardType === CARD_TYPES.QUOTA ? value ?? days : durationValue ?? days);
-  const permanentRequested = isPermanent === true || requested === -1;
+  const permanentRequested = isPermanent === true || requested === -1 || durationUnit === 'permanent';
 
   if (cardType === CARD_TYPES.TIME && !permanentRequested
     && (!Number.isFinite(requested) || requested <= 0)) {
@@ -1387,6 +1427,15 @@ function createCard({ description, type = CARD_TYPES.TIME, days, durationValue, 
   }
   if (cardType === CARD_TYPES.QUOTA && (!Number.isFinite(requested) || requested <= 0)) {
     return { ok: false, error: '额度卡数量必须大于 0' };
+  }
+
+  if (cardType === CARD_TYPES.TIME && durationUnit !== undefined
+    && !['day', 'week', 'month', 'quarter', 'year', 'permanent'].includes(durationUnit)) {
+    return { ok: false, error: '加时卡单位仅支持天、周、月、季、年或永久' };
+  }
+  if (cardType === CARD_TYPES.QUOTA && durationUnit !== undefined
+    && !['unit', 'week', 'month', 'quarter', 'permanent'].includes(durationUnit)) {
+    return { ok: false, error: '额度卡有效期仅支持周、月、季或永久' };
   }
 
   const total = Math.min(Math.max(toInt(count, 1), 1), 200);
@@ -1666,8 +1715,7 @@ function checkAccountQuota(user, currentCount = 0) {
   if (isElevatedRole(user.role)) {
     return { ok: true, limit: UNLIMITED, current: currentCount, remaining: UNLIMITED };
   }
-  const limitRaw = Number(user.accountLimit);
-  const limit = Number.isFinite(limitRaw) ? limitRaw : DEFAULT_ACCOUNT_LIMIT;
+  const limit = getEffectiveAccountLimit(user);
   if (limit === UNLIMITED) {
     return { ok: true, limit: UNLIMITED, current: currentCount, remaining: UNLIMITED };
   }
@@ -1682,6 +1730,30 @@ function checkAccountQuota(user, currentCount = 0) {
     };
   }
   return { ok: true, limit, current: count, remaining: limit - count };
+}
+
+/** 是否存在到期临时额度（保留历史用于启动超限提示，不改变永久基础额度）。 */
+function hasExpiredQuotaGrant(user) {
+  return normalizeQuotaGrants(user?.quotaGrants).some(grant => grant.expiresAt <= now());
+}
+
+/** 运行额度与当前有效额度相同；历史已保存账号不删除，超额时仅拒绝新的启动。 */
+function checkAccountConcurrencyQuota(user, currentRunning = 0) {
+  if (!user) return { ok: false, error: '未登录' };
+  const limit = getEffectiveAccountLimit(user);
+  const current = Math.max(0, toInt(currentRunning, 0));
+  const hasExpiredQuota = hasExpiredQuotaGrant(user);
+  if (limit === UNLIMITED) return { ok: true, limit, current, remaining: UNLIMITED, hasExpiredQuota };
+  const remaining = Math.max(0, limit - current);
+  if (current >= limit) {
+    return {
+      ok: false, limit, current, remaining, hasExpiredQuota,
+      error: hasExpiredQuota
+        ? `额度已到期，最多只能同时运行 ${limit} 个账号`
+        : `已达同时运行账号额度上限（${limit} 个）`,
+    };
+  }
+  return { ok: true, limit, current, remaining, hasExpiredQuota };
 }
 
 // ==================== 初始化 ====================
@@ -1815,6 +1887,8 @@ module.exports = {
 
   // 额度
   checkAccountQuota,
+  checkAccountConcurrencyQuota,
+  hasExpiredQuotaGrant,
 
   // 日志
   addLoginLog,

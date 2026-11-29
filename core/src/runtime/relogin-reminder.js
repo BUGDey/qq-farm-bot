@@ -38,7 +38,7 @@ function createReloginReminderService(deps) {
     }
   }
 
-  function applyReloginCode({ accountId = '', accountName = '', authCode = '', uin = '' }) {
+  async function applyReloginCode({ accountId = '', accountName = '', authCode = '', uin = '' }) {
     const code = String(authCode || '').trim();
     if (!code) return;
 
@@ -58,7 +58,7 @@ function createReloginReminderService(deps) {
         avatar: avatar || found.avatar || '',
       };
       addOrUpdateAccount(nextAccount);
-      if (restartWorker) restartWorker(nextAccount);
+      if (restartWorker) await restartWorker(nextAccount);
       addAccountLog('update', `重登录成功，已更新账号: ${  found.name}`, found.id, found.name, { reason: 'relogin' });
       log('系统', `重登录成功，账号已更新并重启: ${  found.name}`);
       return;
@@ -75,7 +75,7 @@ function createReloginReminderService(deps) {
     const list = Array.isArray(created && created.accounts) ? created.accounts : [];
     const newAccount = list.at(-1);
     if (newAccount) {
-      if (startWorker) startWorker(newAccount);
+      if (startWorker) await startWorker(newAccount);
       addAccountLog('add', `重登录成功，已新增账号: ${  newAccount.name}`, newAccount.id, newAccount.name, { reason: 'relogin' });
       log('系统', `重登录成功，已新增账号并启动: ${  newAccount.name}`, {
         accountId: String(newAccount.id),
@@ -130,7 +130,11 @@ function createReloginReminderService(deps) {
               stop();
               return;
             }
-            applyReloginCode({ accountId, accountName, authCode, uin });
+            try {
+              await applyReloginCode({ accountId, accountName, authCode, uin });
+            } catch (error) {
+              log('错误', `重登录启动失败: ${error.message}`, { accountId: String(accountId || '') });
+            }
             stop();
             return;
           }
@@ -144,14 +148,15 @@ function createReloginReminderService(deps) {
     })();
   }
 
-  async function appendReloginContent(content, reloginUrlMode, accountId, accountName) {
+  async function appendReloginContent(content, reloginUrlMode) {
     const mode = String(reloginUrlMode || 'none').trim().toLowerCase();
-    if (mode !== 'qq_link' && mode !== 'qr_link') return content;
-    if (!miniProgramLoginSession || typeof miniProgramLoginSession.requestLoginCode !== 'function') return content;
+    if (mode !== 'qq_link' && mode !== 'qr_link') return { content, loginCode: '' };
+    if (!miniProgramLoginSession || typeof miniProgramLoginSession.requestLoginCode !== 'function') return { content, loginCode: '' };
 
+    let loginCode = '';
     try {
       const qr = await miniProgramLoginSession.requestLoginCode();
-      const loginCode = String(qr && qr.code || '').trim();
+      loginCode = String(qr && qr.code || '').trim();
       const qqUrl = String(qr && (qr.url || qr.loginUrl) || '').trim();
       const qrCodeUrl = String(qr && (qr.qrcode || qr.image) || '').trim();
       if (qqUrl) {
@@ -161,11 +166,10 @@ function createReloginReminderService(deps) {
           content += `\n\n重登录二维码链接: ${  qrCodeUrl || qqUrl}`;
         }
       }
-      if (loginCode) startReloginWatcher({ loginCode, accountId, accountName });
     } catch (err) {
       log('错误', `获取重登录链接失败: ${  err.message}`);
     }
-    return content;
+    return { content, loginCode };
   }
 
   async function startAutoRelogin(params = {}) {
@@ -195,7 +199,7 @@ function createReloginReminderService(deps) {
     }
   }
 
-  async function sendSmtpReminder(cfg, accountId, accountName, reason, offlineMs) {
+  async function sendSmtpReminder(cfg, accountId, accountName, reason, offlineMs, canSend) {
     // 用户选择「使用后台邮件服务」时，账号密码全部取自管理员配置，用户只填收件人
     const useGlobalMailer = cfg.useGlobalMailer === true;
     let globalMailer = null;
@@ -204,7 +208,7 @@ function createReloginReminderService(deps) {
       const config = typeof store.getGlobalMailer === 'function' ? store.getGlobalMailer() : null;
       if (!config || config.ready !== true) {
         log('错误', '下线提醒使用了后台邮件服务，但管理员尚未配置好全局 SMTP');
-        return;
+        return false;
       }
       globalMailer = config;
     }
@@ -225,7 +229,7 @@ function createReloginReminderService(deps) {
         }, user=${  smtpUser ? '已设置' : '未设置' 
         }, pass=${  smtpPass ? '已设置' : '未设置' 
         }, recipient=${  recipientEmail ? '已设置' : '未设置'}`);
-      return;
+      return false;
     }
 
     const minutes = Math.floor((Number(offlineMs) || 0) / 60000);
@@ -233,7 +237,11 @@ function createReloginReminderService(deps) {
     let content = accountName ? `${accountName  }\n${  emailContent}` : emailContent;
     if (reason) content += `\n原因: ${  reason}`;
     if (minutes > 0) content += `\n离线时长: ${  minutes  } 分钟`;
-    content = await appendReloginContent(content, cfg.reloginUrlMode, accountId, accountName);
+    const prepared = await appendReloginContent(content, cfg.reloginUrlMode);
+    // Confirm again after asynchronous link preparation, immediately before transport.
+    if (!(await canSend())) return false;
+    content = prepared.content;
+    if (prepared.loginCode) startReloginWatcher({ loginCode: prepared.loginCode, accountId, accountName });
 
     const ret = await sendSmtpEmail({
       smtpHost,
@@ -247,9 +255,10 @@ function createReloginReminderService(deps) {
     });
     if (ret && ret.ok) log('系统', `下线提醒邮件发送成功: ${  accountName || accountId}`);
     else log('错误', `下线提醒邮件发送失败: ${  ret && ret.msg ? ret.msg : 'unknown'}`);
+    return !!(ret && ret.ok);
   }
 
-  async function sendPushooReminder(cfg, accountId, accountName, reason, offlineMs) {
+  async function sendPushooReminder(cfg, accountId, accountName, reason, offlineMs, canSend) {
     const channel = String(cfg.channel || '').trim().toLowerCase();
     const endpoint = String(cfg.endpoint || '').trim();
     const token = String(cfg.token || '').trim();
@@ -259,25 +268,30 @@ function createReloginReminderService(deps) {
 
     if (!channel || !title || !content) {
       log('错误', `下线提醒配置不完整: channel=${  channel  }, title=${  title  }, content=${  content}`);
-      return;
+      return false;
     }
     if (channel !== 'webhook' && !token) {
       log('错误', '下线提醒配置不完整: token=未设置');
-      return;
+      return false;
     }
     if (channel === 'webhook' && !endpoint) {
       log('错误', 'Webhook 渠道未设置接口地址');
-      return;
+      return false;
     }
 
     const minutes = Math.floor((Number(offlineMs) || 0) / 60000);
     if (reason) content += `\n原因: ${  reason}`;
     if (minutes > 0) content += `\n离线时长: ${  minutes  } 分钟`;
-    content = await appendReloginContent(content, cfg.reloginUrlMode, accountId, accountName);
+    const prepared = await appendReloginContent(content, cfg.reloginUrlMode);
+    // Confirm again after asynchronous link preparation, immediately before transport.
+    if (!(await canSend())) return false;
+    content = prepared.content;
+    if (prepared.loginCode) startReloginWatcher({ loginCode: prepared.loginCode, accountId, accountName });
 
     const ret = await sendPushooMessage({ channel, endpoint, token, title, content });
     if (ret && ret.ok) log('系统', `下线提醒发送成功: ${  accountName || accountId}`);
     else log('错误', `下线提醒发送失败: ${  ret && ret.msg ? ret.msg : 'unknown'}`);
+    return !!(ret && ret.ok);
   }
 
   async function triggerOfflineReminder(params = {}) {
@@ -287,6 +301,7 @@ function createReloginReminderService(deps) {
       const reason = String(params.reason || 'unknown');
       const offlineMs = Number(params.offlineMs) || 0;
       const username = resolveUsername(accountId, params.username);
+      const canSend = typeof params.canSend === 'function' ? params.canSend : () => true;
 
       log('系统',
         `触发下线提醒: 账号=${  accountName || accountId  }, 原因=${  reason}`,
@@ -295,7 +310,7 @@ function createReloginReminderService(deps) {
       const cfg = store.getOfflineReminder ? store.getOfflineReminder(username) : null;
       if (!cfg) {
         log('错误', `未找到下线提醒配置: 用户=${  username || '(空)'}`);
-        return;
+        return false;
       }
 
       const channel = String(cfg.channel || 'smtp').trim().toLowerCase();
@@ -305,12 +320,12 @@ function createReloginReminderService(deps) {
       });
 
       if (channel === 'smtp') {
-        await sendSmtpReminder(cfg, accountId, accountName, reason, offlineMs);
-      } else {
-        await sendPushooReminder(cfg, accountId, accountName, reason, offlineMs);
+        return await sendSmtpReminder(cfg, accountId, accountName, reason, offlineMs, canSend);
       }
+      return await sendPushooReminder(cfg, accountId, accountName, reason, offlineMs, canSend);
     } catch (err) {
       log('错误', `下线提醒发送异常: ${  err.message}`);
+      return false;
     }
   }
 

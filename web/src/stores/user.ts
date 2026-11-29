@@ -30,6 +30,8 @@ export interface User {
   remark: string
   vip?: boolean
   accountLimit: number
+  baseAccountLimit?: number
+  quotaGrants?: Array<{ code: string, value: number, expiresAt: number, activatedAt: number }>
   subscription: Subscription | null
   /** 兼容旧字段，等价于 subscription */
   card: Subscription | null
@@ -134,8 +136,11 @@ function formatDurationMs(ms: number): string {
 export function formatCardValue(card: Partial<Card> | null | undefined): string {
   if (!card)
     return '-'
-  if (card.type === 'quota')
-    return `+${card.value ?? 0} 额度`
+  if (card.type === 'quota') {
+    const units: Record<string, string> = { week: '1 周', month: '1 个月', quarter: '1 季', permanent: '永久' }
+    const unit = units[card.durationUnit ?? '']
+    return `+${card.value ?? 0} 额度${unit ? ` · ${unit}` : ''}`
+  }
   if (card.isPermanent)
     return '永久'
   // 周/月/年卡按生成时的单位直观展示（durationMs 是折算后的毫秒数）
@@ -144,6 +149,8 @@ export function formatCardValue(card: Partial<Card> | null | undefined): string 
     return `${unitValue} 周`
   if (unitValue > 0 && card.durationUnit === 'month')
     return `${unitValue} 个月`
+  if (unitValue > 0 && card.durationUnit === 'quarter')
+    return `${unitValue} 季`
   if (unitValue > 0 && card.durationUnit === 'year')
     return `${unitValue} 年`
   if (Number(card.durationMs) > 0)

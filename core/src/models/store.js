@@ -2068,6 +2068,8 @@ function addOrUpdateAccount(account) {
             code: account.code || '',
             platform: account.platform || 'qq',
             loginType: account.loginType || 'manual',
+            napcatChannelId: String(account.napcatChannelId || ''),
+            qqFriendOpenIds: account.qqFriendOpenIds || null,
             wxid: account.wxid ? String(account.wxid) : '',
             loginBuffer: account.loginBuffer ? String(account.loginBuffer) : '',
             refreshtoken: account.refreshtoken ? String(account.refreshtoken) : '',

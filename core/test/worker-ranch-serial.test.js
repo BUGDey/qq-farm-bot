@@ -32,6 +32,9 @@ function harness(overrides = {}) {
         loginReady: true,
         friendSyncPaused: false,
         ranchAutomationRunning: false,
+        ranchAutomationStarted: true,
+        detachRanchAutomationEvents: null,
+        networkEvents: {},
         ranchAutomationEpoch: 0,
         nextRanchHealthCheckAt: 0,
         ranchRetryDelayMs: 0,
@@ -52,12 +55,13 @@ function harness(overrides = {}) {
         nextStealRunAt: Infinity,
         businessBackoffMs: 0,
         Date,
-        workerScheduler: { clear() {}, setIntervalTask() {} },
+        workerScheduler: { clear() {}, setIntervalTask() {}, setTimeoutTask() {} },
         syncStatus() {},
         acquireTaskPermit: async () => ++permits,
         releaseTaskPermit: token => released.push(token),
         withAutomationLock: (name, run, options) => withAutomationLock(name, run, { ...options, accountId }),
         shouldSkipBusinessForGateway: () => false,
+        hasManualIntent: () => false,
         // hosted-session 接线：VM 里跑 startBot/stopBot 切片时这些是外部依赖，回填桩
         hostedSessionAttached: false,
         configureHostedSession: () => {},
@@ -70,9 +74,12 @@ function harness(overrides = {}) {
         isTransientNetworkError: () => false,
         log: (...args) => logs.push(args),
         require: name => {
+            if (name === '../services/ranch-session') return { ranchSession: { snapshot: () => ({ blockedScenes: [] }) } };
+            if (name === '../services/ranch-automation-events') return { attachRanchAutomationEvents: () => () => {} };
             assert.equal(name, '../services/ranch');
-            return { getRanchService: () => ({ tickAutomation: () => state.ranchTask() }) };
+            return { getRanchService: () => ({ getAutomationSchedule: () => ({ farm: { enabled: state.ranchDue, running: false, nextAt: 0 } }), tickAutomation: () => state.ranchTask() }) };
         },
+        ranchDue: false,
         ranchTask: async () => {},
         ...overrides,
     };
@@ -92,15 +99,17 @@ test('ranch tick waits for farm/help/steal to finish under the same account lock
     const h = harness({
         nextHelpRunAt: 0,
         nextStealRunAt: 0,
-        runFarmTick: async () => { events.push('farm'); entered.resolve(); await finish.promise; },
+        runFarmTick: async () => { events.push('farm'); entered.resolve(); await finish.promise; h.state.nextFarmRunAt = Infinity; },
         runHelpTick: async () => { events.push('help'); },
         runStealTick: async () => { events.push('steal'); },
         ranchTask: async () => { events.push('ranch'); },
     });
     const farm = h.state.runUnifiedTick();
     await entered.promise;
+    h.state.ranchDue = true;
     const ranch = h.state.tickRanchAutomation();
     await flush();
+    h.state.ranchDue = true;
     await h.state.tickRanchAutomation();
     assert.deepEqual(events, ['farm']);
     assert.equal(h.permits(), 2, 'overlapping ranch pulses must not queue more permits');
@@ -119,8 +128,9 @@ test('farm tick waits until ranch service and its scene work complete', async ()
     const events = [];
     const h = harness({
         ranchTask: async () => { events.push('ranch:scene'); entered.resolve(); await finish.promise; events.push('ranch:done'); },
-        runFarmTick: async () => { events.push('farm:scene'); },
+        runFarmTick: async () => { events.push('farm:scene'); h.state.nextFarmRunAt = Infinity; },
     });
+    h.state.ranchDue = true;
     const ranch = h.state.tickRanchAutomation();
     await entered.promise;
     const farm = h.state.runUnifiedTick();
@@ -142,6 +152,7 @@ for (const changedState of [{ loginReady: false }, { friendSyncPaused: true }]) 
         });
         const farm = h.state.runUnifiedTick();
         await entered.promise;
+        h.state.ranchDue = true;
         const ranch = h.state.tickRanchAutomation();
         await flush();
         Object.assign(h.state, changedState);
@@ -158,6 +169,7 @@ test('service failure releases ranch permit, account lock and running guard', as
     let now = 1000;
     let runs = 0;
     const h = harness({ Date: { now: () => now }, ranchTask: async () => { runs += 1; throw new Error('ranch service failure'); } });
+    h.state.ranchDue = true;
     await h.state.tickRanchAutomation();
     assert.equal(h.logs.length, 1);
     assert.equal(h.state.ranchAutomationRunning, false);
@@ -166,9 +178,11 @@ test('service failure releases ranch permit, account lock and running guard', as
     let farmRuns = 0;
     h.state.runFarmTick = async () => { farmRuns += 1; };
     await h.state.runUnifiedTick();
+    h.state.ranchDue = true;
     await h.state.tickRanchAutomation();
     assert.equal(runs, 1, 'failed ranch work must wait for its retry deadline');
     now = h.state.nextRanchHealthCheckAt;
+    h.state.ranchDue = true;
     await h.state.tickRanchAutomation();
     assert.equal(farmRuns, 1);
     assert.equal(runs, 2);
@@ -177,12 +191,14 @@ test('service failure releases ranch permit, account lock and running guard', as
 
 test('permit rejection and lock rejection both clear overlap guard', async () => {
     const h = harness({ acquireTaskPermit: async () => { throw new Error('permit failure'); } });
+    h.state.ranchDue = true;
     await h.state.tickRanchAutomation();
     assert.equal(h.state.ranchAutomationRunning, false);
     assert.deepEqual(h.released, []);
     h.state.acquireTaskPermit = async () => 'granted';
     h.state.nextRanchHealthCheckAt = 0;
     h.state.withAutomationLock = async () => { throw new Error('lock failure'); };
+    h.state.ranchDue = true;
     await h.state.tickRanchAutomation();
     assert.equal(h.state.ranchAutomationRunning, false);
     assert.deepEqual(h.released, ['granted']);
@@ -198,6 +214,7 @@ test('stop invalidates a ranch tick waiting for the account lock', async () => {
     });
     const farm = h.state.runUnifiedTick();
     await entered.promise;
+    h.state.ranchDue = true;
     const ranch = h.state.tickRanchAutomation();
     await flush();
     h.state.stopRanchAutomationTimer();
@@ -217,6 +234,7 @@ test('old tick finalizer cannot clear a new generation running guard', async () 
         acquireTaskPermit: () => (++requests === 1 ? oldPermit.promise : newPermit.promise),
         ranchTask: async () => { ranchRuns += 1; },
     });
+    h.state.ranchDue = true;
     const oldTick = h.state.tickRanchAutomation();
     h.state.startRanchAutomationTimer();
     const newTick = h.state.tickRanchAutomation();
@@ -224,6 +242,7 @@ test('old tick finalizer cannot clear a new generation running guard', async () 
     await oldTick;
     assert.equal(ranchRuns, 0, 'invalidated tick must skip service even after permit arrives');
     assert.equal(h.state.ranchAutomationRunning, true);
+    h.state.ranchDue = true;
     await h.state.tickRanchAutomation();
     assert.equal(requests, 2, 'old finalizer must not allow another tick to accumulate');
     newPermit.resolve('new');
@@ -233,12 +252,12 @@ test('old tick finalizer cannot clear a new generation running guard', async () 
     assert.deepEqual(h.released, ['old', 'new']);
 });
 
-test('ranch scheduler callback does not take the farm scene before the account lock', () => {
-    let options;
-    const h = harness({ workerScheduler: { clear() {}, setIntervalTask: (_key, _delay, _run, config) => { options = config; } } });
+test('ranch start uses the unified scene-neutral timeout, without an interval', () => {
+    let options, intervals = 0;
+    const h = harness({ workerScheduler: { clear() {}, setIntervalTask() { intervals++; }, setTimeoutTask: (_key, _delay, _run, config) => { options = config; } } });
     h.state.startRanchAutomationTimer();
     assert.equal(options.scene, null);
-    assert.equal(options.preventOverlap, true);
+    assert.equal(intervals, 0);
 });
 
 test('unhealthy ranch gateway backs off before requesting permits and recovers independently', async () => {
@@ -251,12 +270,14 @@ test('unhealthy ranch gateway backs off before requesting permits and recovers i
         getGatewayHealth: () => { checks += 1; return { healthy, reason: healthy ? '' : 'offline', pending: 3 }; },
         ranchTask: async () => { runs += 1; },
     });
+    h.state.ranchDue = true;
     await h.state.tickRanchAutomation();
     assert.equal(h.state.nextRanchHealthCheckAt, 31000);
     assert.equal(h.permits(), 0);
     assert.equal(h.state.ranchAutomationRunning, false);
     for (now = 2000; now < 31000; now += 1000) await h.state.tickRanchAutomation();
     assert.equal(checks, 1, 'heartbeat must not repeatedly inspect the unhealthy gateway');
+    h.state.ranchDue = true;
     await h.state.tickRanchAutomation();
     assert.equal(h.state.nextRanchHealthCheckAt, 91000);
     assert.equal(h.permits(), 0);
@@ -265,6 +286,7 @@ test('unhealthy ranch gateway backs off before requesting permits and recovers i
     assert.equal(h.state.getBusinessDeferMs('farm'), 30000, 'ranch backoff must not advance farm backoff');
     healthy = true;
     now = 91000;
+    h.state.ranchDue = true;
     await h.state.tickRanchAutomation();
     assert.equal(runs, 1);
     assert.equal(h.permits(), 1);
@@ -272,79 +294,25 @@ test('unhealthy ranch gateway backs off before requesting permits and recovers i
     assert.ok(h.logs.some(entry => entry[1] === '牧场任务网关已恢复'));
     healthy = false;
     now += 1000;
+    h.state.ranchDue = true;
     await h.state.tickRanchAutomation();
     assert.equal(h.state.nextRanchHealthCheckAt, now + 30000, 'successful health check resets ranch backoff');
 });
 
 test('restarting ranch timer resets the health-check deadline', async () => {
     const h = harness({ getGatewayHealth: () => ({ healthy: false, reason: 'offline' }) });
+    h.state.ranchDue = true;
     await h.state.tickRanchAutomation();
     assert.ok(h.state.nextRanchHealthCheckAt > 0);
     h.state.startRanchAutomationTimer();
     assert.equal(h.state.nextRanchHealthCheckAt, 0);
 });
 
-for (const hosted of [false, true]) test(`ranch timer and event handlers are restored after login (hosted=${hosted})`, async () => {
-    const listeners = new Map();
-    const timers = new Map();
-    const noop = () => {};
-    let ready;
-    let ranchRuns = 0;
-    let installs = 0;
-    const h = harness({
-        loginReady: false, isRunning: false, CONFIG: {},
-        loadProto: noop, applyRuntimeConfig: noop, getConfigSnapshot: noop,
-        initStatusBar: noop, setStatusPlatform: noop, sendToMaster: noop,
-        hostedSessionAttached: hosted,
-        networkEvents: { on: (name, fn) => listeners.set(name, fn), off: name => listeners.delete(name) },
-        onWsError: null, onReconnectFailed: noop, onKickout: noop, onClientVersionUpdate: null,
-        onDisconnectHandler: null, accountRunStartedAt: 0, onSellGain: null,
-        onFarmHarvested: null, onDogSkillGiftPending: null,
-        getBag: async () => { throw new Error('mock unavailable'); },
-        getUserState: () => ({}), process: { env: {} },
-        initStatsWithPersistence: noop, resetSessionGains: noop, processInviteCodes: noop,
-        startFarmCheckLoop: noop, startFriendCheckLoop: noop, unifiedSchedulerRunning: false,
-        startUnifiedScheduler: noop, initTaskSystem: noop, startDailyRoutineTimer: noop,
-        startStarActivityClaimTimer: noop, startMysteryShopAutoBuyTimer: noop, startPetAutoFeedTimer: noop,
-        mugeAutomationEpoch: 0, mugeAutomationRunning: false,
-        runStartupSequence: async () => {}, resourcePolicy: { statusSyncIntervalMs: 5000 },
-        ranchTask: async () => { ranchRuns++; },
-        connect: (_code, onReady) => { ready = onReady; },
-        workerScheduler: {
-            clear: name => timers.delete(name),
-            setIntervalTask: (name, _ms, fn) => {
-                if (name === 'ranch_automation') installs++;
-                timers.set(name, fn);
-            },
-        },
-    });
-    const startSource = workerSource.slice(workerSource.indexOf('async function startBot('), workerSource.indexOf('async function stopBot('));
-    vm.runInContext(startSource, h.state);
-    await h.state.startBot({ code: 'mock' });
-    assert.equal(timers.has('ranch_automation'), false);
-    await ready();
-    for (const event of ['sell', 'farmHarvested', 'dogSkillGiftPending']) {
-        assert.equal(typeof listeners.get(event), 'function', `login must attach ${event} handler`);
-    }
-    assert.equal(installs, 1);
-    await timers.get('ranch_automation')();
-    assert.equal(ranchRuns, 1);
-
-    h.state.onDisconnectHandler();
-    await timers.get('ranch_automation')();
-    assert.equal(ranchRuns, 1, 'a timer tick cannot start a ranch run while disconnected');
-    assert.equal(h.permits(), 1, 'a disconnected account must not request a task permit');
-
-    await ready();
-    assert.equal(installs, 2);
-    await timers.get('ranch_automation')();
-    assert.equal(ranchRuns, 2);
-});
-
 function manualHarness(overrides = {}) {
     const events = [];
     const responses = [];
     const session = {
+        snapshot: () => ({ blockedScenes: [] }),
         detached: run => { events.push('detached'); return Promise.resolve().then(run); },
         inFarm: async (run, options) => { events.push(`farm:${options.manual}`); return run(); },
         inRanch: async (run, options) => { events.push(`ranch:${options.manual}`); return run(); },
@@ -371,6 +339,7 @@ function manualHarness(overrides = {}) {
     }, options);
     h.state.require = name => {
         if (name === '../services/friend-pool-read-window') return { isAutoReadWindow: () => true };
+        if (name === '../services/ranch') return { getRanchService: () => ({ getAutomationSchedule: () => ({}) }) };
         assert.equal(name, '../services/ranch-session');
         return { ranchSession: session };
     };
@@ -692,18 +661,21 @@ test('ranch lock failures back off and recover without changing the service inte
         withAutomationLock: async () => { attempts++; throw new Error('ranch lock unavailable'); },
     });
     for (const delay of [1000, 2000, 4000, 8000, 16000, 30000, 30000]) {
+        h.state.ranchDue = true;
         await h.state.tickRanchAutomation();
         assert.equal(h.state.nextRanchHealthCheckAt, now + delay);
         assert.equal(h.state.ranchAutomationRunning, false);
         const before = attempts;
+        h.state.ranchDue = true;
         await h.state.tickRanchAutomation();
         assert.equal(attempts, before);
         now += delay;
     }
     h.state.withAutomationLock = async (_name, run) => run();
+    h.state.ranchDue = true;
     await h.state.tickRanchAutomation();
     assert.equal(h.state.ranchRetryDelayMs, 0);
-    assert.equal(h.state.nextRanchHealthCheckAt, 0);
+    assert.equal(h.state.nextRanchHealthCheckAt, now + 1000);
     assert.equal(h.logs[0][2].retryInMs, 1000);
     assert.ok(h.logs[0][2].accountId.startsWith('worker-ranch-serial-'));
 });
@@ -711,6 +683,7 @@ test('ranch lock failures back off and recover without changing the service inte
 test('an old ranch failure cannot postpone a restarted timer', async () => {
     const gate = deferred();
     const h = harness({ acquireTaskPermit: () => gate.promise });
+    h.state.ranchDue = true;
     const pending = h.state.tickRanchAutomation();
     h.state.startRanchAutomationTimer();
     gate.reject(new Error('old permit failed'));
@@ -718,19 +691,6 @@ test('an old ranch failure cannot postpone a restarted timer', async () => {
     assert.equal(h.state.nextRanchHealthCheckAt, 0);
     assert.equal(h.state.ranchRetryDelayMs, 0);
 });
-
-test('ranch heartbeat leaves status publishing to the dedicated status timer', async () => {
-    let callback, syncs = 0, runs = 0;
-    const h = harness({
-        syncStatus: () => { syncs++; }, ranchTask: async () => { runs++; },
-        workerScheduler: { clear() {}, setIntervalTask: (_key, _delay, run) => { callback = run; } },
-    });
-    h.state.startRanchAutomationTimer();
-    await callback();
-    assert.equal(runs, 1);
-    assert.equal(syncs, 0);
-});
-
 
 test('a unified failure from before a schedule reset cannot restore stale retry state', async () => {
     const gate = deferred();
@@ -772,4 +732,173 @@ test('a unified success from before a reset cannot clear the new schedule retry 
     assert.equal(h.state.unifiedRetryDelayMs, 4000);
     assert.equal(h.state.unifiedTickRunning, false);
     assert.equal(h.released.length, 1);
+});
+
+// Execute the production worker functions in a VM with a deterministic timeout clock.
+function deadlineHarness(options = {}) {
+    let now = 10000;
+    const timers = new Map();
+    const groups = { farm: { enabled: true, nextAt: 15000, running: false } };
+    const events = [];
+    let blocked = false;
+    const h = harness({
+        Date: { now: () => now }, getAutomation: () => ({}),
+        workerScheduler: {
+            clear: key => timers.delete(key),
+            setIntervalTask: () => assert.fail('ranch must not install a polling interval'),
+            setTimeoutTask: (key, delay, run, config) => {
+                assert.equal(config.scene, null);
+                timers.set(key, { at: now + delay, run });
+            },
+        },
+        ranchTask: async () => { events.push('ranch'); groups.farm.nextAt = now + 20000; },
+        ...options,
+    });
+    h.state.require = name => {
+        if (name === '../services/ranch-session') return { ranchSession: { snapshot: () => ({ blockedScenes: blocked ? ['ranch'] : [] }) } };
+        if (name === '../services/ranch-automation-events') return { attachRanchAutomationEvents: ({ onWake }) => { h.wake = onWake; return () => {}; } };
+        assert.equal(name, '../services/ranch');
+        return { getRanchService: () => ({ getAutomationSchedule: () => groups, tickAutomation: () => h.state.ranchTask() }) };
+    };
+    return { ...h, get wake() { return h.wake; }, groups, timers, events, clock: value => { now = value; }, block: () => { blocked = true; },
+        fire: async () => {
+            const timer = timers.get('unified_next_tick');
+            assert.ok(timer); timers.delete('unified_next_tick'); now = timer.at;
+            await timer.run();
+        },
+    };
+}
+
+test('VM clock: ranch alone uses its deadline and never depends on farm/help/steal enabling', async () => {
+    const h = deadlineHarness();
+    h.state.startRanchAutomationTimer();
+    assert.equal(h.timers.size, 1);
+    assert.equal(h.timers.get('unified_next_tick').at, 15000);
+    await h.fire();
+    assert.deepEqual(h.events, ['ranch']);
+    assert.equal(h.permits(), 1, 'unified ranch reuses the permit and lock');
+    assert.equal(h.timers.get('unified_next_tick').at, 35000);
+    assert.equal(h.stats().locked, false);
+});
+
+test('VM clock: short farm deadlines do not starve ranch and due farm wins after permit wait', async () => {
+    const gate = deferred();
+    const h = deadlineHarness({ acquireTaskPermit: () => gate.promise, getAutomation: () => ({ farm: true }), nextFarmRunAt: 16000 });
+    h.groups.farm.nextAt = 15000;
+    h.state.runFarmTick = async () => { h.events.push('farm'); h.state.nextFarmRunAt = 19000; };
+    h.state.scheduleUnifiedNextTick();
+    const firing = h.fire();
+    h.clock(17000); gate.resolve('permit'); await firing;
+    assert.deepEqual(h.events, ['farm', 'ranch']);
+    assert.deepEqual(h.released, ['permit']);
+    assert.equal(h.timers.get('unified_next_tick').at, 19000);
+});
+
+test('VM clock: long friend batch refreshes newly due farm once then gives ranch a turn', async () => {
+    const h = deadlineHarness({ getAutomation: () => ({ farm: true, friend_help: true }), nextFarmRunAt: 12000, nextHelpRunAt: 10000 });
+    h.groups.farm.nextAt = 10000;
+    h.state.runHelpTick = async () => { h.events.push('help'); h.clock(14000); h.state.nextHelpRunAt = 100000; };
+    h.state.runFarmTick = async () => { h.events.push('farm'); h.state.nextFarmRunAt = 16000; };
+    await h.state.runUnifiedTick();
+    assert.deepEqual(h.events, ['help', 'farm', 'ranch']);
+});
+
+for (const reason of ['manual', 'timeout']) test(`VM clock: ${reason} during friend batch prevents a new ranch scene`, async () => {
+    const h = deadlineHarness({ getAutomation: () => ({ friend_help: true }), nextHelpRunAt: 10000 });
+    h.groups.farm.nextAt = 10000;
+    h.state.runHelpTick = async () => {
+        if (reason === 'manual') h.state.hasManualIntent = () => true;
+        else h.clock(130000);
+    };
+    await h.state.runUnifiedTick();
+    assert.deepEqual(h.events, []);
+    assert.equal(h.stats().locked, false);
+});
+
+test('VM clock: blocked ranch and running groups do not acquire a permit or spin', async () => {
+    const h = deadlineHarness(); h.groups.farm.nextAt = 1; h.block();
+    h.state.scheduleUnifiedNextTick();
+    assert.equal(h.timers.get('unified_next_tick').at, 40000);
+    await h.state.runUnifiedTick();
+    assert.equal(h.permits(), 0);
+});
+
+test('VM clock: wake keeps failure backoff, coalesces timeout, and stopped epoch cannot wake', async () => {
+    const h = deadlineHarness(); h.state.startRanchAutomationTimer();
+    h.groups.farm.nextAt = 1;
+    h.state.ranchTask = async () => { throw new Error('failure'); };
+    await h.state.runUnifiedTick();
+    assert.equal(h.state.nextRanchHealthCheckAt, 11000);
+    for (let i = 0; i < 10; i++) h.wake();
+    assert.equal(h.timers.size, 1);
+    assert.equal(h.timers.get('unified_next_tick').at, 11000);
+    const oldWake = h.wake; h.state.stopRanchAutomationTimer();
+    h.timers.clear(); oldWake();
+    assert.equal(h.timers.size, 0);
+});
+
+test('VM clock: config reset invalidates waiting unified callback and preserves new running guard', async () => {
+    const oldPermit = deferred(), freshPermit = deferred(); let requests = 0;
+    const h = deadlineHarness({ getAutomation: () => ({ farm: true }), nextFarmRunAt: 1,
+        acquireTaskPermit: () => ++requests === 1 ? oldPermit.promise : freshPermit.promise });
+    h.state.runFarmTick = async () => h.events.push('farm');
+    const old = h.state.runUnifiedTick();
+    h.state.resetUnifiedSchedule(); h.state.nextFarmRunAt = 1;
+    const fresh = h.state.runUnifiedTick();
+    oldPermit.resolve('old'); await old;
+    assert.equal(h.state.unifiedTickRunning, true);
+    assert.deepEqual(h.events, []);
+    freshPermit.resolve('fresh'); await fresh;
+    assert.deepEqual(h.events, ['farm']);
+    assert.equal(h.state.unifiedTickRunning, false);
+});
+
+for (const hosted of [false, true]) test(`VM login restores one deadline timer and detaches stale event wake (hosted=${hosted})`, async () => {
+    const listeners = new Map(); const callbacks = []; const bags = [];
+    const noop = () => {};
+    let detached = 0;
+    const h = deadlineHarness({
+        loginReady: false, loginEpoch: 0, isRunning: false, CONFIG: {},
+        loadProto: noop, applyRuntimeConfig: noop, getConfigSnapshot: noop,
+        initStatusBar: noop, setStatusPlatform: noop, sendToMaster: noop,
+        networkEvents: { on: (key, fn) => listeners.set(key, fn), off: key => listeners.delete(key) },
+        onWsError: null, onReconnectFailed: noop, onKickout: noop, onClientVersionUpdate: null,
+        onDisconnectHandler: null, accountRunStartedAt: 0, onSellGain: null,
+        onFarmHarvested: null, onDogSkillGiftPending: null,
+        getBag: () => { const bag = deferred(); bags.push(bag); return bag.promise; }, getBagItems: () => [],
+        getUserState: () => ({}), process: { env: {} },
+        initStatsWithPersistence: noop, resetSessionGains: noop, processInviteCodes: noop,
+        startFarmCheckLoop: noop, startFriendCheckLoop: noop,
+        initTaskSystem: noop, startDailyRoutineTimer: noop,
+        startStarActivityClaimTimer: noop, startMysteryShopAutoBuyTimer: noop, startPetAutoFeedTimer: noop,
+        startMugeAutomationTimer: noop, runStartupSequence: async () => {},
+        connect: (_code, ready) => callbacks.push(ready),
+    });
+    h.state.startMugeAutomationTimer = noop;
+    // Login status timer is unrelated to ranch polling.
+    h.state.workerScheduler.setIntervalTask = key => assert.equal(key, 'status_sync');
+    const originalRequire = h.state.require;
+    h.state.require = name => {
+        if (name === '../services/pay') return { getDiamondBalance: async () => 0 };
+        if (name === '../services/ranch-automation-events') return { attachRanchAutomationEvents: () => () => { detached++; } };
+        return originalRequire(name);
+    };
+    vm.runInContext(workerSource.slice(workerSource.indexOf('async function startBot('), workerSource.indexOf('async function stopBot(')), h.state);
+    await h.state.startBot({ code: 'mock', ...(hosted ? { sessionId: 'mock' } : {}) });
+    const first = callbacks[0]();
+    if (!hosted) {
+        h.state.onDisconnectHandler();
+        const second = callbacks[0]();
+        bags[0].resolve({}); await first;
+        assert.equal(h.state.ranchAutomationStarted, false, 'old async login cannot restore ranch state');
+        assert.equal(h.timers.size, 0, 'old async login cannot install a deadline timer');
+        bags[1].resolve({}); await second;
+    } else await first;
+    assert.equal(h.timers.size, 1);
+    for (const event of ['sell', 'farmHarvested', 'dogSkillGiftPending']) assert.equal(typeof listeners.get(event), 'function');
+    assert.equal(h.state.ranchAutomationStarted, true);
+    h.state.onDisconnectHandler();
+    assert.equal(h.state.ranchAutomationStarted, false);
+    assert.ok(detached >= 1);
+    const before = h.permits(); await h.state.runUnifiedTick(); assert.equal(h.permits(), before);
 });

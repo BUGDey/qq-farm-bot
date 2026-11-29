@@ -323,7 +323,7 @@ async function saveAutoCodeRefreshSettings() {
     const result = await settingStore.saveAutoCodeRefresh(String(currentAccountId.value), localAutoCodeRefresh.value)
     if (!result.ok)
       throw new Error(result.error || '保存失败')
-    showAlert('微信定时刷新重登设置已保存')
+    showAlert('自动重登设置已保存')
   }
   catch (error: any) {
     showAlert(error.response?.data?.error || error.message || '刷新设置保存失败', 'danger')
@@ -581,6 +581,7 @@ onMounted(async () => {
           <RenewalPanel />
           <AutoCodeRefreshCard
             v-model:config="localAutoCodeRefresh"
+            :login-type="currentAccount?.loginType"
             :current-account-name="currentAccountName"
             :current-account-id="currentAccountId"
             :loading="settingsLoading"

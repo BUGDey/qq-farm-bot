@@ -493,3 +493,111 @@ test('犬种三态：识别出品种 / 确认无狗 / 未知（没读到不能�
   ctx.pool.updateItemProfile('6003', { levelFetchedAt: ts });
   assert.equal(ctx.pool.getItemsMissingProfile(10).some(item => item.uid === '6003'), true);
 });
+
+const MISSING_APPLY_TOKEN = 'Enter 回包未返回好友申请令牌';
+
+test('历史缺申请令牌错误同步纠正总览、可加统计和自动读取候选，不伪造申请记录', (t) => {
+  const ctx = loadPool();
+  t.after(() => ctx.restore());
+  // 旧文件只有错误说明，没有新的失效字段，也没有任何账号的申请记录。
+  fs.writeFileSync(ctx.filePath, JSON.stringify({ version: 2, applies: {}, items: {
+    stale: { uid: 'stale', shareKey: 'old-key', level: 100, lastApplyError: `加好友失败：${MISSING_APPLY_TOKEN}` },
+    valid: { uid: 'valid', shareKey: 'valid-key', level: 120 },
+  } }));
+  const overview = ctx.pool.getPoolOverview();
+  assert.equal(overview.summary.valid, 1);
+  assert.equal(overview.summary.expired, 1);
+  assert.equal(overview.entries.find(item => item.uid === 'stale').linkExpired, true);
+  assert.equal(overview.entries.find(item => item.uid === 'stale').deadCount, 0);
+  assert.equal(ctx.pool.peekStatus('reader', 'stale'), 'dead');
+  assert.equal(ctx.pool.getStatusMap('reader').get('stale'), 'dead');
+  const snapshot = ctx.pool.getPoolSnapshot('reader');
+  assert.equal(snapshot.summary.dead, 1);
+  assert.match(snapshot.entries.find(item => item.uid === 'stale').deadReason, /好友申请令牌/);
+  const stats = ctx.pool.computeFilterStats('reader');
+  assert.equal(stats.addableTotal, 1);
+  assert.equal(stats.matched, 1);
+  assert.deepEqual(ctx.pool.getItemsMissingProfile(10).map(item => item.uid), ['valid']);
+  assert.deepEqual(ctx.readFile().applies, {});
+});
+
+test('新缺令牌失败立即落盘，已有好友关系不受影响，真实申请成功后解除', (t) => {
+  const ctx = loadPool();
+  t.after(() => ctx.restore());
+  ctx.pool.upsertInviteItems([{ uid: 'token-target', shareKey: 'key' }]);
+  ctx.pool.markFriend('existing-friend', 'token-target');
+  ctx.pool.markProfileError('token-target', MISSING_APPLY_TOKEN, 'apply');
+  assert.equal(ctx.readFile().items['token-target'].linkExpired, true);
+  assert.equal(ctx.pool.peekStatus('new-account', 'token-target'), 'dead');
+  assert.equal(ctx.pool.peekStatus('existing-friend', 'token-target'), 'friend');
+  assert.equal(ctx.pool.getPoolOverview().summary.expired, 1);
+  ctx.pool.markApplied('new-account', 'token-target', { shareKey: 'key' });
+  assert.equal(ctx.pool.peekStatus('new-account', 'token-target'), 'pending');
+  assert.equal(ctx.pool.peekStatus('existing-friend', 'token-target'), 'friend');
+  assert.equal(ctx.pool.getPoolOverview().summary.valid, 1);
+  assert.equal(ctx.readFile().items['token-target'].lastApplyError, undefined);
+});
+
+test('超时、额度不足、拜访关闭与只读错误不会被误判为缺令牌失效', (t) => {
+  const ctx = loadPool();
+  t.after(() => ctx.restore());
+  ctx.pool.upsertInviteItems([
+    { uid: 'timeout', shareKey: 'k1' }, { uid: 'limit', shareKey: 'k2' },
+    { uid: 'closed', shareKey: 'k3' }, { uid: 'read', shareKey: 'k4' },
+  ]);
+  ctx.pool.markProfileError('timeout', '调用超时', 'apply');
+  ctx.pool.markProfileError('limit', '1005027：今日申请已达上限', 'apply');
+  ctx.pool.markProfileError('closed', '1002007：对方未开放拜访', 'apply');
+  ctx.pool.markVisitClosed('closed', '1002007');
+  ctx.pool.markProfileError('read', MISSING_APPLY_TOKEN, 'read');
+  const overview = ctx.pool.getPoolOverview();
+  assert.equal(overview.summary.valid, 3);
+  assert.equal(overview.summary.visitClosed, 1);
+  assert.equal(overview.summary.expired, 0);
+  assert.equal(overview.entries.some(item => item.linkExpired), false);
+});
+
+test('同链接重导和更旧卡片不解除失效，更换新分享密钥后保留申请历史并恢复', (t) => {
+  const ctx = loadPool();
+  t.after(() => ctx.restore());
+  const card = { uid: 'renewed', openid: 'same-person', shareKey: 'old-key', cardTime: '2026-11-28 10:00:00' };
+  ctx.pool.upsertInviteItems([card]);
+  ctx.pool.markApplied('applicant', 'renewed');
+  const history = entryFor(ctx, 'applicant', 'renewed');
+  ctx.pool.markProfileError('renewed', MISSING_APPLY_TOKEN, 'apply');
+  ctx.pool.upsertInviteItems([card]);
+  ctx.pool.upsertInviteItems([{ ...card, shareKey: 'older-key', cardTime: '2026-11-27 10:00:00' }]);
+  assert.equal(ctx.pool.getPoolOverview().summary.expired, 1);
+  ctx.pool.upsertInviteItems([{ ...card, shareKey: 'new-key', cardTime: '2026-11-29 10:00:00' }]);
+  const after = entryFor(ctx, 'applicant', 'renewed');
+  assert.equal(after.shareKey, 'new-key');
+  assert.equal(after.status, 'pending');
+  assert.equal(after.applyCount, history.applyCount);
+  assert.equal(after.lastApplyAt, history.lastApplyAt);
+  assert.equal(ctx.pool.getPoolOverview().summary.valid, 1);
+  assert.equal(after.lastApplyError, undefined);
+  assert.equal(ctx.pool.peekStatus('other-account', 'renewed'), 'new');
+});
+
+test('旧链接在途失败不会把刚导入的新链接重新标成失效', (t) => {
+  const ctx = loadPool();
+  t.after(() => ctx.restore());
+  ctx.pool.upsertInviteItems([{ uid: 'replaced', shareKey: 'new-key' }]);
+  assert.equal(ctx.pool.markProfileError('replaced', MISSING_APPLY_TOKEN, 'apply', { shareKey: 'old-key' }), false);
+  assert.equal(ctx.pool.getPoolOverview().summary.valid, 1);
+  assert.equal(ctx.readFile().items.replaced.lastApplyError, undefined);
+});
+
+test('读到等级和后续临时错误不能抹掉同一链接已经确认的缺令牌失效', (t) => {
+  const ctx = loadPool();
+  t.after(() => ctx.restore());
+  fs.writeFileSync(ctx.filePath, JSON.stringify({ version: 2, applies: {}, items: {
+    stale: { uid: 'stale', shareKey: 'key', lastApplyError: MISSING_APPLY_TOKEN },
+  } }));
+  ctx.pool.updateItemProfile('stale', { level: 130, levelFetchedAt: Date.now() });
+  ctx.pool.markVisitOpen('stale');
+  ctx.pool.markProfileError('stale', '调用超时', 'apply');
+  assert.equal(ctx.pool.getPoolOverview().summary.expired, 1);
+  assert.equal(ctx.pool.peekStatus('reader', 'stale'), 'dead');
+  assert.equal(ctx.readFile().items.stale.linkExpired, true);
+});

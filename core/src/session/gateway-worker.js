@@ -9,6 +9,7 @@ const { parentPort, threadId } = require('node:worker_threads');
 const { readThreadMemory } = require('../runtime/memory-diagnostics');
 const { getDiagnosticIdentity } = require('../runtime/diagnostic-identity');
 const network = require('../utils/network');
+const { ranchSession } = require('../services/ranch-session');
 const { loadProto, types } = require('../utils/proto');
 const { updateRuntimeConfig } = require('../config/config');
 const { wireError } = require('./ipc');
@@ -113,7 +114,11 @@ async function request(id, owner, params) {
     try {
         // 本项目 sendMsgAsync 签名为 (service, method, body, timeout, options)
         const timeout = Number(params.options && params.options.timeoutMs) || 20000;
-        const reply = await network.sendMsgAsync(service, method, body, timeout, options);
+        const send = () => network.sendMsgAsync(service, method, body, timeout, options);
+        // Only ranch daily-share RPCs carry this internal hint; other shares keep their default scene.
+        const ranchShare = service === 'gamepb.sharepb.ShareService'
+            && ['CheckCanShare', 'ReportShare', 'ClaimShareReward'].includes(method) && options.scene === 'ranch';
+        const reply = await (ranchShare ? ranchSession.inRanch(send) : send());
         telemetry();
         if (scene) {
             try {

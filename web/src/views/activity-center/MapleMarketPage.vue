@@ -13,6 +13,7 @@ import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import api from '@/api'
 import { isWithinActivityWindowMs, SWEET_POTATO_ACTIVITY_WINDOW } from '@/constants/activity-windows'
 import { getMapleMarketErrorMessage } from '@/utils/maple-market-api'
+import { submitSweetPotatoExchange } from '@/utils/sweet-potato-exchange'
 import './maple-market-theme.css'
 import ActivityRulesDialog from '@/components/activity/ActivityRulesDialog.vue'
 import CommerceItemImage from '@/components/commerce/CommerceItemImage.vue'
@@ -46,6 +47,8 @@ interface MarketState {
   phase: 'upcoming' | 'active' | 'settlement' | 'ended' | 'unavailable'
   seedClaimed: boolean
   canClaimSeed: boolean
+  shared: boolean
+  canShare: boolean
   seedStock: number
   cropStock: number
   sellableCropStock: number
@@ -95,7 +98,7 @@ useMutationObserver(root, () => {
 }, { attributes: true, attributeFilter: ['class'] })
 const activeTab = ref<MainTab>('shop')
 const state = ref<MarketState | null>(null)
-const pending = ref<'read' | 'claim' | 'commission' | 'sell' | 'exchange' | null>(null)
+const pending = ref<'read' | 'claim' | 'share' | 'commission' | 'sell' | 'exchange' | null>(null)
 const error = ref('')
 const rulesOpen = ref(false)
 const saleCount = ref(1)
@@ -322,9 +325,39 @@ async function openPurchaseLog() {
   }
 }
 
-async function request(action: 'read' | 'claim' | 'commission' | 'sell' | 'exchange' = 'read', exchangeQty = 1) {
+function applyActivitySnapshot(market: any) {
+  state.value = {
+    startTime: SWEET_POTATO_ACTIVITY_WINDOW.startMs,
+    endTime: SWEET_POTATO_ACTIVITY_WINDOW.endMs,
+    serverTime: market.serverTime ?? Date.now(),
+    phase: market.active ? (market.settlement ? 'settlement' : 'active') : 'unavailable',
+    seedClaimed: !!market.seedClaimed,
+    canClaimSeed: !!market.active && !market.settlement && !!market.canClaimSeed,
+    shared: market.shared === true,
+    canShare: !!market.active && !market.settlement && market.canShare === true && market.shared !== true,
+    seedStock: market.seeds,
+    cropStock: market.honey,
+    sellableCropStock: market.sellableHoney,
+    coinBalance: market.coins,
+    pendingCommissionCoin: market.commission,
+    pendingCommissionCount: market.commissionCount,
+    canClaimCommission: !!market.active && market.commission > 0,
+    purchaseLogUnread: !!market.purchaseLogUnread,
+    rules: market.rules ?? [],
+    quote: market.quote ? { ...market.quote, remainingQuota: market.quote.remaining } : null,
+    goods: market.offers ?? [],
+  }
+  if (exchangeOffer.value)
+    exchangeOffer.value = state.value?.goods.find(goods => goods.id === exchangeOffer.value?.id) || null
+  if (state.value && saleCount.value > Math.max(1, state.value.sellableCropStock))
+    saleCount.value = Math.max(1, state.value.sellableCropStock)
+}
+
+async function request(action: 'read' | 'claim' | 'share' | 'commission' | 'sell' | 'exchange' = 'read', exchangeQty = 1) {
   const accountId = currentAccountId.value
   if (!accountId || pending.value || document.hidden || !isWithinActivityWindowMs(SWEET_POTATO_ACTIVITY_WINDOW) || (action === 'claim' && !state.value?.canClaimSeed))
+    return
+  if (action === 'share' && (!state.value?.canShare || state.value.shared))
     return
   if (action === 'commission' && !state.value?.canClaimCommission)
     return
@@ -339,6 +372,7 @@ async function request(action: 'read' | 'claim' | 'commission' | 'sell' | 'excha
   error.value = ''
   const options = { headers: { 'x-account-id': String(accountId) }, skipErrorToast: true, timeout: 60_000, signal: lifecycle.signal } as any
   const path = '/api/activity/sweet-potato'
+  let exchangeConfirmed = false
   try {
     if (action === 'claim') {
       const { data } = await api.post(`${path}/operate`, { action: 'claim' }, options)
@@ -348,6 +382,17 @@ async function request(action: 'read' | 'claim' | 'commission' | 'sell' | 'excha
         throw new Error(data.error || '领取失败')
       if (data.changed)
         toast.success(`已领取红薯种子 ×${data.count}`)
+    }
+    else if (action === 'share') {
+      const { data } = await api.post(`${path}/operate`, { action: 'share' }, options)
+      if (revision !== sequence)
+        return
+      if (data.ok !== true)
+        throw new Error(data.error || '分享暴击失败')
+      if (data.changed === true)
+        toast.success(data.message || '分享暴击已触发')
+      else
+        toast.info(data.message || '分享结果尚未确认，请刷新后查看')
     }
     else if (action === 'commission') {
       const { data } = await api.post(`${path}/operate`, { action: 'commission' }, options)
@@ -370,16 +415,23 @@ async function request(action: 'read' | 'claim' | 'commission' | 'sell' | 'excha
       saleCount.value = 1
     }
     else if (action === 'exchange' && offer) {
-      const { data } = await api.post(`${path}/operate`, {
-        action: 'exchange',
+      const data = await submitSweetPotatoExchange(api, accountId, {
         goodsId: offer.id,
         count: exchangeQty,
         expectedUnitPrice: offer.price,
-      }, options)
+      }, { signal: lifecycle.signal })
       if (revision !== sequence)
         return
-      if (!data.ok)
-        throw new Error(data.error || '兑换失败')
+      exchangeConfirmed = true
+      if (state.value) {
+        state.value = {
+          ...state.value,
+          coinBalance: data.coinBalance,
+          goods: state.value.goods.map(goods => goods.id === offer.id
+            ? { ...goods, remaining: data.remaining, exchangeable: goods.exchangeable && data.remaining !== 0 }
+            : goods),
+        }
+      }
       toast.success(`已兑换 ${offer.name} ×${data.count}，扣除 ${formatter.format(data.cost)} 福气币`)
       exchangeOffer.value = null
     }
@@ -388,39 +440,38 @@ async function request(action: 'read' | 'claim' | 'commission' | 'sell' | 'excha
       return
     if (!data.ok)
       throw new Error(data.error || '读取活动失败')
-    const market = data.activity
-    state.value = {
-      startTime: SWEET_POTATO_ACTIVITY_WINDOW.startMs,
-      endTime: SWEET_POTATO_ACTIVITY_WINDOW.endMs,
-      serverTime: market.serverTime ?? Date.now(),
-      phase: market.active ? (market.settlement ? 'settlement' : 'active') : 'unavailable',
-      seedClaimed: !!market.seedClaimed,
-      canClaimSeed: !!market.active && !market.settlement && !!market.canClaimSeed,
-      seedStock: market.seeds,
-      cropStock: market.honey,
-      sellableCropStock: market.sellableHoney,
-      coinBalance: market.coins,
-      pendingCommissionCoin: market.commission,
-      pendingCommissionCount: market.commissionCount,
-      canClaimCommission: !!market.active && market.commission > 0,
-      purchaseLogUnread: !!market.purchaseLogUnread,
-      rules: market.rules ?? [],
-      quote: market.quote ? { ...market.quote, remainingQuota: market.quote.remaining } : null,
-      goods: market.offers ?? [],
-    }
-    if (exchangeOffer.value)
-      exchangeOffer.value = state.value?.goods.find(goods => goods.id === exchangeOffer.value?.id) || null
-    if (state.value && saleCount.value > Math.max(1, state.value.sellableCropStock))
-      saleCount.value = Math.max(1, state.value.sellableCropStock)
+    applyActivitySnapshot(data.activity)
   }
   catch (cause) {
     if (revision !== sequence)
       return
+    if (action === 'exchange') {
+      exchangeOffer.value = null
+      const failure = getMapleMarketErrorMessage(cause, '兑换请求异常')
+      error.value = exchangeConfirmed
+        ? `兑换已确认成功，但活动数据刷新失败，请手动刷新。${failure}`
+        : `${failure}；请先核对余额和剩余限购次数，勿重复提交`
+      if (!exchangeConfirmed) {
+        try {
+          const { data } = await api.get(path, options)
+          if (revision !== sequence)
+            return
+          if (data.ok)
+            applyActivitySnapshot(data.activity)
+        }
+        catch {
+          if (revision === sequence)
+            error.value += '；商品状态刷新也未完成，请稍后手动刷新'
+        }
+      }
+      return
+    }
     if (action !== 'read' && state.value) {
       exchangeOffer.value = null
       state.value = {
         ...state.value,
         canClaimSeed: false,
+        canShare: false,
         canClaimCommission: false,
         quote: state.value.quote && { ...state.value.quote, canSell: false },
         goods: state.value.goods.map(goods => ({ ...goods, exchangeable: false })),
@@ -531,6 +582,7 @@ onUnmounted(() => {
       </div>
 
       <main class="maple-content">
+        <p v-if="pending === 'exchange'" role="status">兑换正在处理，正在核对结果，请勿重复提交。</p>
         <p v-if="error" class="maple-error" role="alert">
           <span class="i-carbon-warning-alt" aria-hidden="true" />{{ error }}
         </p>
@@ -572,8 +624,8 @@ onUnmounted(() => {
                     <dd>{{ formatter.format(state.quote.basePrice) }}</dd>
                   </div>
                   <span class="maple-quote__op" aria-hidden="true">+</span>
-                  <div :class="{ 'is-empty': state.quote.boost <= 0 }">
-                    <dt>{{ state.quote.boost > 0 ? '分享暴击' : '未分享暴击' }}</dt>
+                  <div :class="{ 'is-empty': !state.shared }">
+                    <dt>{{ state.shared ? '分享暴击' : '未分享暴击' }}</dt>
                     <dd>{{ formatter.format(state.quote.boost) }}</dd>
                   </div>
                 </dl>
@@ -581,6 +633,18 @@ onUnmounted(() => {
               <p v-else class="maple-quote__empty">
                 {{ state.phase === 'settlement' ? '收购已结束，可前往兑换商店使用福气币' : '当前暂无收购报价' }}
               </p>
+
+              <div class="maple-quote__share" aria-live="polite">
+                <span v-if="state.shared" class="maple-task__done">
+                  <span class="i-carbon-checkmark" aria-hidden="true" />今日已分享
+                </span>
+                <NButton v-else type="primary" size="small" :loading="pending === 'share'" :disabled="!state.canShare || !!pending" @click="request('share')">
+                  <template #icon>
+                    <span class="i-carbon-share" />
+                  </template>
+                  分享暴击
+                </NButton>
+              </div>
 
               <div v-if="state.quote && quotaPercent !== null" class="maple-quota">
                 <div class="maple-quota__label">
@@ -1199,6 +1263,12 @@ onUnmounted(() => {
   border-radius: inherit;
   background: var(--ui-primary);
   transition: width 0.3s ease;
+}
+
+.maple-quote__share {
+  display: flex;
+  justify-content: flex-end;
+  align-items: center;
 }
 
 .maple-quote__note {

@@ -23,7 +23,15 @@ let goodsRequest = 0
 const poopGoods = computed(() => exchangeGoods.value.filter(g => String(g.costItemId) === '7002'))
 const pineGoods = computed(() => exchangeGoods.value.filter(g => String(g.costItemId) === '1008'))
 const active = ref('')
-const strokeFriends = ref<{ gid: string, name: string }[]>([])
+interface StrokeFriend { gid: string, name: string, avatarUrl?: string, ranchLevel?: number }
+const strokeFriends = ref<StrokeFriend[]>([])
+const strokeAvatarErrors = ref(new Set<string>())
+function strokeFriendAvatar(row: { avatarUrl?: string, uin?: string }) {
+  const url = String(row.avatarUrl || '').trim()
+  if (/^http:\/\/(?:[\w-]+\.)*(?:qlogo\.cn|qpic\.cn|qq\.com)(?:[/:]|$)/i.test(url))
+    return `https://${url.slice(7)}`
+  return url || (row.uin ? `https://q1.qlogo.cn/g?b=qq&nk=${row.uin}&s=100` : '')
+}
 const strokeFriendsLoading = ref(false)
 const strokeFriendsError = ref('')
 let strokeFriendsRequest = 0
@@ -43,6 +51,7 @@ function cancelStrokeFriends(clear = false) {
   strokeFriendsLoading.value = false
   if (clear) {
     strokeFriends.value = []
+    strokeAvatarErrors.value = new Set()
     strokeFriendsError.value = ''
   }
 }
@@ -79,11 +88,19 @@ async function loadStrokeFriends(forceSync = false) {
     const state = res.data.data
     if (!Array.isArray(state?.friends))
       throw new Error('好友名单返回格式无效')
-    const names = new Map<string, { gid: string, name: string }>()
+    const names = new Map<string, StrokeFriend>()
     for (const row of state.friends) {
       const gid = String(row?.gid || '')
-      if (/^[1-9]\d*$/.test(gid))
-        names.set(gid, { gid, name: String(row?.name || row?.nickname || row?.nickName || row?.remark || gid) })
+      if (/^[1-9]\d*$/.test(gid)) {
+        const friend: StrokeFriend = { gid, name: String(row?.name || row?.nickname || row?.nickName || row?.remark || gid) }
+        const avatarUrl = strokeFriendAvatar(row)
+        const ranchLevel = Number(row?.ranchLevel)
+        if (avatarUrl)
+          friend.avatarUrl = avatarUrl
+        if (Number.isSafeInteger(ranchLevel) && ranchLevel > 0)
+          friend.ranchLevel = ranchLevel
+        names.set(gid, friend)
+      }
     }
     strokeFriends.value = [...names.values()]
     syncing = state.syncing === true
@@ -474,13 +491,20 @@ onUnmounted(() => {
                 <p v-if="!strokeFriendsLoading && !strokeFriendsError && !strokeFriends.length" class="text-sm text-gray-500">
                   还没有好友名单，点上方「同步好友」从游戏拉取一次。
                 </p>
-                <div v-if="strokeFriends.length" class="max-h-64 grid gap-2 overflow-y-auto sm:grid-cols-2">
+                <div v-if="strokeFriends.length" class="max-h-64 flex flex-col gap-2 overflow-y-auto">
                   <button v-for="friend in strokeFriends" :key="friend.gid" type="button" class="min-w-0 flex items-center gap-2 border rounded-lg px-3 py-2 text-left text-sm transition" :class="(policy.strokeIncludeGids || []).includes(friend.gid) ? 'border-[var(--theme-primary)] bg-[color-mix(in_srgb,var(--theme-primary)_10%,transparent)]' : 'border-gray-200 hover:border-[var(--theme-primary)] dark:border-gray-700'" @click="toggleStrokeGid(friend.gid)">
                     <span class="grid h-5 w-5 shrink-0 place-items-center border rounded-full text-xs" :class="(policy.strokeIncludeGids || []).includes(friend.gid) ? 'border-[var(--theme-primary)] bg-[var(--theme-primary)] text-white' : 'border-gray-300 text-transparent dark:border-gray-600'">
                       <span class="i-carbon-checkmark text-sm" />
                     </span>
-                    <span class="min-w-0 truncate">{{ friend.name }}</span>
-                    <span class="ml-auto shrink-0 text-xs text-gray-400">{{ friend.gid }}</span>
+                    <span class="h-10 w-10 flex shrink-0 items-center justify-center overflow-hidden rounded-full bg-gray-200 ring-1 ring-gray-100 dark:bg-gray-600 dark:ring-gray-700">
+                      <img v-if="friend.avatarUrl && !strokeAvatarErrors.has(friend.gid)" :src="friend.avatarUrl" alt="" class="h-full w-full object-cover" loading="lazy" @error="strokeAvatarErrors.add(friend.gid)">
+                      <span v-else class="i-carbon-user text-gray-400" />
+                    </span>
+                    <span class="min-w-0 flex-1">
+                      <span class="block truncate" :title="friend.name">{{ friend.name }}</span>
+                      <span class="block break-all text-xs text-gray-400">GID: {{ friend.gid }}</span>
+                    </span>
+                    <span class="ml-auto shrink-0 text-xs text-gray-500 dark:text-gray-400">{{ friend.ranchLevel ? `牧场 Lv.${friend.ranchLevel}` : '牧场等级未知' }}</span>
                   </button>
                 </div>
                 <p class="text-xs text-gray-500">

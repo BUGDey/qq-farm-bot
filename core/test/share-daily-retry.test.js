@@ -11,6 +11,7 @@ test('daily share retries after a temporarily unavailable check without reconnec
   const originalCache = new Map();
   let now = new NativeDate(2026, 8, 16, 0, 0, 0).getTime();
   let checkCount = 0;
+  const calls = [];
 
   class FakeDate extends NativeDate {
     constructor(...args) {
@@ -32,12 +33,13 @@ test('daily share retries after a temporarily unavailable check without reconnec
     globalThis.Date = FakeDate;
     stubModule(networkPath, {
       sendMsgAsync: async (_service, method) => {
+        calls.push(method);
         if (method === 'CheckCanShare') {
           checkCount += 1;
           return { body: { can_share: checkCount > 1 } };
         }
         if (method === 'ReportShare') return { body: { success: true } };
-        if (method === 'ClaimShareReward') return { body: { success: true, items: [] } };
+        if (method === 'ClaimShareReward') return { body: { items: [{ id: '80021', count: '5' }] } };
         throw new Error(`unexpected method: ${method}`);
       },
     });
@@ -63,10 +65,18 @@ test('daily share retries after a temporarily unavailable check without reconnec
     assert.equal(await performDailyShare(), false);
     assert.equal(getShareDailyState().doneToday, false);
 
-    now += 10 * 60 * 1000;
+    now += 10 * 60 * 1000 - 1;
+    assert.equal(await performDailyShare(), false);
+    assert.equal(checkCount, 1, '冷却期内应复用暂无入口的结果');
+    assert.equal(getShareDailyState().doneToday, false);
+
+    now += 1;
     assert.equal(await performDailyShare(), true);
     assert.equal(checkCount, 2);
     assert.equal(getShareDailyState().doneToday, true);
+    assert.deepEqual(calls, ['CheckCanShare', 'CheckCanShare', 'ReportShare', 'ClaimShareReward']);
+    assert.equal(await performDailyShare(), false);
+    assert.equal(checkCount, 2, '当天完成后不再检查');
   } finally {
     globalThis.Date = NativeDate;
     delete require.cache[sharePath];

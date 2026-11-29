@@ -49,6 +49,10 @@ test('week and year cards display their own units', () => {
   assert.equal(renderPreview({ type: 'time', durationValue: 1, durationUnit: 'year', durationMs: 31536000000 }), '加时卡 · 1 年')
 })
 
+test('quarter card displays its original three-month unit', () => {
+  assert.equal(renderPreview({ type: 'time', durationValue: 1, durationUnit: 'quarter', durationMs: 7776000000 }), '加时卡 · 1 季')
+})
+
 test('hour card still displays 小时', () => {
   assert.equal(renderPreview({ type: 'time', durationValue: 6, durationUnit: 'hour', durationMs: 21600000 }), '加时卡 · 6 小时')
 })
@@ -56,6 +60,12 @@ test('hour card still displays 小时', () => {
 test('permanent and quota cards keep their wording', () => {
   assert.equal(renderPreview({ type: 'time', isPermanent: true, durationValue: 0, durationUnit: 'day' }), '加时卡 · 永久')
   assert.equal(renderPreview({ type: 'quota', value: 3 }), '额度卡 · +3 个账号')
+})
+
+test('temporary quota preview includes its validity and legacy quota keeps its display', () => {
+  assert.equal(renderPreview({ type: 'quota', value: 3, durationUnit: 'month' }), '额度卡 · +3 额度 · 1 个月')
+  assert.equal(renderPreview({ type: 'quota', value: 2, durationUnit: 'quarter' }), '额度卡 · +2 额度 · 1 季')
+  assert.equal(renderPreview({ type: 'quota', value: 1, durationUnit: 'permanent' }), '额度卡 · +1 额度 · 永久')
 })
 
 test('Login.vue imports formatCardValue from stores/user', () => {

@@ -218,6 +218,9 @@ function createRuntimeEngine(options = {}) {
         getAccounts: store.getAccounts,
         addOrUpdateAccount: store.addOrUpdateAccount,
         resolveWorkerControls: () => engine,
+        isAccountOnline: id => !!workers[String(id)] && !workers[String(id)].stopping
+            && (workers[String(id)].connectionState === 'online'
+                || workers[String(id)].status?.connection?.connected === true),
         log,
         addAccountLog
     });
@@ -233,6 +236,7 @@ function createRuntimeEngine(options = {}) {
         workers,
         globalLogs,
         store,
+        userStore: require('../models/user-store'),
         log,
         addAccountLog,
         normalizeStatusForPanel,
@@ -243,6 +247,7 @@ function createRuntimeEngine(options = {}) {
         getAccounts: store.getAccounts,
         deleteAccount: store.deleteAccount,
         scheduleAutoRelogin: autoCodeRefresh.scheduleRelogin,
+        cancelAutoRelogin: id => autoCodeRefresh.cancelRelogin(id, { online: true }),
         refreshAccountCode: autoCodeRefresh.refreshAccountCode,
         updateSystemClientVersion: (clientVersion) => {
             const value = String(clientVersion || '').trim();
@@ -266,6 +271,7 @@ function createRuntimeEngine(options = {}) {
     const {
         startWorker,
         startAccountWorker,
+        assertAccountStartAllowed,
         stopWorker,
         stopAccountWorker,
         detachAllWorkers,
@@ -295,6 +301,7 @@ function createRuntimeEngine(options = {}) {
         addAccountLog,
         nextConfigRevision,
         broadcastConfigToWorkers,
+        assertAccountStartAllowed,
         startWorker: launchWorker,
         stopWorker: managed ? stopAccountWorker : stopWorker,
         restartWorker,
@@ -363,11 +370,16 @@ function createRuntimeEngine(options = {}) {
                         accountId: String(acc.id), accountName: acc.name
                     });
                 }
-                if (acc.platform === 'wx' && acc.loginBuffer) {
-                    const refreshed = await autoCodeRefresh.refreshAccountCode(acc.id, 'startup');
-                    if (!refreshed) launchWorker(acc);
-                } else {
-                    launchWorker(acc);
+                try {
+                    assertAccountStartAllowed(acc);
+                    if (acc.platform === 'wx' && acc.loginBuffer) {
+                        const refreshed = await autoCodeRefresh.refreshAccountCode(acc.id, 'startup');
+                        if (!refreshed) await launchWorker(acc);
+                    } else {
+                        await launchWorker(acc);
+                    }
+                } catch (error) {
+                    log('系统', `账号 ${acc.name || acc.id} 启动被阻止: ${error.message}`, { accountId: String(acc.id) });
                 }
                 launchedInBatch += 1;
                 if (launchedInBatch >= resourcePolicy.workerStartConcurrency) {
@@ -415,7 +427,12 @@ function createRuntimeEngine(options = {}) {
             const accounts = (store.getAccounts() || {}).accounts || [];
             for (const account of accounts) {
                 const session = findAccountSession(sessions || [], account);
-                if (session || shouldAutoStart) launchWorker(account);
+                if (session || shouldAutoStart) {
+                    try { await launchWorker(account); }
+                    catch (error) {
+                        log('系统', `账号 ${account.name || account.id} 启动被阻止: ${error.message}`, { accountId: String(account.id) });
+                    }
+                }
             }
         } else if (shouldAutoStart) {
             await startAllAccounts();
@@ -448,6 +465,7 @@ function createRuntimeEngine(options = {}) {
         startAllAccounts,
         stopAllAccounts,
         broadcastConfigToWorkers,
+        assertAccountStartAllowed,
         startWorker: launchWorker,
         stopWorker: managed ? stopAccountWorker : stopWorker,
         restartWorker,

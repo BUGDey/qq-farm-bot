@@ -65,7 +65,7 @@ test('daily claim matches the decrypted HAR and shares one mutation across calle
     const service = loadService();
     const { shareUnclaimed: _optionalShareUnclaimed, ...normalized } = service.normalizeSweetPotato({ activity, sweet_potato: before }, startTime);
     assert.deepEqual(normalized,
-        { active: true, settlement: false, startTime: startTime * 1000, endTime: endTime * 1000, phase: 'active', seedClaimed: false, canClaimSeed: true, shared: false, canShare: true, boost: 0, commission: 0, commissionCount: 0, purchaseLogUnread: false, coins: 0, priceRateBp: 10000, price: 81 });
+        { active: true, settlement: false, startTime: startTime * 1000, endTime: endTime * 1000, phase: 'active', seedClaimed: false, canClaimSeed: true, shared: false, shareClaimed: false, shareAt: 0, canShare: true, boost: 0, commission: 0, commissionCount: 0, purchaseLogUnread: false, coins: 0, capacity: 10000, priceRateBp: 0, price: 81 });
     const result = await Promise.all([service.claimSweetPotatoSeeds(), service.operateSweetPotato('claim')]);
     assert.deepEqual(result, [{ changed: true, count: 28 }, { ok: true, changed: true, count: 28 }]);
     assert.equal(queries, 1);
@@ -121,7 +121,8 @@ test('market validates active phase, inventory locks, quote, quota, exchange lim
         activity: { ...activity, settle_start_time: settleTime },
         sweet_potato: {
             claims: { shared }, coins: balance, bonus_price: 19,
-            red_dots: { share_unclaimed: !shared }, pending_commission_coin: commission,
+            ...(shared ? { share: { bonus: 19, timestamp: startTime } } : {}),
+            actions: { field_1: 1, field_2: 0, field_3: 0 }, pending_commission_coin: commission,
             pending_commission_count: commission ? 1 : 0,
         },
     });
@@ -144,7 +145,7 @@ test('market validates active phase, inventory locks, quote, quota, exchange lim
             result = { shop: { base_price: automatic && Number(gid) === 200 ? 200 : 81, boost_value: 19, owner: { gid }, remain_quota: 1 }, can_sell: true };
         } else if (cmd === 97) {
             field = 'maple_market_get_goods_list';
-            result = { goods: [{ goods_id: 1, activity_coin_price: 80, limit_type: 2, limit_times: 1, exchangeable: true }], activity_coin: balance };
+            result = { goods: [{ goods_id: 1, activity_coin_price: 80, limit_type: 2, limit_times: 1 }], activity_coin: balance };
         } else if (cmd === 95) {
             field = 'maple_market_get_purchase_log';
             result = { records: [{ timestamp: startTime, sold_count: 2, commission: 10 }] };
@@ -160,10 +161,10 @@ test('market validates active phase, inventory locks, quote, quota, exchange lim
                 field = 'maple_market_exchange';
                 assert.equal(Buffer.from(request).toString('hex'), '08dc8590c6071060a20c0408011001');
                 balance -= 80;
-                result = { activity_coin_cost: 80, activity_coin: balance, items: [{ id: 204013, count: 1 }] };
+                result = { activity_coin_cost: 80, activity_coin: balance, exchange_count: 1, exchanged: 1, items: [{ id: 204013, count: 1 }] };
             } else {
                 assert.equal(cmd, 99);
-                assert.equal(Buffer.from(request).toString('hex'), '08dc8590c6071063');
+                assert.equal(Buffer.from(request).toString('hex'), '08dc8590c6071063ba0c00');
                 field = 'maple_market_claim_commission';
                 balance += commission;
                 result = { claimed_coin: commission, claimed_count: 1, activity_coin: balance };
@@ -228,10 +229,13 @@ test('automatic sharing sends real cmd98 and ShareService 28/2017 with protobuf 
             let clock = startTime * 1000, allowed = true;
             t.mock.method(Date, 'now', () => clock);
             t.mock.method(network, 'isConnected', () => true);
+            const utils = require('../src/utils/utils');
+            t.mock.method(utils, 'getServerTimeSec', () => Math.floor(clock / 1000));
             const calls = [], reports = [];
             let shared = scenario === 'completed';
+            let shareAt = shared ? Math.floor(clock / 1000) : 0;
             const node = () => ({ activity, sweet_potato: { claims: { shared }, base_price: 81, bonus_price: shared ? 19 : 0,
-                ...(scenario === 'missing red dot' ? {} : { red_dots: { share_unclaimed: scenario !== 'explicit false' && !shared } }) } });
+                ...(shareAt ? { share: { bonus: 19, timestamp: shareAt } } : {}), actions: { field_1: 1, field_2: 0, field_3: 0 } } });
             t.mock.method(network, 'sendMsgAsync', async (service, method, request, timeout, options) => {
                 ranchSession.assertAllowed();
                 calls.push(method);
@@ -245,6 +249,7 @@ test('automatic sharing sends real cmd98 and ShareService 28/2017 with protobuf 
                     assert.equal(Number(decoded.field_1), 28);
                     assert.equal(Number(decoded.field_4), 2017);
                     if (scenario === 'report error') throw new Error('mock ReportShare timeout');
+                    shareAt = Math.floor(clock / 1000);
                     return { body: types.ReportShareReply.encode({}).finish() };
                 }
                 assert.equal(service, 'gamepb.activitypb.ActivityService');
@@ -264,7 +269,7 @@ test('automatic sharing sends real cmd98 and ShareService 28/2017 with protobuf 
                 assert.ok(decoded.maple_market_share_boost);
                 shared = true;
                 return { body: types.ActivityOperateReply.encode({ id: 2026111708, cmd: scenario === 'bad receipt' ? 97 : 98,
-                    group: node(), maple_market_share_boost: { boost_value: 19, final_price: 100 } }).finish() };
+                    group: node(), maple_market_share_boost: { price: 100, field_3: 7, shop: { gid: 100, share_key: 'test' } } }).finish() };
             });
             // Reload both services so the share helper captures this test's mocked transport.
             delete require.cache[modulePath]; delete require.cache[sharePath];
@@ -278,26 +283,25 @@ test('automatic sharing sends real cmd98 and ShareService 28/2017 with protobuf 
                 await background;
             };
             await run(); clock += 61_000; await run();
-            if (['enabled', 'missing red dot', 'report error'].includes(scenario)) {
-                assert.deepEqual(calls, ['GetGroup', 'Operate', 'CheckCanShare', 'ReportShare', ...(scenario === 'report error' ? ['GetGroup'] : [])]);
+            if (['enabled', 'missing red dot', 'explicit false', 'bad receipt'].includes(scenario)) {
+                assert.deepEqual(calls, ['GetGroup', 'Operate', 'CheckCanShare', 'ReportShare', 'GetGroup']);
                 assert.equal(reports.length, 1);
-                if (scenario === 'report error') assert.equal(reports[0][2], true);
-                assert.match(reports[0][1], scenario === 'report error' ? /mock ReportShare timeout/ : /分享暴击成功/);
+                assert.match(reports[0][1], /分享暴击成功/);
+                assert.notEqual(reports[0][2], true);
+            } else if (scenario === 'report error') {
+                assert.deepEqual(calls, ['GetGroup', 'Operate', 'CheckCanShare', 'ReportShare', 'GetGroup', 'GetGroup']);
+                assert.equal(reports.length, 1);
+                assert.equal(reports[0][2], true);
+                assert.match(reports[0][1], /mock ReportShare timeout/);
             } else if (scenario === 'disabled' || scenario === 'master disabled') {
                 assert.deepEqual(calls, []); assert.deepEqual(reports, []);
             } else if (scenario === 'cancelled') {
                 assert.deepEqual(calls, ['GetGroup']); assert.deepEqual(reports, []);
             } else if (scenario === 'completed') {
-                assert.deepEqual(calls, ['GetGroup']); assert.equal(reports.length, 1);
-            } else if (scenario === 'explicit false') {
-                assert.deepEqual(calls, ['GetGroup', 'GetGroup']);
+                assert.deepEqual(calls, ['GetGroup']); assert.deepEqual(reports, []);
             } else if (scenario === 'read error') {
                 assert.deepEqual(calls, ['GetGroup', 'GetGroup']);
                 assert.ok(reports.every(row => row[1] === 'mock read timeout' && row[2] === true));
-            } else {
-                assert.equal(calls.filter(method => method === 'Operate').length, 1);
-                assert.ok(!calls.includes('ReportShare'));
-                assert.ok(reports.some(row => /待核对/.test(row[1]) && row[2] === true));
             }
         });
     }

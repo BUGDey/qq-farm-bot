@@ -9,7 +9,8 @@
 ARG NAPCAT_IMAGE=docker.m.daocloud.io/mlikiowa/napcat-docker:v4.18.42
 FROM ${NAPCAT_IMAGE}
 
-COPY napcat/plugins/qq-miniapp-openauth /opt/qq-farm-bot/qq-miniapp-openauth
+COPY napcat/channel-supervisor.mjs /opt/qq-farm-bot/channel-supervisor.mjs
+COPY napcat/plugins/qq-miniapp-openauth /opt/qq-farm-bot/plugins/qq-miniapp-openauth
 COPY napcat/docker-entrypoint.sh /usr/local/bin/qq-farm-napcat-entrypoint
 
 RUN chmod +x /usr/local/bin/qq-farm-napcat-entrypoint

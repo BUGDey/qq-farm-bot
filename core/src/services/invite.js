@@ -787,7 +787,7 @@ async function applyInviteList(items, options = {}) {
         // 之前申请过、超过 24 小时仍未通过：不再浪费每日次数
         results.push({
           uid, openid: openId, ok: false, skipped: true, poolSkipped: true,
-          error: '号池标记不可加：上次申请超过 24 小时未通过',
+          error: '号池标记不可加：分享链接已失效或申请已被拒绝',
         });
       } else if (poolStatus === 'pending') {
         // 24 小时内已申请过，等待通过即可，不重复发
@@ -849,7 +849,7 @@ async function applyInviteList(items, options = {}) {
           // 申请失败（链接失效、对方不可加等）：同步进号池，面板能看到原因；
           // 链接失效这类重试也没用的，直接标记为不可加，避免反复浪费每日次数
           try {
-            friendPool.markProfileError(uid, row.error, 'apply');
+            friendPool.markProfileError(uid, row.error, 'apply', { shareKey });
             if (isDeadLinkError(row.error)) friendPool.markDead(accountId, uid, `分享链接失效：${row.error}`);
           } catch (_) {
             // 号池写入失败不影响本条结果

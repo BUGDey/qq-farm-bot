@@ -59,6 +59,55 @@ function fixture(clock = Date.now, serverClock = clock, roster = {}) {
     return { service, session, calls, logs, automation, enable, setPolicy, own, friend, items, overrides, responses, setFriends: value => { friends = value; } };
 }
 
+test('notification wake only invalidates enabled own ranch, performs no RPC and clears across epoch', async () => {
+    let now = 10000;
+    const f = fixture(() => now);
+    const event = { type: 'gamepb.shoppb.RotationShopNotify' };
+    assert.equal(f.service.noteAutomationEvent(event), false);
+    f.enable('autoHelp');
+    assert.equal(f.service.noteAutomationEvent(event), false);
+    f.enable('autoCollect');
+    f.service.runAutomation = async () => ({ status: 'completed' });
+    await f.service.tickAutomation();
+    const before = f.service.getAutomationSchedule();
+    assert.ok(before.farm.nextAt > now + 1000);
+    assert.equal(f.service.noteAutomationEvent({ type: 'gamepb.shoppb.RotationShopNotifyExtra' }), false);
+    assert.equal(f.service.noteAutomationEvent(event), true);
+    assert.equal(f.service.noteAutomationEvent(event), false);
+    const after = f.service.getAutomationSchedule();
+    assert.equal(after.farm.nextAt, now + 1000);
+    assert.equal(after.help.nextAt, before.help.nextAt);
+    assert.equal(f.calls.length, 0);
+    f.session.reset();
+    now += 2000;
+    assert.equal(f.service.noteAutomationEvent(event), true);
+    assert.equal(f.service.getAutomationSchedule().farm.nextAt, now);
+    assert.equal(f.calls.length, 0);
+});
+
+test('service keeps an event arriving during a running patrol and coalesces subsequent events', async () => {
+    let now = 10000;
+    const f = fixture(() => now);
+    f.enable('autoCollect');
+    f.setPolicy({ farmMin: 60, farmMax: 60 });
+    let finish;
+    f.service.runAutomation = () => new Promise(resolve => { finish = resolve; });
+    const job = f.service.tickAutomation();
+    const event = { type: 'gamepb.homesteadpb.FacilitiesNotify' };
+    assert.equal(f.service.noteAutomationEvent(event), true);
+    now = 10500;
+    assert.equal(f.service.noteAutomationEvent(event), false);
+    finish({ status: 'completed' });
+    await job;
+    assert.equal(f.service.getAutomationSchedule().farm.nextAt, 11000);
+    assert.equal(f.calls.length, 0);
+    now = 11000;
+    f.service.runAutomation = async () => ({ status: 'completed' });
+    await f.service.tickAutomation();
+    assert.equal(f.service.noteAutomationEvent(event), true);
+    assert.equal(f.service.getAutomationSchedule().farm.nextAt, 31000);
+});
+
 test('QQ ranch patrol yields to queued farm work and resumes at the next roster batch', async () => {
     const seeds = Array.from({ length: 71 }, (_, i) => String(1000 + i));
     const f = fixture(Date.now, Date.now, { getPlatform: () => 'qq', getKnownFriendGids: () => seeds });

@@ -779,7 +779,7 @@ function startAdminServer(dataProvider) {
     updateRuntimeConfig,
   });
   registerAdminQrLoginRoutes({ app });
-  registerAdminNapcatLoginRoutes({ app });
+  registerAdminNapcatLoginRoutes({ app, getAccountsForUser });
   // App（farm-mobile）扫码登录任务：snake_case 任务协议 + /qr 出图，与网页面板路由并存
   registerMobileLoginCompatRoutes({ app, requireAdminToken });
   registerAdminProxyRoutes({ app, logger: adminLogger });

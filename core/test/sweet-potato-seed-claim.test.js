@@ -7,7 +7,7 @@ const proto = require('../src/utils/proto');
 const { SWEET_POTATO_WINDOW: window, isSweetPotatoActive } = require('../src/config/sweet-potato');
 
 // Real protobuf round trips, with an isolated service and no socket/account/store.
-async function harness({ seedClaimed = false, redDots, settlement = false, receipt = 'ok', config = {}, settings = { sweet_potato_seed_claim: true } } = {}) {
+async function harness({ seedClaimed = false, actions, settlement = false, receipt = 'ok', config = {}, settings = { sweet_potato_seed_claim: true } } = {}) {
     await proto.loadProto();
     const { types } = proto;
     let now = (window.startTime + 60) * 1000;
@@ -16,7 +16,7 @@ async function harness({ seedClaimed = false, redDots, settlement = false, recei
     const activity = { id: 2026111708, visible: true, start_time: window.startTime, end_time: window.endTime,
         ...(settlement ? { settle_start_time: window.startTime } : {}) };
     const node = () => ({ activity, sweet_potato: { claims: { seed_claimed: seedClaimed },
-        ...(redDots === undefined ? {} : { red_dots: redDots }) } });
+        ...(actions === undefined ? {} : { actions }) } });
     const hooks = { onRead: null, onWrite: null };
     const network = {
         isConnected: () => connected,
@@ -73,14 +73,15 @@ async function harness({ seedClaimed = false, redDots, settlement = false, recei
     };
 }
 
-test('real protobuf omitted seed red dots differ from explicit false and follow claim state', async () => {
-    for (const [redDots, seedClaimed, settlement, expected] of [
+test('real protobuf recent action numbers never gate seed claims', async () => {
+    for (const [actions, seedClaimed, settlement, expected] of [
         [undefined, false, false, true], [{}, false, false, true],
-        [{ seed_unclaimed: true }, false, false, true], [{ seed_unclaimed: false }, false, false, false],
-        [undefined, true, false, false], [{ seed_unclaimed: true }, true, false, false],
-        [undefined, false, true, false], [{ seed_unclaimed: true }, false, true, false],
+        [{ field_1: 1, field_2: 0, field_3: 0 }, false, false, true],
+        [{ field_1: 0, field_2: 0, field_3: 0 }, false, false, true],
+        [undefined, true, false, false], [{ field_1: 1 }, true, false, false],
+        [undefined, false, true, false], [{ field_1: 1 }, false, true, false],
     ]) {
-        const h = await harness({ redDots, seedClaimed, settlement });
+        const h = await harness({ actions, seedClaimed, settlement });
         assert.equal(h.normalized().canClaimSeed, expected);
         await h.run();
         assert.equal(h.writes(), expected ? 1 : 0);
@@ -93,14 +94,17 @@ test('real protobuf omitted seed red dots differ from explicit false and follow 
     }
 });
 
-test('protobuf bool defaults are inherited while explicit false is an own field', async () => {
+test('literal action wire preserves numeric zero and does not create permission bools', async () => {
     await proto.loadProto();
-    const type = proto.getRoot().lookupType('gamepb.activitypb.MapleMarketRedDots');
-    const missing = type.decode(type.encode({}).finish());
-    const explicitFalse = type.decode(type.encode({ seed_unclaimed: false }).finish());
-    assert.equal(missing.seed_unclaimed, false);
-    assert.equal(Object.hasOwn(missing, 'seed_unclaimed'), false);
-    assert.equal(Object.hasOwn(explicitFalse, 'seed_unclaimed'), true);
+    const type = proto.getRoot().lookupType('gamepb.activitypb.MapleMarketActionSlot');
+    const slot = type.decode(Buffer.from('080110001800', 'hex'));
+    assert.equal(Number(slot.field_1), 1);
+    assert.equal(Number(slot.field_2), 0);
+    assert.equal(Number(slot.field_3), 0);
+    assert.ok(Object.hasOwn(slot, 'field_2'));
+    assert.ok(Object.hasOwn(slot, 'field_3'));
+    assert.equal(slot.seed_unclaimed, undefined);
+    assert.equal(slot.share_unclaimed, undefined);
 });
 
 test('seed runner respects action switch, master switch, connectivity and cancellation', async () => {
@@ -136,7 +140,7 @@ test('bad receipts and uncertain writes keep the existing 300 second duplicate-w
 });
 
 test('concurrent seed callers share a single mutation', async () => {
-    const h = await harness({ redDots: {} });
+    const h = await harness({ actions: {} });
     const [first, second] = await Promise.all([h.claim(), h.claim()]);
     assert.equal(first.changed, true); assert.equal(second.changed, true);
     assert.equal(h.writes(), 1);

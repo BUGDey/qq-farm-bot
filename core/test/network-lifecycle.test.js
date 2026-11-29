@@ -99,6 +99,28 @@ function fixture({ runtimeInit, pacing, sceneScheduling = false, sceneReply, cli
   return { network, sceneSession, tasks, sockets, logs, debugLogs, crypto, login, advance: ms => { now += ms; }, flush };
 }
 
+test('ranch notifications decode only the envelope and known ItemNotify currency fields', async () => {
+  const f = fixture();
+  await f.login();
+  const received = [];
+  f.network.networkEvents.on('ranchAutomationInvalidate', event => received.push(event));
+  const frame = (type, body) => Buffer.from(JSON.stringify({ meta: { message_type: 3 }, body: Buffer.from(JSON.stringify({ message_type: type, body })) }));
+  for (const type of ['gamepb.shoppb.RotationShopNotify', 'gamepb.homesteadpb.FacilitiesNotify']) {
+    // Invalid inner JSON proves no unknown notification codec is invoked.
+    f.network.ingestFrame(frame(type, Buffer.from([255, 255])));
+  }
+  for (const type of ['gamepb.shoppb.OtherNotify', 'fake.gamepb.shoppb.RotationShopNotify', 'gamepb.homesteadpb.FacilitiesNotifyExtra']) f.network.ingestFrame(frame(type, Buffer.from([255])));
+  for (const [id, delta] of [[7002, 1], [1008, 2], [7002, 0], [1008, -1], [1007, 1]]) {
+    f.network.ingestFrame(frame('gamepb.itempb.ItemNotify', Buffer.from(JSON.stringify({ items: [{ item: { id, count: 20 }, delta }] }))));
+  }
+  assert.equal(received.length, 4);
+  assert.equal(received[0].type, 'gamepb.shoppb.RotationShopNotify');
+  assert.equal(received[1].type, 'gamepb.homesteadpb.FacilitiesNotify');
+  assert.equal(received[2].id, 7002);
+  assert.equal(received[3].id, 1008);
+  f.network.stopNetwork();
+});
+
 test('business deadline retires connection and never sends queued work on uncertain session', async () => {
   const f = fixture(); const socket = await f.login();
   const first = f.network.sendMsgAsync('fixture', 'Slow', Buffer.from('{}'));

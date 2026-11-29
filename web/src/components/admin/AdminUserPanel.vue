@@ -90,7 +90,7 @@ function openEdit(user: User) {
     password: '',
     role: user.role === 'super_admin' ? 'super_admin' : 'user',
     // -1 表示不限额度，原样回填，避免编辑时被悄悄改成 99
-    accountLimit: user.accountLimit ?? 2,
+    accountLimit: user.baseAccountLimit ?? user.accountLimit ?? 2,
     expiresAt: user.subscription?.expiresAt
       ? new Date(user.subscription.expiresAt).toISOString().slice(0, 16)
       : '',

@@ -163,6 +163,8 @@ function registerAdminUserRoutes({
           session.subscription = result.user.subscription;
           session.card = result.user.subscription;
           session.accountLimit = result.user.accountLimit;
+          session.baseAccountLimit = result.user.baseAccountLimit ?? result.user.accountLimit;
+          session.quotaGrants = result.user.quotaGrants || [];
           session.role = result.user.role;
           session.vip = result.user.vip === true;
         },
@@ -253,6 +255,8 @@ function registerAdminUserRoutes({
           session.subscription = result.subscription;
           session.card = result.subscription;
           session.accountLimit = result.accountLimit;
+          session.baseAccountLimit = result.user?.baseAccountLimit ?? result.accountLimit;
+          session.quotaGrants = result.user?.quotaGrants || [];
           session.vip = result.user?.vip === true;
         },
       );

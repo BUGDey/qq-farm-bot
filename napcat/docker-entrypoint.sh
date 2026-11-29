@@ -19,7 +19,7 @@ fi
 
 rm -rf /app/napcat/plugins/qq-miniapp-openauth
 mkdir -p /app/napcat/plugins
-cp -a /opt/qq-farm-bot/qq-miniapp-openauth /app/napcat/plugins/
+cp -a /opt/qq-farm-bot/plugins/qq-miniapp-openauth /app/napcat/plugins/
 
 if ! grep -Fq '"qq-miniapp-openauth"' /app/napcat/napcat.mjs; then
   grep -Fq '"napcat-plugin-qce"' /app/napcat/napcat.mjs || {
@@ -44,8 +44,12 @@ else
 fi
 mv "$plugins_config.tmp" "$plugins_config"
 
+# 同一容器内的 supervisor 仅管理自己创建的授权器进程组。
+# 插件只投递经过校验的 QQ 号，数据库恢复必须等旧 QQ 完全退出。
+export NAPCAT_CHANNEL_SUPERVISED=1
+
 # NapCat 启动时会往 os.tmpdir() 建 napcat-plugin-uploads；容器里提前建好，避免只读/受限 /tmp 时直接退出。
 mkdir -p "${TMPDIR:-/tmp}/napcat-plugin-uploads" 2>/dev/null || true
 
-# 容器内不再做自重启：定时重启由宿主机 cron 调用 tools/napcat-cron-restart.sh 完成。
-exec bash /app/entrypoint.sh "$@"
+# 定时维护仍由宿主机 cron 完成；supervisor 仅处理本通道明确的快速登录冷恢复。
+exec node /opt/qq-farm-bot/channel-supervisor.mjs "$@"

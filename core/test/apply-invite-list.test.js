@@ -74,6 +74,11 @@ function createFakePool(seed = {}) {
       if (Number(extra.level) > 0) entry.level = Number(extra.level);
     },
     profiles: new Map(),
+    profileErrors: [],
+    markProfileError(uid, message, kind, options = {}) {
+      this.profileErrors.push({ uid: String(uid), message, kind, shareKey: options.shareKey });
+      return items.has(String(uid));
+    },
     updateItemProfile(uid, extra = {}) {
       const key = String(uid);
       if (!items.has(key)) return false;
@@ -481,6 +486,9 @@ test('applyInviteList Enter 回包没有申请令牌时按失败处理', async (
   assert.equal(result.failed, 1);
   assert.match(result.results[0].error, /未返回好友申请令牌/);
   assert.equal(ctx.sent.filter(item => item.method === 'ApplyFriend').length, 0);
+  assert.deepEqual(ctx.pool.profileErrors, [{
+    uid: '501', message: 'Enter 回包未返回好友申请令牌', kind: 'apply', shareKey: 'k1',
+  }]);
 });
 
 test('applyInviteList 已是好友的 uid 直接跳过，不发申请也不查等级', async (t) => {

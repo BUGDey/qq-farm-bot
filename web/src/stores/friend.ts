@@ -15,6 +15,14 @@ export interface KnownFriendSettings {
   friendsListCacheTtlSec: number
 }
 
+export interface KnownFriendGidImportResult {
+  ok: boolean
+  addedCount: number
+  verifiedCount?: number
+  unconfirmed?: boolean
+  error?: string
+}
+
 export const useFriendStore = defineStore('friend', () => {
   const friends = ref<any[]>([])
   const loading = ref(false)
@@ -391,18 +399,58 @@ export const useFriendStore = defineStore('friend', () => {
     }
   }
 
-  async function batchAddKnownFriendGids(accountId: string, gids: number[]) {
-    if (!accountId || !gids || gids.length === 0)
-      return { ok: false, addedCount: 0 }
+  async function batchAddKnownFriendGids(accountId: string, gids: number[]): Promise<KnownFriendGidImportResult> {
+    const requestedId = String(accountId || '')
+    const uniqueGids = [...new Set((gids || []).map(Number).filter(gid => Number.isFinite(gid) && gid > 0))]
+    if (!requestedId || uniqueGids.length === 0)
+      return { ok: false, addedCount: 0, error: '请输入有效的 GID 列表' }
+    if (knownFriendSettingsSaving.value)
+      return { ok: false, addedCount: 0, error: '正在保存 GID，请等待本次操作完成' }
     knownFriendSettingsSaving.value = true
     try {
-      const res = await api.post('/api/friend-known-gids/batch-add', { gids }, {
-        headers: { 'x-account-id': accountId },
+      const res = await api.post('/api/friend-known-gids/batch-add', { gids: uniqueGids }, {
+        headers: { 'x-account-id': requestedId },
+        timeout: 60000,
+        skipErrorToast: true,
       })
-      if (res.data.ok) {
+      if (res.data.ok && isCurrentAccount(requestedId)) {
         applyKnownFriendSettings(res.data.data)
       }
-      return { ok: res.data.ok, addedCount: res.data.addedCount || 0 }
+      return {
+        ok: res.data.ok === true,
+        addedCount: Number(res.data.addedCount) || 0,
+        error: res.data.ok === true ? '' : res.data.error || 'GID 导入失败',
+      }
+    }
+    catch (error: any) {
+      const status = Number(error?.response?.status) || 0
+      if (status >= 400 && status < 500 && status !== 408)
+        return { ok: false, addedCount: 0, error: error?.response?.data?.error || 'GID 导入失败' }
+      // 写入可能已经完成：只读核对已保存列表，不自动重发导入。
+      try {
+        const check = await api.get('/api/friend-known-gids', {
+          headers: { 'x-account-id': requestedId },
+          timeout: 20000,
+          skipErrorToast: true,
+        })
+        const data = check.data?.data
+        if (check.data?.ok === true && Array.isArray(data?.knownFriendGids)) {
+          if (isCurrentAccount(requestedId))
+            applyKnownFriendSettings(data)
+          const savedGids = new Set(data.knownFriendGids.map(Number))
+          if (uniqueGids.every(gid => savedGids.has(gid)))
+            return { ok: true, addedCount: 0, verifiedCount: uniqueGids.length }
+        }
+      }
+      catch {
+        // 无法取得可靠回执时保留输入，交由用户核对，不误报成功或重复提交。
+      }
+      return {
+        ok: false,
+        addedCount: 0,
+        unconfirmed: true,
+        error: '导入结果暂未确认，请刷新已导入的 GID 列表核对，勿重复提交',
+      }
     }
     finally {
       knownFriendSettingsSaving.value = false

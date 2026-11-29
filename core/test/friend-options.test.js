@@ -125,12 +125,27 @@ test('deadline does not release a live scene RPC or permit duplicate refreshes',
     assert.equal(ranchStarted, true);
 });
 
-test('normalization keeps only GID/name, removes self, invalid rows, NPC and duplicate GIDs', () => {
+test('normalization keeps public friend metadata and removes invalid or duplicate GIDs', () => {
     assert.deepEqual(normalizeFriendOptions([
         { gid: 99, name: 'self' }, { gid: -1 }, { gid: 0 }, { gid: 'NaN' },
         { gid: 1, name: '小小农夫', level: 1 }, { gid: 2, name: 'Alice', avatar_url: 'secret' },
         { gid: 2, name: 'duplicate' }, { gid: '3', remark: 'Bob' }, { gid: 4 },
-    ], 99), [{ gid: '2', name: 'Alice' }, { gid: '3', name: 'Bob' }, { gid: '4', name: 'GID:4' }]);
+    ], 99), [{ gid: '2', name: 'Alice', avatarUrl: 'secret' }, { gid: '3', name: 'Bob' }, { gid: '4', name: 'GID:4' }]);
+});
+
+test('cached ranch metadata merges without RPC and never substitutes farm level', async () => {
+    let refreshes = 0;
+    const f = fixture(async () => { refreshes++; return [{ gid: 2, name: 'Alice', level: 88 }, { gid: 3, name: 'Bob', level: 66 }]; }, {
+        getCachedFriends: () => [{ gid: 2, avatar_url: 'https://example.com/avatar.png', big_farm_level: 12 }],
+    });
+    f.read(true); await settle();
+    assert.deepEqual(f.read().friends, [
+        { gid: '2', name: 'Alice', avatarUrl: 'https://example.com/avatar.png', ranchLevel: 12 },
+        { gid: '3', name: 'Bob' },
+    ]);
+    assert.equal(refreshes, 1);
+    f.scope({ accountId: 'B', gid: '100', epoch: 2, platform: 'qq' });
+    assert.deepEqual(f.read().friends, []);
 });
 
 function apiFixture({ gids = [1], failAt = 0, platform = 'qq', checkpoint } = {}) {
@@ -233,6 +248,7 @@ test('worker cached reads and refresh submission bypass an occupied scene and us
         require: name => {
             if (name.endsWith('ranch-session')) return { ranchSession: session };
             if (name.endsWith('friend-options')) return { createFriendOptionsSync };
+            if (name.endsWith('/ranch')) return { getRanchService: () => ({ getCachedFriendOptions: () => [] }) };
             if (name.endsWith('friend-api')) return { getAllFriends: async (...args) => { calls.push(args); return rpc.promise; } };
             throw Error(`unexpected dependency ${name}`);
         } };

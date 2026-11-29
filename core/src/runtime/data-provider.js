@@ -514,6 +514,8 @@ function createDataProvider(deps) {
                 delete acc.loginBuffer;
                 delete acc.refreshtoken;
                 delete acc.accesstoken;
+                delete acc.qqFriendOpenIds;
+                delete acc.napcatChannelId;
                 acc.credentialValidityHours = validityHours;
                 const credentialUpdatedAt = Number(acc.credentialUpdatedAt) || 0;
                 const createdAt = Number(acc.createdAt) || 0;
@@ -534,7 +536,8 @@ function createDataProvider(deps) {
             const id = resolveAccountId(ref);
             const account = findAccount(id || ref);
             if (!account) return false;
-            if (typeof scheduleAutoCodeRefresh === 'function') scheduleAutoCodeRefresh(account.id);
+            if (typeof deps.assertAccountStartAllowed === 'function') deps.assertAccountStartAllowed(account);
+            if (typeof scheduleAutoCodeRefresh === 'function') scheduleAutoCodeRefresh(account.id, { resumeStopped: true });
             // 手动启动 QQ 账号必然要重新扫码/填 Code，按用户约定从这次登录重新计时
             if (account.platform !== 'wx' && typeof store.clearAccountLogin === 'function') {
                 store.clearAccountLogin(account.id);
@@ -543,8 +546,7 @@ function createDataProvider(deps) {
                 const refreshed = await refreshAccountCode(account.id, 'manual_start');
                 if (refreshed) return true;
             }
-            startWorker(account);
-            return true;
+            return (await startWorker(account)) !== false;
         },
 
         stopAccount: (ref) => {
@@ -564,12 +566,13 @@ function createDataProvider(deps) {
             return true;
         },
 
-        restartAccount: (ref) => {
+        restartAccount: async (ref) => {
             const id = resolveAccountId(ref);
             const account = findAccount(id || ref);
             if (!account) return false;
-            restartWorker(account);
-            return true;
+            if (typeof deps.assertAccountStartAllowed === 'function') deps.assertAccountStartAllowed(account);
+            if (typeof scheduleAutoCodeRefresh === 'function') scheduleAutoCodeRefresh(account.id, { resumeStopped: true });
+            return (await restartWorker(account)) !== false;
         },
 
         isAccountRunning: (ref) => {

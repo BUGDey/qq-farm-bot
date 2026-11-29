@@ -9,24 +9,30 @@ message MapleMarketDailyState {
     bool shared = 2;
 }
 
-message MapleMarketRedDots {
-    bool seed_unclaimed = 1;
-    bool boost_unread = 2;
-    bool share_unclaimed = 3;
-    bool exchangeable = 4;
-    bool purchase_log_unread = 5;
-    bool commission_unclaimed = 6;
+message MapleMarketShareState {
+    int64 bonus = 1;
+    int64 field_2 = 2;
+    int64 timestamp = 3;
+    int64 field_4 = 4;
+}
+
+// Recent-action values are not permission flags or red dots.
+message MapleMarketActionSlot {
+    int64 field_1 = 1;
+    int64 field_2 = 2;
+    int64 field_3 = 3;
 }
 
 message ActivityBodyMapleMarket {
     MapleMarketDailyState daily_state = 1;
+    MapleMarketShareState share = 2;
     int64 activity_coin = 3;
-    MapleMarketRedDots red_dots = 4;
+    MapleMarketActionSlot actions = 4;
     int64 base_price = 5;
     int64 boost_value = 6;
-    int64 price_rate_bp = 7;
+    int64 capacity = 7;
     int64 pending_commission_coin = 11;
-    int64 pending_commission_count = 13;
+    int64 commission_flag = 13;
 }
 
 message MapleMarketClaimSeedReq {}
@@ -77,9 +83,11 @@ message MapleMarketGoods {
     int64 activity_coin_price = 2;
     int32 limit_type = 3;
     int64 limit_times = 4;
-    int64 purchased_daily = 5;
-    int64 purchased_total = 6;
-    bool exchangeable = 7;
+    // Fields 5 and 7 have no verified business meaning; keep their wire values.
+    int64 field_5 = 5;
+    // Cumulative exchanges for this offer (cmd 97), independent of field 5.
+    int64 exchanged = 6;
+    int64 field_7 = 7;
 }
 
 message MapleMarketGetGoodsListReq {}
@@ -98,8 +106,10 @@ message MapleMarketExchangeRsp {
     int64 activity_coin_cost = 1;
     repeated corepb.Item items = 2;
     int64 activity_coin = 3;
-    int64 purchased_daily = 4;
-    int64 purchased_total = 5;
+    // The requested count in this receipt, not a daily-used counter.
+    int64 exchange_count = 4;
+    // Cumulative exchanges after this receipt (matches cmd 97 field 6).
+    int64 exchanged = 5;
 }
 
 message MapleMarketGetPurchaseLogReq {}
@@ -126,13 +136,22 @@ message MapleMarketClaimCommissionRsp {
 }
 
 message MapleMarketShareBoostReq {}
+message MapleMarketSelfShop {
+    int64 gid = 1;
+    string share_key = 2;
+    string avatar = 3;
+    int64 level = 4;
+    bytes field_5 = 5;
+}
 message MapleMarketShareBoostRsp {
     corepb.Item seed = 1;
-    int64 boost_value = 2;
-    int64 final_price = 3;
-    int64 price_rate_bp = 5;
-    bool boosted = 6;
+    int64 price = 2;
+    int64 field_3 = 3;
+    MapleMarketSelfShop shop = 4;
+    int64 field_5 = 5;
+    int64 field_6 = 6;
 }
+message MapleMarketClaimCommissionReq {}
 
 message MapleMarketOperateRequest {
     int64 id = 1;
@@ -144,4 +163,5 @@ message MapleMarketOperateRequest {
     MapleMarketExchangeReq maple_market_exchange = 196;
     MapleMarketGetGoodsListReq maple_market_get_goods_list = 197;
     MapleMarketShareBoostReq maple_market_share_boost = 198;
+    MapleMarketClaimCommissionReq maple_market_claim_commission = 199;
 }

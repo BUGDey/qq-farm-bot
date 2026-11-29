@@ -648,19 +648,34 @@ function parseBatchGids(input: string): number[] {
 }
 
 async function handleBatchAddKnownFriendGids() {
-  if (!currentAccountId.value)
+  if (!currentAccountId.value || knownFriendSettingsSaving.value)
     return
-  const gids = parseBatchGids(batchGidInput.value)
+  const accountId = currentAccountId.value
+  const submittedInput = batchGidInput.value
+  const gids = parseBatchGids(submittedInput)
   if (gids.length === 0) {
     toast.error('请输入有效的 GID 列表')
     return
   }
-  const result = await friendStore.batchAddKnownFriendGids(currentAccountId.value, gids)
+  const result = await friendStore.batchAddKnownFriendGids(accountId, gids)
+  if (String(currentAccountId.value) !== String(accountId))
+    return
   if (result.ok) {
-    batchGidInput.value = ''
-    showBatchAddGidModal.value = false
-    await refreshFriendsAfterKnownGidChange()
-    toast.success(`已批量添加 ${result.addedCount} 个 GID`)
+    if (batchGidInput.value === submittedInput) {
+      batchGidInput.value = ''
+      showBatchAddGidModal.value = false
+    }
+    // 导入只保存 GID；整表资料同步单独由「刷新列表」触发，避免慢查询误报导入失败。
+    if (result.verifiedCount !== undefined)
+      toast.success(`已核对 ${result.verifiedCount} 个 GID 均在导入列表中，无需重复导入；可点击「刷新列表」同步资料`)
+    else
+      toast.success(`已批量添加 ${result.addedCount} 个 GID，可点击「刷新列表」同步好友资料`)
+  }
+  else if (result.unconfirmed) {
+    toast.warning(result.error || '导入结果暂未确认，请刷新 GID 列表核对')
+  }
+  else {
+    toast.error(result.error || 'GID 导入失败')
   }
 }
 </script>

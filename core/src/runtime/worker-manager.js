@@ -28,6 +28,7 @@ function createWorkerManager(deps) {
         getAccounts,
         deleteAccount,
         scheduleAutoRelogin,
+        cancelAutoRelogin,
         refreshAccountCode,
         updateSystemClientVersion,
         onStatusSync,
@@ -48,6 +49,50 @@ function createWorkerManager(deps) {
     const resourceMonitor = createResourceMonitor();
     const restartHistory = new Map();
     const credentialRefreshes = new Map();
+    const startReservations = new Map();
+    const accountOwner = account => String(account?.owner || '').trim() || String(account?.username || '').trim();
+
+    // Resolve ownership and quota from server stores on every check, including after async waits.
+    function assertAccountStartAllowed(account) {
+        const accounts = getAccounts()?.accounts || [];
+        const latest = accounts.find(row => String(row.id) === String(account?.id)) || account;
+        const owner = accountOwner(latest);
+        if (!owner || !deps.userStore) return latest;
+        const user = deps.userStore.getUserByName(owner);
+        if (!user) throw new Error('账号所属用户不存在，无法启动');
+        const occupied = new Set([...Object.keys(workers), ...startReservations.keys()]);
+        occupied.delete(String(latest.id));
+        let count = 0;
+        for (const id of occupied) {
+            const stored = accounts.find(row => String(row.id) === id);
+            const current = stored || startReservations.get(id)?.account || workers[id];
+            if (accountOwner(current) === owner) count++;
+        }
+        const quota = deps.userStore.checkAccountConcurrencyQuota(user, count);
+        if (!quota.ok) {
+            const error = new Error(quota.error);
+            error.code = 'ACCOUNT_CONCURRENCY_QUOTA';
+            throw error;
+        }
+        return latest;
+    }
+
+    function reserveStart(account) {
+        const latest = assertAccountStartAllowed(account);
+        const reservation = { account: latest };
+        startReservations.set(String(latest.id), reservation);
+        return reservation;
+    }
+
+    function releaseStart(account, reservation) {
+        if (startReservations.get(String(account.id)) === reservation) startReservations.delete(String(account.id));
+    }
+
+    function reportStartError(account, error) {
+        log('系统', `账号 ${account.name || account.id} 启动被阻止: ${error.message}`, {
+            accountId: String(account.id), accountName: account.name, event: 'start_blocked'
+        });
+    }
     const permitQueue = [];
     const activePermits = new Map();
     let workerGeneration = 0;
@@ -197,20 +242,52 @@ function createWorkerManager(deps) {
         wrk.offlineReminderTriggered = true;
         const normalizedReason = cleanText(reason) || 'unknown';
         const offlineMs = wrk.disconnectedSince ? Date.now() - wrk.disconnectedSince : 0;
+        const isWechat = resolveAccountPlatform(accountId, wrk) === 'wx';
+        // Keep the event identity beyond confirmation: link generation can outlive recovery
+        // and another drop on this same worker must not revive the earlier delivery.
+        const reminderEvent = {};
+        wrk.offlineReminderEvent = reminderEvent;
+        const isReminderCurrent = () => isCurrentWorker(accountId, wrk) && !wrk.stopping
+            && wrk.offlineReminderTriggered && wrk.offlineReminderEvent === reminderEvent;
+        const canSend = async () => {
+            if (!isReminderCurrent()) return false;
+            try {
+                const status = await callWorkerApi(accountId, 'getRuntimeStatus', { _timeoutMs: 5000 });
+                if (!isReminderCurrent()) return false;
+                const connected = status?.connection?.connected;
+                if (connected === false) return true;
+                // Fresh online/unknown results invalidate delivery, never fall back to cache.
+                wrk.offlineReminderTriggered = false;
+                if (connected === true) {
+                    wrk.status = normalizeStatusForPanel({ ...wrk.status,
+                        connection: { ...wrk.status?.connection, connected: true } }, accountId, wrk.name);
+                    wrk.disconnectedSince = 0;
+                }
+            } catch {
+                if (isReminderCurrent()) wrk.offlineReminderTriggered = false;
+            }
+            return false;
+        };
 
         const sendReminder = () => {
             if (!isCurrentWorker(accountId, wrk)) return;
-            triggerOfflineReminder({
+            const delivery = triggerOfflineReminder({
                 accountId,
                 accountName: wrk.name,
                 username: wrk.username,
                 reason: normalizedReason,
-                offlineMs
+                offlineMs,
+                ...(isWechat ? { canSend } : {})
             });
-            if (!isCurrentWorker(accountId, wrk)) return;
-            if (action && message) {
-                addAccountLog(action, message, accountId, wrk.name, { reason: normalizedReason });
-            }
+            const recordDelivery = sent => {
+                if (sent === false || !isCurrentWorker(accountId, wrk)) return;
+                if (action && message) {
+                    addAccountLog(action, message, accountId, wrk.name, { reason: normalizedReason });
+                }
+            };
+            if (isWechat && delivery && typeof delivery.then === 'function') {
+                delivery.then(recordDelivery).catch(() => {});
+            } else recordDelivery(delivery);
         };
 
         // 微信账号开启了自动刷新 Code：掉线后几秒内可能自动恢复在线。
@@ -393,13 +470,18 @@ function createWorkerManager(deps) {
      */
     function startWorker(account, sessionId) {
         if (!account || !account.id) return false;
-        if (workers[account.id]) return false;
+        if (workers[account.id] || startReservations.has(String(account.id))) return false;
+        const reservation = reserveStart(account);
+        account = reservation.account;
         if (managed) {
-            return Promise.resolve(sessionId !== undefined ? sessionId : findAccountSessionSafe(account))
+            // Only session lookup may fall back; quota/start errors must not retry the launch.
+            const lookup = sessionId !== undefined ? sessionId : findAccountSessionSafe(account).catch(() => undefined);
+            return Promise.resolve(lookup)
                 .then((sid) => startWorkerNow(account, sid))
-                .catch(() => startWorkerNow(account, sessionId));
+                .finally(() => releaseStart(account, reservation));
         }
-        return startWorkerNow(account);
+        try { return startWorkerNow(account); }
+        finally { releaseStart(account, reservation); }
     }
 
     // managed 模式下从宿主取会话；同步返回 Promise，供 startWorker 串接。
@@ -412,21 +494,24 @@ function createWorkerManager(deps) {
 
     // 供 runtime-engine 在托管模式下显式带 sessionId 启动
     async function startAccountWorker(account, { canStart = () => true } = {}) {
-        if (!canStart()) return;
+        if (!canStart() || !account?.id) return;
         if (!managed) return startWorker(account);
-        let sessionId;
+        if (workers[account.id] || startReservations.has(String(account.id))) return false;
+        const reservation = reserveStart(account);
+        account = reservation.account;
         try {
-            const sessions = await listHostedSessions();
-            const found = findAccountSession(sessions || [], account);
-            sessionId = found ? found.sessionId : undefined;
-        } catch { /* 宿主暂时不可用：让 worker 自己开新会话 */ }
-        if (!canStart()) return;
-        return startWorker(account, sessionId);
+            let sessionId;
+            try { sessionId = await findAccountSessionSafe(account); }
+            catch { /* 宿主暂时不可用：让 worker 自己开新会话 */ }
+            if (!canStart()) return;
+            return startWorkerNow(account, sessionId);
+        } finally { releaseStart(account, reservation); }
     }
 
     function startWorkerNow(account, sessionId) {
         if (!account || !account.id) return false;
         if (workers[account.id]) return false;
+        account = assertAccountStartAllowed(account);
 
         const runningCount = Object.keys(workers).length;
         if (resourcePolicy.maxRunningAccounts > 0 && runningCount >= resourcePolicy.maxRunningAccounts) {
@@ -475,6 +560,7 @@ function createWorkerManager(deps) {
             reqId: 1,
             name: account.name,
             username: account.username || '',
+            owner: accountOwner(account),
             platform: account.platform || 'qq',
             gid: account.gid || '',
             openId: account.openId || account.open_id || '',
@@ -501,7 +587,10 @@ function createWorkerManager(deps) {
                     accountKey: accountSessionKey(account),
                     sessionId,
                     platform: account.platform,
-                    loginType: account.loginType || 'manual'
+                    loginType: account.loginType || 'manual',
+                    napcatChannelId: String(account.napcatChannelId || ''),
+                    qqFriendOpenIds: account.qqFriendOpenIds || null,
+                    friendOpenIdsError: String(account.friendOpenIdsError || '')
                 }
             });
             proc.send({
@@ -554,6 +643,8 @@ function createWorkerManager(deps) {
             scheduler.clear(`restart_fallback_${  account.id}`);
             retireWorker(account.id, wrk);
             delete workers[account.id];
+            if (!wrk.stopping && findAccount(account.id)?.loginType === 'napcat_open_auth'
+                && typeof scheduleAutoRelogin === 'function') scheduleAutoRelogin(account.id, 'offline:worker_exit');
         });
 
         return true;
@@ -744,9 +835,16 @@ function createWorkerManager(deps) {
      */
     function restartWorker(account, { canStart = () => true } = {}) {
         if (!account || !canStart()) return;
+        if (startReservations.has(String(account.id))) return false;
+        // Check before stopping so an over-quota restart cannot evict an existing worker.
+        account = assertAccountStartAllowed(account);
         if (managed) {
-            return stopAccountWorker(account)
-                .then(() => canStart() ? startAccountWorker(account, { canStart }) : undefined);
+            const reservation = reserveStart(account);
+            return Promise.resolve(stopAccountWorker(account))
+                .then(() => {
+                    releaseStart(account, reservation);
+                    return canStart() ? startAccountWorker(account, { canStart }) : undefined;
+                }).finally(() => releaseStart(account, reservation));
         }
         const accountId = account.id;
         const wrk = workers[accountId];
@@ -755,20 +853,25 @@ function createWorkerManager(deps) {
         if (!wrk) return canStart() ? startWorker(account) : undefined;
 
         const targetProc = wrk.process;
+        const reservation = reserveStart(account);
         let restarted = false;
 
         const doRestart = () => {
-            if (restarted || !canStart()) return;
+            if (restarted) return;
+            if (!canStart()) { releaseStart(account, reservation); return; }
             restarted = true;
             scheduler.clear(`restart_fallback_${  accountId}`);
-
-            const current = workers[accountId];
-            if (!current) return startWorker(account);
-            if (current.process !== targetProc) return;
-
-            retireWorker(accountId, current, 'Worker restarted');
-            delete workers[accountId];
-            startWorker(account);
+            try {
+                const current = workers[accountId];
+                if (current && current.process !== targetProc) return;
+                if (current) {
+                    retireWorker(accountId, current, 'Worker restarted');
+                    delete workers[accountId];
+                }
+                releaseStart(account, reservation);
+                return startWorker(account);
+            } catch (error) { reportStartError(account, error); }
+            finally { releaseStart(account, reservation); }
         };
 
         const forceKill = () => {
@@ -792,6 +895,7 @@ function createWorkerManager(deps) {
         // 1500ms 超时回退
         scheduler.setTimeoutTask(`restart_fallback_${  accountId}`, 1500, () => {
             if (restarted) return;
+            if (!canStart()) { releaseStart(account, reservation); return; }
             forceKill();
             doRestart();
         });
@@ -829,16 +933,22 @@ function createWorkerManager(deps) {
                 connection: { ...wrk.status?.connection, connected } }, accountId, wrk.name);
             if (typeof onStatusSync === 'function') onStatusSync(accountId, wrk.status, wrk.name);
             if (connected) {
+                if (findAccount(accountId)?.loginType === 'napcat_open_auth' && typeof cancelAutoRelogin === 'function') cancelAutoRelogin(accountId);
                 cancelPendingOfflineReminder(accountId, wrk);
                 wrk.disconnectedSince = 0;
                 wrk.offlineReminderTriggered = false;
             } else {
                 if (!wrk.disconnectedSince) wrk.disconnectedSince = Date.now();
+                if (!msg.terminal && findAccount(accountId)?.loginType === 'napcat_open_auth'
+                    && typeof scheduleAutoRelogin === 'function') scheduleAutoRelogin(accountId, 'offline:connection');
                 if (msg.terminal) {
                     notifyAbnormalOffline(accountId, wrk, `session_closed:${cleanText(msg.reason) || '游戏会话已结束'}`);
                     // The old host session is already closed. Never stop an account by key here:
                     // a credential refresh may already be opening a replacement host session.
                     stopWorker(accountId, { closeSession: false });
+                    if (findAccount(accountId)?.loginType === 'napcat_open_auth' && typeof scheduleAutoRelogin === 'function') {
+                        scheduleAutoRelogin(accountId, `session_closed:${cleanText(msg.reason) || 'offline'}`);
+                    }
                 }
             }
         } else if (msg.type === 'status_sync') {
@@ -872,6 +982,7 @@ function createWorkerManager(deps) {
             // 连接状态追踪和离线提醒
             const isConnected = msg.data?.connection?.connected;
             if (isConnected === true) {
+                if (findAccount(accountId)?.loginType === 'napcat_open_auth' && typeof cancelAutoRelogin === 'function') cancelAutoRelogin(accountId);
                 wrk.connectionState = 'online';
                 if (cancelPendingOfflineReminder(accountId, wrk)) {
                     addAccountLog('offline_reminder_cancelled', `账号 ${wrk.name} 已恢复在线，撤销下线提醒`,
@@ -883,6 +994,8 @@ function createWorkerManager(deps) {
                 wrk.wsError = null;
             } else if (isConnected === false && !wrk.stopping) {
                 if (wrk.connectionState === 'online') wrk.connectionState = 'reconnecting';
+                if (findAccount(accountId)?.loginType === 'napcat_open_auth'
+                    && typeof scheduleAutoRelogin === 'function') scheduleAutoRelogin(accountId, 'offline:status');
                 const now = Date.now();
                 if (!wrk.disconnectedSince) wrk.disconnectedSince = now;
 
@@ -980,7 +1093,11 @@ function createWorkerManager(deps) {
                     accountId, wrk.name);
                 const account = findAccount(accountId);
                 const isWx = String(account && account.platform || '') === 'wx';
-                if (!isWx) {
+                if (!isWx && account?.loginType === 'napcat_open_auth') {
+                    resetLoginSince(accountId);
+                    stopWorker(accountId);
+                    if (typeof scheduleAutoRelogin === 'function') scheduleAutoRelogin(accountId, 'ws_400');
+                } else if (!isWx) {
                     // QQ 号没有可再生凭证：刷不回来，继续按阶梯重试只会
                     // 反复用已失效的 Code 撞 400，日志刷屏还拖着别的号一起掉。
                     // 这里直接停下，等用户重新扫码。
@@ -1232,7 +1349,10 @@ function createWorkerManager(deps) {
                 log('错误', `账号 ${wrk.name} Worker 连续 ${Math.round(WATCHDOG_TIMEOUT_MS / 1000)} 秒无响应，正在自动重启`, {
                     accountId, accountName: wrk.name
                 });
-                if (account) restartWorker(account);
+                if (account) {
+                    try { Promise.resolve(restartWorker(account)).catch(error => reportStartError(account, error)); }
+                    catch (error) { reportStartError(account, error); }
+                }
                 continue;
             }
             try { wrk.process.send({ type: 'watchdog_ping', at: now }); } catch { }
@@ -1281,6 +1401,7 @@ function createWorkerManager(deps) {
     return {
         startWorker,
         startAccountWorker,
+        assertAccountStartAllowed,
         stopWorker,
         stopAccountWorker,
         detachAllWorkers,

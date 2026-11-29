@@ -1,18 +1,10 @@
 /**
- * 分享服务 - 每日自动完成分享并领取奖励
- *
- * 流程对齐参考项目（liyangpengs/qq-farm-bot core/src/services/share.ts）：
- * - CheckCanShare → 判断分享入口是否可用
- * - ReportShare(field_1=1, field_4=42) → 上报每日礼包分享（青梅酿为 field_1=11/field_4=215）
- * - ClaimShareReward(field_1=true) → 领取奖励，回包 items 即到账物品
- *
- * 协议字段以抓包为准：ClaimShareRewardReply.items 位于 field 1（wire type 2），
- * 旧版本误把它声明成 field 3 的 success，导致领取成功也被判失败。
- *
- * 成功判据：ReportShare/ClaimShareReward 无错误抛出即视为成功（items 仅用于日志摘要）；
- * 错误码 1009001 /「已经领取」视为今日已完成并持久化。
+ * 每日分享：农场礼包（1/42）与牧场罐头（share_id=102）独立执行。
+ * 牧场使用 int64 分享 ID、share_infos 状态及官方奖励字段，不能复用旧礼包 bool 请求。
  */
 const { sendMsgAsync } = require('../utils/network');
+const { util: protobufUtil } = require('protobufjs');
+const { ranchSession } = require('./ranch-session');
 const { types } = require('../utils/proto');
 const { log, toNum } = require('../utils/utils');
 const { getItemById } = require('../config/gameConfig');
@@ -24,6 +16,10 @@ const DAILY_KEY = 'daily_share';
 // 分享上报场景号（抓包确认，对齐参考项目）
 const DAILY_SHARE_FIELD_1 = 1;
 const DAILY_SHARE_FIELD_4 = 42;
+const RANCH_SHARE_ID = 102;
+// ShareDoc：type=101、未废弃且无活动限制的牧场分享文案。
+const RANCH_SHARE_DOC_ID = 2101;
+const RANCH_DAILY_KEY = 'ranch_daily_share';
 const CLAIM_STATE_FILE = () => getDataFile('share-claim-daily.json');
 
 // 两次检查最小间隔：10分钟
@@ -34,6 +30,13 @@ let doneDateKey = '';
 let claimDoneDateKey = null; // null = 尚未从持久化文件加载
 let lastCheckAt = 0;
 let lastClaimAt = 0;
+let sharePending = null;
+let recentResult = null; // 仅农场礼包复用；不能用于牧场 102 的领取判断。
+let recentResultDate = '';
+let ranchPending = null;
+let ranchLastCheckAt = 0;
+let ranchLastCheckDate = '';
+let ranchShareReportedDate = '';
 
 // ---- 日期工具 ----
 
@@ -88,11 +91,11 @@ function isAlreadyClaimedError(err) {
 
 // ---- RPC 调用 ----
 
-async function checkCanShare() {
+async function checkCanShare(options = {}) {
   const request = types.CheckCanShareRequest.encode(
     types.CheckCanShareRequest.create({})
   ).finish();
-  const { body } = await sendMsgAsync('gamepb.sharepb.ShareService', 'CheckCanShare', request);
+  const { body } = await sendMsgAsync('gamepb.sharepb.ShareService', 'CheckCanShare', request, 20000, options);
   return types.CheckCanShareReply.decode(body);
 }
 
@@ -143,12 +146,35 @@ async function runShareFlow() {
   }
 
   const items = Array.isArray(claimResult && claimResult.items) ? claimResult.items : [];
-  return { outcome: 'claimed', items };
+  return { outcome: items.some(item => toNum(item.id) > 0 && toNum(item.count) > 0) ? 'claimed' : 'unconfirmed', items };
+}
+
+// 农场礼包的独立 singleflight 与冷却，不影响牧场或活动自定义分享。
+function getDailyShareResult(force = false) {
+  if (sharePending) return sharePending;
+  const today = getDateKey();
+  if (!force && recentResultDate === today && Date.now() - lastCheckAt < CHECK_COOLDOWN_MS) {
+    return Promise.resolve(recentResult || { outcome: 'check_failed', items: [] });
+  }
+  lastCheckAt = Date.now();
+  recentResultDate = today;
+  recentResult = null;
+  sharePending = runShareFlow()
+    .then(result => {
+      recentResult = result;
+      return result;
+    })
+    .finally(() => { sharePending = null; });
+  return sharePending;
+}
+
+function hasRanchShareReward(items) {
+  return items.reduce((total, item) => total + (toNum(item.id) === 80021 ? Math.max(0, toNum(item.count)) : 0), 0) >= 5;
 }
 
 function getClaimAccountKey() {
-  return String(process.env.FARM_ACCOUNT_ID || 'default')
-    .trim().replace(/[^\w-]/g, '_') || 'default';
+  const accountId = String(process.env.FARM_ACCOUNT_ID || 'default').trim() || 'default';
+  return `${Buffer.from(accountId, 'utf8').toString('hex')}:ranch-share-102-v2`;
 }
 
 function loadClaimDoneDate() {
@@ -177,50 +203,103 @@ function markClaimDoneToday() {
   }
 }
 
-// ---- 每日首次分享领奖（自动化开关 gated）----
+// ---- 牧场每日首次分享领奖（独立的 share_id=102）----
 
-/**
- * 每日首次分享领奖（与 performDailyShare 同一协议流程，但独立持久化 + 自动化开关 gate）。
- *
- * @param {object} [automation=null] 可选的自动化配置；显式为 false 时不执行。
- * @returns {Promise<boolean>} 是否确认领取到账
- */
+function ranchShareInfo(reply) {
+  const infos = reply && reply.share_infos;
+  if (!infos) return null;
+  // protobufjs 将 int64 map 键解码为 8 字节哈希；toObject 后才是十进制字符串。
+  for (const key of [String(RANCH_SHARE_ID), protobufUtil.longToHash(RANCH_SHARE_ID)]) {
+    if (Object.prototype.hasOwnProperty.call(infos, key)) return infos[key];
+  }
+  return null;
+}
+
+async function runRanchShareFlow(dayKey) {
+  // 托管网关在另一线程持有连接，需显式传递牧场场景；直连仍复用外层事务。
+  const options = { scene: 'ranch' };
+  if (ranchShareReportedDate !== dayKey) {
+    const check = await checkCanShare(options);
+    if (!check || check.can_share !== true) return { outcome: 'none', items: [] };
+
+    const reportRequest = types.RanchReportShareRequest.encode(
+      types.RanchReportShareRequest.create({
+        share_id: RANCH_SHARE_ID, params: [], channel: 0, doc_id: RANCH_SHARE_DOC_ID,
+      })
+    ).finish();
+    const report = await sendMsgAsync('gamepb.sharepb.ShareService', 'ReportShare', reportRequest, 20000, options);
+    const info = ranchShareInfo(types.RanchReportShareReply.decode(report.body));
+    if (info && info.is_claimed === true) return { outcome: 'already', items: [] };
+    if (!info || toNum(info.share_count) <= 0) {
+      return { outcome: 'unconfirmed', items: [], reason: '分享回包未确认 102 的分享状态' };
+    }
+    ranchShareReportedDate = dayKey;
+  }
+
+  const claimRequest = types.RanchClaimShareRewardRequest.encode(
+    types.RanchClaimShareRewardRequest.create({ share_id: RANCH_SHARE_ID })
+  ).finish();
+  let claim;
+  try {
+    const response = await sendMsgAsync('gamepb.sharepb.ShareService', 'ClaimShareReward', claimRequest, 20000, options);
+    claim = types.RanchClaimShareRewardReply.decode(response.body);
+  } catch (err) {
+    if (isAlreadyClaimedError(err)) {
+      return { outcome: 'unconfirmed', items: [], reason: '领取接口提示已领取，但未返回 102 的领取状态' };
+    }
+    throw err;
+  }
+  const items = Array.isArray(claim.rewards) ? claim.rewards : [];
+  if (hasRanchShareReward(items)) return { outcome: 'claimed', items };
+  const info = ranchShareInfo(claim);
+  if (info && info.is_claimed === true) return { outcome: 'already', items: [] };
+  return { outcome: 'unconfirmed', items: [], reason: '领取回包未确认罐头×5或 102 已领取状态' };
+}
+
+/** 牧场开关独立控制；同一账号同日只保留一条在途链，失败至少等 10 分钟。 */
 async function claimDailyShareRewardIfAvailable(automation = null) {
   if (automation && automation.share_claim_daily === false) return false;
-  if (loadClaimDoneDate() === getDateKey()) return false;
-
-  let result;
-  try {
-    result = await runShareFlow();
-  } catch (err) {
-    log('分享', `每日分享领奖失败: ${err && err.message || err}`, {
-      module: 'task', event: DAILY_KEY, result: 'error'
-    });
-    return false;
-  }
-
-  if (result.outcome === 'none') {
-    log('分享', '每日分享领奖-当前无可领取分享', {
-      module: 'task', event: DAILY_KEY, result: 'none'
-    });
-    return false;
-  }
-  if (result.outcome === 'check_failed') return false;
-
-  markClaimDoneToday();
-  lastClaimAt = Date.now();
-  if (result.outcome === 'already') {
-    log('分享', '每日分享领奖-今日已领取', {
-      module: 'task', event: DAILY_KEY, result: 'none'
-    });
-    return false;
-  }
-
-  const summary = getRewardSummary(result.items);
-  log('分享', `每日分享领奖成功${summary ? ` → ${summary}` : ''}`, {
-    module: 'task', event: DAILY_KEY, result: 'ok', count: result.items.length
-  });
-  return true;
+  const dayKey = getDateKey();
+  if (loadClaimDoneDate() === dayKey) return false;
+  if (ranchPending) return ranchPending;
+  if (ranchLastCheckDate === dayKey && Date.now() - ranchLastCheckAt < CHECK_COOLDOWN_MS) return false;
+  ranchLastCheckAt = Date.now();
+  ranchLastCheckDate = dayKey;
+  ranchPending = (async () => {
+    try {
+      // 牧场分享配置的 global_scene_ids=2；整条链复用牧场租约，不让默认农场路由接管。
+      const result = await ranchSession.inRanch(() => runRanchShareFlow(dayKey), { key: 'daily-share-102' });
+      // 旧日的迟到回包不能把新一天标成已领取。
+      if (dayKey !== getDateKey()) return false;
+      if (result.outcome === 'claimed' || result.outcome === 'already') {
+        markClaimDoneToday();
+        if (result.outcome === 'already') {
+          log('分享', '牧场每日分享（102）：服务端已确认今日已领取', {
+            module: 'task', event: RANCH_DAILY_KEY, result: 'none',
+          });
+          return false;
+        }
+        lastClaimAt = Date.now();
+        const summary = getRewardSummary(result.items);
+        log('分享', `牧场每日分享（102）领取成功${summary ? ` → ${summary}` : ''}`, {
+          module: 'task', event: RANCH_DAILY_KEY, result: 'ok', count: result.items.length,
+        });
+        return true;
+      }
+      log('分享', result.outcome === 'none'
+        ? '牧场每日分享（102）：当前不可分享，10 分钟后再检查'
+        : `牧场每日分享（102）未确认：${result.reason}，10 分钟后再检查`, {
+        module: 'task', event: RANCH_DAILY_KEY, result: 'none',
+      });
+      return false;
+    } catch (err) {
+      log('分享', `牧场每日分享（102）失败，10 分钟后再检查: ${err && err.message || err}`, {
+        module: 'task', event: RANCH_DAILY_KEY, result: 'error',
+      });
+      return false;
+    }
+  })().finally(() => { ranchPending = null; });
+  return ranchPending;
 }
 
 // ---- 主逻辑（与参考项目 checkDailyShareStatus 一致）----
@@ -230,16 +309,10 @@ async function claimDailyShareRewardIfAvailable(automation = null) {
  * @param {boolean} force - 强制检查
  */
 async function performDailyShare(force = false) {
-  const now = Date.now();
-
   if (!force && isDoneToday()) return false;
-  if (!force && now - lastCheckAt < CHECK_COOLDOWN_MS) return false;
-
-  lastCheckAt = now;
-
   let result;
   try {
-    result = await runShareFlow();
+    result = await getDailyShareResult();
   } catch (err) {
     log('分享', `领取失败: ${err && err.message || err}`, {
       module: 'task', event: DAILY_KEY, result: 'error'
@@ -251,11 +324,11 @@ async function performDailyShare(force = false) {
     log('分享', '今日暂无可领取分享礼包', { module: 'task', event: DAILY_KEY, result: 'none' });
     return false;
   }
-  if (result.outcome === 'check_failed') return false;
+  if (result.outcome === 'check_failed' || result.outcome === 'unconfirmed') return false;
 
   markDoneToday();
   if (result.outcome === 'already') {
-    log('分享', '今日分享奖励已领取', { module: 'task', event: DAILY_KEY, result: 'none' });
+    log('分享', '今日农场分享奖励已领取', { module: 'task', event: DAILY_KEY, result: 'none' });
     return false;
   }
 
@@ -278,6 +351,7 @@ module.exports = {
     doneToday: isDoneToday(),
     claimDoneToday: loadClaimDoneDate() === getDateKey(),
     lastCheckAt,
+    ranchLastCheckAt,
     lastClaimAt,
   }),
 };

@@ -2,11 +2,53 @@ const crypto = require('node:crypto');
 const fs = require('node:fs');
 const QRCode = require('qrcode');
 const { AsyncLocalStorage } = require('node:async_hooks');
+const { loginError, requireOwner, credentials, applyPasswordResult, ownedSavedAccounts } = require('./napcat-login-password');
 const operationContext = new AsyncLocalStorage();
 const operations = new Set();
 let generation = 0;
 let maintenance = false;
 let createBusy = false;
+const channelContext = new AsyncLocalStorage();
+const taskContext = new AsyncLocalStorage();
+function assertActiveTask(task = taskContext.getStore()) {
+  if (task && (task.cancelled || tasks.get(task.id) !== task || task.expiresAt <= Date.now())) throw loginError('登录任务已取消或过期', 404);
+}
+let channelCache;
+function channels() {
+  const raw = String(process.env.NAPCAT_LOGIN_CHANNELS_JSON || '').trim();
+  if (!channelCache || channelCache.raw !== raw) {
+    const entries = raw ? JSON.parse(raw) : [{ id: 'default' }];
+    if (!Array.isArray(entries) || !entries.length) throw new Error('NapCat 登录通道配置为空');
+    const ids = new Set();
+    channelCache = { raw, list: entries.map((entry, index) => {
+      const id = String(entry.id || `channel-${index + 1}`);
+      if (ids.has(id)) throw new Error('NapCat 登录通道 ID 重复');
+      ids.add(id);
+      return { ...entry, id, credential: '', activeTaskId: '', creating: false };
+    }) };
+  }
+  return channelCache.list;
+}
+function channel() { return channelContext.getStore() || channels()[0]; }
+function withTaskChannel(fn) {
+  return async (...args) => {
+    const task = ownedTask(args[0], args[1]);
+    return channelContext.run(task.channel, () => taskContext.run(task, () => fn(...args)));
+  };
+}
+async function createOnChannel(owner, options) {
+  requireOwner(owner);
+  const list = channels();
+  const existing = [...tasks.values()].find(t => t.owner === owner && t.expiresAt > Date.now());
+  if (existing && options?.background) throw loginError('此用户已有交互登录任务', 409);
+  const selected = existing?.channel || list.find(ch => (!options?.channelId || options.channelId === ch.id) && !ch.creating && ![...tasks.values()].some(t => t.channel === ch));
+  if (!selected || selected.creating) throw Object.assign(loginError('所有 QQ 登录通道正在使用，请稍后再试', 409), { busy: true, retryAfterMs: 1000 });
+  selected.creating = true;
+  return channelContext.run(selected, async () => {
+    try { return await guarded(create, { creating: true })(owner, options); }
+    finally { selected.creating = false; }
+  });
+}
 const MAINTENANCE_ERROR = 'NapCat 正在自动维护，请稍后重新扫码';
 
 function assertGeneration() {
@@ -21,8 +63,7 @@ function guarded(fn, { creating = false, idle = false } = {}) {
       if (idle) return false;
       throw new Error(MAINTENANCE_ERROR);
     }
-    if (creating && (createBusy || idleGuardBusy)) throw new Error('NapCat 正在处理上一项扫码操作，请稍后再试');
-    if (creating) createBusy = true;
+    if (creating && idleGuardBusy) throw loginError('NapCat 正在清理空闲会话，请稍后再试', 409);
     const operation = { generation, controller: new AbortController() };
     operations.add(operation);
     try {
@@ -44,9 +85,11 @@ function invalidateForMaintenance() {
   generation += 1;
   createBusy = false;
   webUiCredential = '';
+  for (const ch of channels()) { ch.credential = ''; ch.activeTaskId = ''; ch.creating = false; }
   for (const operation of operations) operation.controller.abort();
-  for (const task of tasks.values()) if (task.timer) clearTimeout(task.timer);
+  for (const task of tasks.values()) { delete task.passwordMd5; if (task.timer) clearTimeout(task.timer); }
   tasks.clear();
+  pendingQqInfo.clear();
   activeTaskId = '';
 }
 async function maintenanceReady() {
@@ -64,6 +107,18 @@ async function maintenanceReady() {
 const APP_ID = '1112386029';
 const TTL_MS = Math.max(30000, Number(process.env.NAPCAT_LOGIN_TTL_MS) || 120000);
 const tasks = new Map();
+const pendingQqInfo = new Map();
+function peekPendingQqInfo(id, owner) {
+  requireOwner(owner);
+  const entry = pendingQqInfo.get(String(id || ''));
+  if (!entry || entry.owner !== owner || entry.expiresAt <= Date.now()) return null;
+  return structuredClone(entry.result);
+}
+function consumePendingQqInfo(id, owner) {
+  const result = peekPendingQqInfo(id, owner);
+  if (result) pendingQqInfo.delete(String(id));
+  return result;
+}
 let activeTaskId = '';
 let webUiCredential = '';
 
@@ -93,12 +148,15 @@ function pluginToken() {
 }
 
 function config() {
-  const token = authToken();
+  const ch = channel();
+  let token = ch.token || '';
+  if (ch.tokenFile) { try { token = fs.readFileSync(ch.tokenFile, 'utf8').trim(); } catch {} }
+  if (!ch.tokenFile && !ch.token) token = authToken();
   return {
-    webui: trimUrl(process.env.NAPCAT_WEBUI_URL || 'http://napcat:6099/api'),
+    webui: trimUrl(ch.webui || process.env.NAPCAT_WEBUI_URL || 'http://napcat:6099/api'),
     webuiToken: token,
-    plugin: trimUrl(process.env.NAPCAT_OPENAUTH_URL || 'http://napcat:6099/plugin/qq-miniapp-openauth/api'),
-    pluginToken: pluginToken(),
+    plugin: trimUrl(ch.plugin || process.env.NAPCAT_OPENAUTH_URL || 'http://napcat:6099/plugin/qq-miniapp-openauth/api'),
+    pluginToken: ch.pluginToken || (ch.tokenFile || ch.token ? token : pluginToken()),
   };
 }
 
@@ -139,6 +197,7 @@ function capability() {
 
 async function requestJson(url, { method = 'POST', body, token = '', timeout = 15000 } = {}) {
   assertGeneration();
+  assertActiveTask();
   let response;
   try {
     const signal = operationContext.getStore()?.controller.signal;
@@ -154,9 +213,10 @@ async function requestJson(url, { method = 'POST', body, token = '', timeout = 1
   assertGeneration();
   const text = await response.text();
   assertGeneration();
+  assertActiveTask();
   let payload = {};
   try { payload = text ? JSON.parse(text) : {}; } catch { payload = { raw: text }; }
-  if (!response.ok) throw new Error(payload.error || payload.message || `NapCat HTTP ${response.status}`);
+  if (!response.ok) throw Object.assign(new Error(payload.error || payload.message || `NapCat HTTP ${response.status}`), { statusCode: response.status, busy: payload.busy === true, retryAfterMs: Number(payload.retryAfterMs) || 0, code: payload.code });
   return payload;
 }
 
@@ -171,13 +231,13 @@ function isAuthError(error) {
 
 async function webUiLogin() {
   const cfg = config();
-  webUiCredential = '';
+  channel().credential = '';
   if (!cfg.webuiToken) throw new Error('NapCat WebUI 登录失败，请检查 Token 或关闭 2FA');
   const hash = crypto.createHash('sha256').update(`${cfg.webuiToken}.napcat`).digest('hex');
   const login = await requestJson(`${cfg.webui}/auth/login`, { body: { hash } });
-  webUiCredential = login?.data?.Credential || '';
-  if (!webUiCredential) throw new Error('NapCat WebUI 登录失败，请检查 Token 或关闭 2FA');
-  return webUiCredential;
+  channel().credential = login?.data?.Credential || '';
+  if (!channel().credential) throw new Error('NapCat WebUI 登录失败，请检查 Token 或关闭 2FA');
+  return channel().credential;
 }
 
 /**
@@ -189,11 +249,15 @@ async function webUiLogin() {
  */
 async function webUi(action, body = {}) {
   const cfg = config();
-  if (!webUiCredential) await webUiLogin();
+  if (!channel().credential) await webUiLogin();
   for (let attempt = 0; attempt < 2; attempt += 1) {
     try {
-      const payload = await requestJson(`${cfg.webui}${action}`, { body, token: webUiCredential });
-      if (payload.code !== undefined && Number(payload.code) !== 0) throw new Error(payload.message || 'NapCat WebUI 请求失败');
+      const payload = await requestJson(`${cfg.webui}${action}`, { body, token: channel().credential });
+      if (payload.code !== undefined && Number(payload.code) !== 0) {
+        const data = normalize(payload);
+        if (/\/QQLogin\/(?:PasswordLogin|CaptchaLogin|NewDeviceLogin)$/.test(action) && (data.needCaptcha || data.needNewDevice || data.needPhoneConfirm)) return data;
+        throw new Error(payload.message || 'NapCat WebUI 请求失败');
+      }
       return normalize(payload);
     } catch (error) {
       if (attempt === 0 && isAuthError(error)) {
@@ -219,7 +283,7 @@ async function pluginRequest(action, { method = 'GET', body, timeout = 15000 } =
 }
 
 function taskPublic(task) {
-  return { taskId: task.id, status: task.status, qrImage: task.qrImage || '', expiresAt: task.expiresAt, error: task.error || '' };
+  return { taskId: task.id, status: task.status, mode: task.mode || 'qr', uin: task.user?.uin || task.uin || '', qrImage: task.qrImage || '', expiresAt: task.expiresAt, error: task.error || '', ...(task.challenge || {}), ...(task.device || {}) };
 }
 function profile(value) {
   const user = normalize(value) || {};
@@ -229,8 +293,9 @@ function profile(value) {
   };
 }
 function ownedTask(id, owner) {
+  requireOwner(owner);
   const task = tasks.get(String(id || ''));
-  if (!task || task.owner !== owner) throw new Error('登录任务不存在或已过期');
+  if (!task || task.cancelled || task.owner !== owner || task.expiresAt <= Date.now()) throw loginError('登录任务不存在或已过期', 404);
   return task;
 }
 
@@ -254,7 +319,7 @@ async function logout() {
 async function resetNapcat() {
   await webUi('/QQLogin/RestartNapCat');
   // 重启后旧的 Credential 一定失效，先清掉，下一轮请求会重新登录
-  webUiCredential = '';
+  channel().credential = '';
   for (let i = 0; i < 24; i += 1) {
     await new Promise(resolve => setTimeout(resolve, i ? 250 : 1000));
     try {
@@ -282,11 +347,17 @@ const releaseIdleSession = guarded(async function releaseIdleSession() {
   if (operations.size > 1 || tasks.size > 0 || createBusy || maintenance) return false;
   idleGuardBusy = true;
   try {
-    const state = await webUi('/QQLogin/CheckLoginStatus').catch(() => null);
-    if (!state || !hasQqSession(state)) return false;
-    await logout();
-    console.log('[NapCat] 已自动退出 QQ 登录，把号还给本机 QQ');
-    return true;
+    let released = false;
+    for (const ch of channels()) {
+      await channelContext.run(ch, async () => {
+        const state = await webUi('/QQLogin/CheckLoginStatus').catch(() => null);
+        if (!state || !hasQqSession(state)) return;
+        await logout();
+        released = true;
+      });
+    }
+    if (released) console.log('[NapCat] 已自动退出 QQ 登录，把号还给本机 QQ');
+    return released;
   } catch (error) {
     // 退不掉也不能把守卫打死，下一轮再试
     return false;
@@ -323,18 +394,27 @@ async function clearStaleSession() {
 
 const release = guarded(async function release(task, cleanup = '') {
   if (task.generation !== generation) return;
+  task.cancelled = true;
   if (task.timer) clearTimeout(task.timer);
-  if (cleanup === 'logout') await logout();
-  else if (cleanup === 'restart') await resetNapcat();
+  delete task.passwordMd5;
+  if (cleanup === 'logout') await taskContext.run(null, () => logout());
+  else if (cleanup === 'restart') await taskContext.run(null, () => resetNapcat());
   tasks.delete(task.id);
-  if (activeTaskId === task.id) activeTaskId = '';
+  if (task.channel.activeTaskId === task.id) task.channel.activeTaskId = '';
 });
 
-async function create(owner, { refresh = false } = {}) {
+async function create(owner, options = {}) {
+  requireOwner(owner);
+  const { refresh = false } = options;
+  const mode = options.mode || options.method || 'qr';
+  if (!['qr', 'password', 'quick'].includes(mode)) throw loginError('不支持的 QQ 登录方式');
+  const secret = mode === 'password' ? credentials(options) : null;
+  if (mode === 'quick' && !/^\d{5,20}$/.test(String(options.uin || ''))) throw loginError('请输入正确的 QQ 账号');
   if (!isConfigured()) throw new Error('NapCat 扫码登录未配置');
-  const current = tasks.get(activeTaskId);
+  const current = tasks.get(channel().activeTaskId);
   if (current && current.expiresAt > Date.now()) {
-    if (current.owner !== owner) throw new Error('已有 QQ 扫码任务正在进行，请稍后再试');
+    if (current.owner !== owner) throw Object.assign(loginError('已有 QQ 登录任务正在进行，请稍后再试', 409), { busy: true, retryAfterMs: Math.max(0, current.expiresAt - Date.now()) });
+    if ((current.mode || 'qr') !== mode || (mode !== 'qr' && current.uin !== (secret?.uin || String(options.uin))) || (mode === 'quick' && current.accountId !== options.accountId)) throw loginError('此用户已有另一项 QQ 登录任务，请先取消', 409);
     if (current.status === 'cleaning') throw new Error('上一账号正在清理 QQ 会话，请稍候');
     if (current.status === 'cleanup_failed') await release(current, 'restart');
     else return taskPublic(current);
@@ -342,6 +422,22 @@ async function create(owner, { refresh = false } = {}) {
     await release(current, current.status === 'confirmed' ? 'logout' : '').catch(() => {});
   }
   await clearStaleSession();
+  if (mode !== 'qr') {
+    const task = newTask(owner, { mode, accountId: mode === 'quick' ? String(options.accountId || '') : '', uin: secret?.uin || String(options.uin), passwordMd5: secret?.passwordMd5, status: 'password_pending' });
+    try {
+      if (mode === 'password') applyPasswordResult(task, await taskContext.run(task, () => passwordRequest('/QQLogin/PasswordLogin', secret)));
+      else {
+        const result = await taskContext.run(task, () => pluginRequest('/quick-login', { method: 'POST', body: { uin: task.uin } }));
+        if (result.ok !== true) throw new Error(result.error || 'QQ 一键登录失败');
+        if (result.restarting === true) { channel().credential = ''; task.restarting = true; }
+      }
+      assertActiveTask(task);
+      return taskPublic(task);
+    } catch (error) {
+      await release(task, 'logout').catch(() => {});
+      throw error;
+    }
+  }
   if (refresh) {
     await webUi('/QQLogin/RefreshQRcode');
     await new Promise(resolve => setTimeout(resolve, 300));
@@ -361,29 +457,147 @@ async function create(owner, { refresh = false } = {}) {
   if (!raw) throw new Error('NapCat 未返回登录二维码');
   const qrImage = /^data:image\//i.test(raw) ? raw : (/^[a-z0-9+/]+={0,2}$/i.test(raw) && raw.length > 128 ? `data:image/png;base64,${raw}` : await QRCode.toDataURL(raw, { width: 280, margin: 1 }));
   assertGeneration();
-  const task = { generation, id: crypto.randomBytes(18).toString('hex'), owner, status: 'waiting_scan', qrImage, expiresAt: Date.now() + TTL_MS };
-  task.timer = setTimeout(() => { void release(task, task.status === 'confirmed' ? 'logout' : '').catch(() => {}); }, TTL_MS + 10);
+  return taskPublic(newTask(owner, { status: 'waiting_scan', qrImage }));
+}
+
+function newTask(owner, fields) {
+  assertGeneration();
+  const task = { generation, channel: channel(), id: crypto.randomBytes(18).toString('hex'), owner, expiresAt: Date.now() + TTL_MS, ...fields };
+  task.timer = setTimeout(() => { void release(task, task.mode && task.mode !== 'qr' || task.status === 'confirmed' ? 'logout' : task.status === 'scanned' ? 'restart' : '').catch(() => {}); }, TTL_MS + 10);
   task.timer.unref?.();
   tasks.set(task.id, task);
-  activeTaskId = task.id;
-  return taskPublic(task);
+  channel().activeTaskId = task.id;
+  return task;
+}
+
+// Password risk-control results must survive nonzero WebUI codes as challenges.
+async function passwordRequest(action, body) {
+  const deadline = Date.now() + 30000;
+  while (true) {
+    try { return await webUi(action, body); }
+    catch (error) {
+      assertActiveTask();
+      if (/登录需要手Q验证/.test(error.message)) return { needPhoneConfirm: true };
+      if (action !== '/QQLogin/PasswordLogin' || !/(?:密码登录功能未初始化|password login.*not initialized)/i.test(error.message) || Date.now() >= deadline) throw error;
+      await new Promise(resolve => setTimeout(resolve, 500));
+    }
+  }
+}
+
+async function passwordAction(id, owner, action, body = {}) {
+  const task = ownedTask(id, owner);
+  if (task.mode !== 'password' || !task.passwordMd5) throw loginError('此任务不支持密码验证');
+  if (task.actionBusy || task.codePromise) throw loginError('登录任务正在处理，请稍后重试', 409);
+  task.actionBusy = true;
+  try {
+    if (action === 'captcha') {
+      if (task.status !== 'captcha') throw loginError('当前任务不需要验证码');
+      const ticket = String(body.ticket || '').trim();
+      const randstr = String(body.randstr || '').trim();
+      if (!ticket || !randstr) throw loginError('验证码结果不完整');
+      applyPasswordResult(task, await passwordRequest('/QQLogin/CaptchaLogin', { uin: task.uin, passwordMd5: task.passwordMd5, ticket, randstr, sid: String(body.sid || task.challenge?.sid || '') }));
+    } else {
+      if (task.status !== 'device') throw loginError('当前任务不需要新设备验证');
+      if (action === 'qrcode') {
+        const jumpUrl = String(body.jumpUrl || task.challenge?.jumpUrl || '').trim();
+        if (!jumpUrl) throw loginError('新设备验证参数不完整');
+        const data = await webUi('/QQLogin/GetNewDeviceQRCode', { uin: task.uin, jumpUrl });
+        const qrUrl = String(data.str_url || '').trim();
+        if (!qrUrl) throw new Error('NapCat 未返回新设备验证二维码');
+        let bytesToken = String(data.bytes_token || '').trim();
+        if (!bytesToken) {
+          try { const value = new URL(qrUrl).searchParams.get('str_url'); if (value) bytesToken = Buffer.from(value).toString('base64'); } catch {}
+        }
+        task.device = { deviceQrImage: await QRCode.toDataURL(qrUrl, { width: 320, margin: 2 }), bytesToken, deviceStatus: '' };
+      } else if (action === 'poll') {
+        const bytesToken = String(body.bytesToken || task.device?.bytesToken || '').trim();
+        if (!bytesToken) throw loginError('新设备验证状态参数不完整');
+        const data = await webUi('/QQLogin/PollNewDeviceQR', { uin: task.uin, bytesToken });
+        const sig = String(data.newDevicePullQrCodeSig || data.str_nt_succ_token || data.sig || '');
+        task.device = { ...task.device, deviceStatus: data.uint32_guarantee_status ?? data.status ?? data.state ?? '', deviceResult: { uint32_guarantee_status: data.uint32_guarantee_status, status: data.status, state: data.state, message: data.message, newDevicePullQrCodeSig: sig } };
+        if (sig) task.challenge.newDevicePullQrCodeSig = sig;
+      } else if (action === 'login') {
+        const sig = String(body.newDevicePullQrCodeSig || task.challenge?.newDevicePullQrCodeSig || '').trim();
+        if (!sig) throw loginError('新设备验证凭据为空');
+        applyPasswordResult(task, await passwordRequest('/QQLogin/NewDeviceLogin', { uin: task.uin, passwordMd5: task.passwordMd5, newDevicePullQrCodeSig: sig }));
+        task.device = null;
+      } else throw loginError('未知的密码验证步骤');
+    }
+    assertGeneration();
+    assertActiveTask(task);
+    return taskPublic(task);
+  } finally { task.actionBusy = false; }
+}
+
+async function savedAccounts(owner, accounts) {
+  requireOwner(owner);
+  const results = await Promise.allSettled(channels().map(ch => channelContext.run(ch, async () => {
+    const result = normalize(await pluginRequest('/quick-login/profiles'));
+    if (result.ok === false) throw new Error(result.error || 'QQ 登录资料读取失败');
+    return (result.profiles || []).map(profile => ({ ...profile, channelId: ch.id }));
+  })));
+  if (results.every(result => result.status === 'rejected')) throw results[0].reason;
+  const profiles = results.filter(result => result.status === 'fulfilled').flatMap(result => result.value).sort((a, b) => Number(b.updatedAt) - Number(a.updatedAt));
+  return ownedSavedAccounts(owner, accounts, profiles).map(account => ({ ...account, channelId: profiles.find(p => String(p.uin) === account.uin)?.channelId }));
 }
 
 async function status(id, owner) {
   const task = ownedTask(id, owner);
   if (task.result) return taskPublic(task);
   if (task.expiresAt <= Date.now()) { await release(task, task.status === 'confirmed' ? 'logout' : '').catch(() => {}); throw new Error('登录任务已过期'); }
-  const state = await webUi('/QQLogin/CheckLoginStatus');
-  const text = `${state.status || ''} ${state.message || ''}`.toLowerCase();
+  let state;
+  try { state = await webUi('/QQLogin/CheckLoginStatus'); }
+  catch (error) {
+    assertActiveTask(task);
+    if (/OneBot context (?:not available|is not available)/i.test(error.message || '')) {
+      // QQ can already be logged in while WebUI's OneBot adapter is starting.
+      // Only a ready plugin with an actual QQ identity can confirm this task.
+      const health = await pluginRequest('/status', { method: 'GET', timeout: 5000 }).catch(() => null);
+      assertActiveTask(task);
+      const user = profile(health);
+      if (health?.ok === true && health.ready === true && /^\d{5,20}$/.test(user.uin)) {
+        if (task.uin && task.uin !== user.uin) throw loginError('QQ 登录身份与目标账号不一致', 409);
+        task.user = user;
+        task.status = 'confirmed';
+        task.error = '';
+        task.challenge = null;
+        task.device = null;
+        delete task.passwordMd5;
+      }
+      return taskPublic(task);
+    }
+    if (task.restarting) { channel().credential = ''; return taskPublic(task); }
+    throw error;
+  }
+  const text = `${state.loginPhase || ''} ${state.status || ''} ${state.message || ''}`.toLowerCase();
+  task.error = '';
+  if (state.loginError) {
+    task.status = 'failed';
+    task.error = String(state.loginError).slice(0, 500);
+    return taskPublic(task);
+  }
+  if (state.isOffline !== true && (state.qrLoginAccepted === true || state.loginPhase === 'initializing')) {
+    task.status = 'initializing';
+    task.error = '手机已确认，正在等待 NapCat 完成 QQ 核心初始化';
+  }
   if (state.isLogin === true) {
     try {
       const user = profile(await webUi('/QQLogin/GetQQLoginInfo'));
       if (user.uin) {
+        if (task.uin && task.uin !== user.uin) throw loginError('QQ 登录身份与目标账号不一致', 409);
         task.user = user;
         task.status = 'confirmed';
+        task.error = '';
+        task.challenge = null;
+        task.device = null;
+        delete task.passwordMd5;
       }
-    } catch {}
-  } else if (/scanned|待确认|等待确认/.test(text)) task.status = 'scanned';
+    } catch (error) {
+      if (error.statusCode) throw error;
+      task.status = 'initializing';
+      task.error = 'QQ 登录身份暂未就绪，请稍候；若持续等待，请检查 NapCat 运行日志';
+    }
+  } else if (task.status !== 'initializing' && /scanned|待确认|等待确认/.test(text)) task.status = 'scanned';
   else if (/expired|timeout|过期|失效/.test(text)) task.status = 'expired';
   return taskPublic(task);
 }
@@ -415,13 +629,18 @@ async function code(id, owner) {
         nickname: String(result.nickname || task.user?.nickname || '').trim(),
       };
       assertGeneration();
+      assertActiveTask(task);
+      if (task.uin && task.uin !== identity.uin) throw loginError('QQ 授权身份与目标账号不一致', 409);
       task.result = { code: authCode, ...identity };
+      for (const [key, entry] of pendingQqInfo) if (entry.expiresAt <= Date.now()) pendingQqInfo.delete(key);
+      pendingQqInfo.set(task.id, { owner: task.owner, expiresAt: Date.now() + 10 * 60 * 1000, result: { ...task.result, taskId: task.id, channelId: task.channel.id, accountId: task.accountId || '', appId: APP_ID, openId: String(result.openId || result.openid || ''), ...(result.friendOpenIds ? { friendOpenIds: result.friendOpenIds } : {}) } });
       task.status = 'cleaning';
+      delete task.passwordMd5;
       if (task.timer) clearTimeout(task.timer);
       task.cleanupPromise = logout()
         .then(() => release(task))
         .catch((error) => {
-          if (task.generation !== generation) return;
+          if (task.generation !== generation || task.cancelled || tasks.get(task.id) !== task) return;
           task.status = 'cleanup_failed';
           task.error = error.message;
           task.expiresAt = Date.now() + TTL_MS;
@@ -435,10 +654,37 @@ async function code(id, owner) {
 }
 
 async function cancel(id, owner) {
+  requireOwner(owner);
   const task = tasks.get(String(id || ''));
+  const pending = pendingQqInfo.get(String(id || ''));
+  if (pending?.owner === owner) pendingQqInfo.delete(String(id));
   if (!task) return;
-  if (task.owner !== owner) throw new Error('无权取消此登录任务');
-  await release(task, task.status === 'confirmed' ? 'logout' : task.status === 'scanned' ? 'restart' : '');
+  if (task.owner !== owner) throw loginError('无权取消此登录任务', 404);
+  await channelContext.run(task.channel, () => release(task, task.mode && task.mode !== 'qr' || task.status === 'confirmed' ? 'logout' : task.status === 'scanned' ? 'restart' : ''));
+}
+
+async function refreshSavedAccount(account) {
+  const owner = String(account?.username || '').trim();
+  const available = await savedAccounts(owner, [account]);
+  const selected = available.find(a => a.accountId === String(account.id) && a.uin === String(account.uin || account.qq || ''));
+  if (!selected) throw loginError('该 QQ 没有可用的一键登录资料，请重新扫码', 404);
+  const task = await createOnChannel(owner, { mode: 'quick', uin: selected.uin, accountId: selected.accountId, channelId: selected.channelId, background: true });
+  // Never reuse a user-operated task for background recovery.
+  const internal = tasks.get(task.taskId);
+  if (internal.mode !== 'quick' || internal.accountId !== selected.accountId) throw loginError('此账号已有交互登录任务', 409);
+  try {
+    for (let i = 0; i < 200; i += 1) {
+      const state = await channelContext.run(internal.channel, () => taskContext.run(internal, () => status(task.taskId, owner)));
+      if (state.status === 'confirmed') {
+        const result = await channelContext.run(internal.channel, () => taskContext.run(internal, () => code(task.taskId, owner)));
+        const pending = consumePendingQqInfo(task.taskId, owner);
+        if (result.uin !== selected.uin) throw loginError('QQ 授权身份与目标账号不一致', 409);
+        return { ...result, appId: APP_ID, channelId: internal.channel.id, ...(pending?.openId ? { openId: pending.openId } : {}), ...(pending?.friendOpenIds ? { friendOpenIds: pending.friendOpenIds } : {}) };
+      }
+      await new Promise(resolve => setTimeout(resolve, 500));
+    }
+    throw new Error('QQ 一键登录超时，请重新扫码');
+  } finally { await cancel(task.taskId, owner).catch(() => {}); }
 }
 
 /**
@@ -459,9 +705,14 @@ module.exports = {
   launchEnabled,
   capability,
   pluginToken,
-  create: guarded(create, { creating: true }),
-  status: guarded(status),
-  code: guarded(code),
+  create: createOnChannel,
+  status: withTaskChannel(guarded(status)),
+  code: withTaskChannel(guarded(code)),
+  passwordAction: withTaskChannel(guarded(passwordAction)),
+  savedAccounts: guarded(savedAccounts),
+  refreshSavedAccount: guarded(refreshSavedAccount),
+  peekPendingQqInfo,
+  consumePendingQqInfo,
   cancel: guarded(cancel),
   logout: guarded(logout),
   releaseIdleSession,

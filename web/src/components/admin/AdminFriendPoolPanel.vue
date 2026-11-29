@@ -8,6 +8,7 @@ import PoolReadStatus from '@/components/friends/PoolReadStatus.vue'
 import { useAccountStore } from '@/stores/account'
 import { running, selectedAccountIds } from '@/stores/friend-import'
 import { useToastStore } from '@/stores/toast'
+import { getPoolLinkStatus } from '@/utils/friend-pool-status'
 
 const toast = useToastStore()
 const accountStore = useAccountStore()
@@ -30,6 +31,7 @@ interface PoolEntry {
   pendingCount: number
   friendCount: number
   deadCount: number
+  linkExpired?: boolean
   expiredCount?: number
   visitClosed?: boolean
   visitClosedAt?: number
@@ -116,13 +118,8 @@ const filtered = computed(() => {
     ? 0
     : Number(levelFilter.value)
   return entries.value.filter((entry) => {
-    const expired = !entry.shareKey || entry.deadCount > 0
-    const visitClosed = !expired && entry.visitClosed === true
-    if (statusFilter.value === 'valid' && (expired || visitClosed))
-      return false
-    if (statusFilter.value === 'expired' && !expired)
-      return false
-    if (statusFilter.value === 'visit-closed' && !visitClosed)
+    const status = getPoolLinkStatus(entry)
+    if (statusFilter.value !== 'all' && statusFilter.value !== status)
       return false
     if (levelFilter.value === 'none' && Number(entry.level) > 0)
       return false
@@ -147,22 +144,26 @@ watch([allSelected, someSelected], ([all, some]) => {
 
 /** 状态优先级：已失效 > 拜访关闭 > 正常 */
 function statusLabel(entry: PoolEntry) {
-  if (!entry.shareKey || entry.deadCount > 0)
+  const status = getPoolLinkStatus(entry)
+  if (status === 'expired')
     return '已失效'
-  if (entry.visitClosed)
+  if (status === 'visit-closed')
     return '拜访关闭'
   return '正常'
 }
 
 function statusClass(entry: PoolEntry) {
-  if (!entry.shareKey || entry.deadCount > 0)
+  const status = getPoolLinkStatus(entry)
+  if (status === 'expired')
     return 'bg-red-100 text-red-700 dark:bg-red-900/30 dark:text-red-300'
-  if (entry.visitClosed)
+  if (status === 'visit-closed')
     return 'bg-amber-100 text-amber-700 dark:bg-amber-900/30 dark:text-amber-300'
   return 'bg-green-100 text-green-700 dark:bg-green-900/30 dark:text-green-300'
 }
 
 function statusTitle(entry: PoolEntry) {
+  if (entry.linkExpired === true)
+    return '链接已失效：未返回好友申请令牌，请重新分享链接'
   if (!entry.shareKey)
     return '缺少 share_key，无法申请'
   if (entry.deadCount > 0)

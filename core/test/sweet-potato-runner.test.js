@@ -8,6 +8,8 @@ const path = require('node:path');
 function harness({ at = '2026-11-26T23:00:00+08:00', config = {}, settings = {}, runtime = {}, failPersist = false, shareFixture = {} } = {}) {
     let now = Date.parse(at), connected = true, epoch = 0, waiting = false, manual = false, balance = 100;
     let commission = 10, shared = shareFixture.shared === true, runnable = true;
+    let shareAt = shareFixture.shareAt || (shared ? Math.floor(now / 1000) : 0);
+    let shareBonus = shareFixture.shareBonus || (shareAt ? 19 : 0);
     const calls = [], locks = [], reports = [], shareCalls = [];
     const share = {
         checkCanShare: async (...args) => {
@@ -18,6 +20,11 @@ function harness({ at = '2026-11-26T23:00:00+08:00', config = {}, settings = {},
         },
         reportActivityShare: async (...args) => {
             shareCalls.push({ method: 'ReportShare', args });
+            if (shareFixture.reportError && shareFixture.reportCommitted) {
+                shareAt = Math.floor(now / 1000); shareBonus = 19;
+            } else if (!shareFixture.reportError) {
+                shareAt = Math.floor(now / 1000); shareBonus = 19;
+            }
             if (shareFixture.reportError) throw new Error(shareFixture.reportError);
             return {};
         },
@@ -26,8 +33,8 @@ function harness({ at = '2026-11-26T23:00:00+08:00', config = {}, settings = {},
     const goods = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10].map(id => ({ id, items: [{ id: id + 1000, count: 1 }] }));
     const bought = new Map();
     const node = () => ({ activity: { id: 2026111708, visible: true, start_time: 1, end_time: 9999999999 }, sweet_potato: {
-        claims: { seed_claimed: true, shared }, ...(shareFixture.missingRedDot ? {} : { red_dots: { share_unclaimed: shareFixture.redDot ?? !shared } }),
-        bonus_price: shared ? 19 : 0, base_price: 81, coins: balance, pending_commission_coin: commission,
+        claims: { seed_claimed: true, shared }, ...(shareAt ? { share: { bonus: shareBonus, timestamp: shareAt } } : {}), ...(shareFixture.missingRedDot ? {} : { actions: { field_1: 1, field_2: 0, field_3: 0 } }),
+        bonus_price: shareBonus, base_price: 81, coins: balance, pending_commission_coin: commission,
     } });
     const types = new Proxy({}, { get: () => ({ encode: input => ({ finish: () => input }), decode: input => input }) });
     const onRpc = { fn: null };
@@ -43,12 +50,12 @@ function harness({ at = '2026-11-26T23:00:00+08:00', config = {}, settings = {},
             let field, result;
             if (cmd === 97) {
                 field = 'maple_market_get_goods_list';
-                result = { activity_coin: balance, goods: goods.map(row => ({ goods_id: row.id, activity_coin_price: 10, exchangeable: true,
-                    limit_type: 2, limit_times: 1, purchased_total: bought.get(row.id) || 0 })) };
+                result = { activity_coin: balance, goods: goods.map(row => ({ goods_id: row.id, activity_coin_price: 10,
+                    limit_type: 2, limit_times: 1, exchanged: bought.get(row.id) || 0 })) };
             } else if (cmd === 96) {
                 field = 'maple_market_exchange'; const { goods_id: id, exchange_count: count } = request[field];
                 balance -= 10 * count; bought.set(id, count);
-                result = { activity_coin_cost: 10 * count, activity_coin: balance, items: [{ id: id + 1000, count }] };
+                result = { activity_coin_cost: 10 * count, activity_coin: balance, exchange_count: count, exchanged: bought.get(id), items: [{ id: id + 1000, count }] };
             } else if (cmd === 98) {
                 if (shareFixture.mutationError) throw new Error(shareFixture.mutationError);
                 assert.equal(service, 'gamepb.activitypb.ActivityService');
@@ -56,8 +63,8 @@ function harness({ at = '2026-11-26T23:00:00+08:00', config = {}, settings = {},
                 assert.equal(request.id, 2026111708);
                 assert.equal(Object.keys(request.maple_market_share_boost).length, 0);
                 field = 'maple_market_share_boost';
-                shared = !shareFixture.badReceipt;
-                result = { boost_value: 19, final_price: 100 };
+                shared = true;
+                result = { price: 100, field_3: 7, shop: { gid: 100, share_key: 'test' } };
             } else if (cmd === 99) {
                 field = 'maple_market_claim_commission'; balance += commission;
                 result = { claimed_coin: commission, activity_coin: balance }; commission = 0;
@@ -84,6 +91,7 @@ function harness({ at = '2026-11-26T23:00:00+08:00', config = {}, settings = {},
         disconnect: () => { connected = false; }, reset: () => { epoch++; }, wait: () => { waiting = true; },
         manual: () => { manual = true; }, releaseManual: () => { manual = false; },
         cmds: cmd => calls.filter(row => row.request?.cmd === cmd),
+        operate: (...args) => context.module.exports.operateSweetPotato(...args),
         run: () => context.module.exports.runSweetPotatoAutomation({ getSettings: () => settings, getConfig: () => config, getRuntime: () => runtime, setRuntime: value => { if (failPersist) throw new Error('disk write failed'); Object.assign(runtime, value); }, canRun: () => runnable,
             report: (...args) => reports.push(args) }),
     };
@@ -138,11 +146,14 @@ test('share switch, master switch and completed state prevent duplicate mutation
     }
 });
 
-test('share red dot may be absent; explicit false still closes the entry', async () => {
-    const absent = harness({ settings: shareSettings(), shareFixture: { missingRedDot: true } });
-    await absent.run(); assert.equal(absent.cmds(98).length, 1); assert.equal(absent.shareCalls.length, 2);
-    const closed = harness({ settings: shareSettings(), shareFixture: { redDot: false } });
-    await closed.run(); assert.equal(closed.cmds(98).length, 0); assert.deepEqual(closed.shareCalls, []);
+test('recent action numbers may be absent or zero without closing the share entry', async () => {
+    for (const fixture of [{ missingRedDot: true }, { redDot: false }, {}]) {
+        const h = harness({ settings: shareSettings(), shareFixture: fixture });
+        await h.run();
+        assert.equal(h.cmds(98).length, 1);
+        assert.equal(h.shareCalls.length, 2);
+        assert.ok(h.reports.some(row => /分享暴击成功/.test(row[1])));
+    }
 });
 
 test('share cancellation before mutation and between check/report stops subsequent writes', async () => {
@@ -198,14 +209,49 @@ test('cancellation after cmd98 or setting disable during check prevents ReportSh
     await disabled.run(); assert.deepEqual(disabled.shareCalls.map(row => row.method), ['CheckCanShare']); assert.deepEqual(disabled.reports, []);
 });
 
-test('bad share receipt and ambiguous transport failure do not report or blindly retry cmd98', async () => {
+test('bad cmd98 receipt and ambiguous transport still report then verify state without replaying cmd98', async () => {
     for (const fixture of [{ badReceipt: true }, { mutationError: 'mock cmd98 timeout' }]) {
-        const h = harness({ settings: shareSettings(), shareFixture: fixture }); await h.run();
-        assert.equal(h.cmds(98).length, 1); assert.deepEqual(h.shareCalls, []);
-        assert.ok(h.reports.some(row => row[2] === true && /待核对|timeout/.test(row[1])));
-        h.advance(60000); await h.run(); assert.equal(h.cmds(98).length, 1, 'uncertain share remains in cooldown');
-        h.advance(600000); await h.run(); assert.equal(h.cmds(98).length, 1, 'uncertain share is not replayed after cooldown on the same day');
-        assert.deepEqual(h.shareCalls, []);
+        const h = harness({ settings: shareSettings(), shareFixture: fixture });
+        await h.run();
+        assert.equal(h.cmds(98).length, 1);
+        assert.deepEqual(h.shareCalls.map(row => row.method), ['CheckCanShare', 'ReportShare']);
+        assert.ok(h.reports.some(row => /分享暴击成功/.test(row[1]) && row[2] !== true));
+        h.advance(60000); await h.run();
+        h.advance(600000); await h.run();
+        assert.equal(h.cmds(98).length, 1, 'uncertain activity mutation must never be replayed on the same day');
+        assert.equal(h.shareCalls.length, 2);
+    }
+});
+
+test('a confirmed share is rechecked after Beijing day rollover without treating yesterday as today', async () => {
+    const h = harness({ at: '2026-11-26T23:59:00+08:00', settings: shareSettings() });
+    await h.run();
+    assert.equal(h.cmds(98).length, 1);
+    assert.equal(h.shareCalls.filter(row => row.method === 'ReportShare').length, 1);
+    h.advance(120000); await h.run();
+    assert.equal(h.cmds(98).length, 1, 'a retained claim repairs reporting rather than duplicating the seed mutation');
+    assert.equal(h.shareCalls.filter(row => row.method === 'ReportShare').length, 2, 'yesterday boost cannot complete the new day');
+    h.advance(60000); await h.run();
+    assert.equal(h.shareCalls.filter(row => row.method === 'ReportShare').length, 2);
+});
+
+test('overlapping manual and automatic share paths keep a single activity mutation and report', async () => {
+    for (const owner of ['manual', 'automatic']) {
+        const h = harness({ settings: shareSettings() });
+        let entered, release;
+        const started = new Promise(resolve => { entered = resolve; });
+        const gate = new Promise(resolve => { release = resolve; });
+        h.onRpc.fn = async ({ request }) => { if (request.cmd === 98) { entered(); await gate; } };
+        const running = owner === 'manual' ? h.operate('share') : h.run();
+        await started;
+        if (owner === 'manual') await h.run();
+        await assert.rejects(h.operate('share'), /正在处理/);
+        release(); await running;
+        assert.equal(h.cmds(98).length, 1, owner);
+        assert.equal(h.shareCalls.filter(row => row.method === 'ReportShare').length, 1, owner);
+        h.advance(60000); await h.run();
+        assert.equal(h.cmds(98).length, 1, owner);
+        assert.equal(h.shareCalls.filter(row => row.method === 'ReportShare').length, 1, owner);
     }
 });
 

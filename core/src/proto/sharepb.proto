@@ -36,3 +36,30 @@ message ClaimShareRewardRequest {
 message ClaimShareRewardReply {
     repeated corepb.Item items = 1;  // 奖励物品列表（field 1，wire type 2）
 }
+
+// 牧场每日分享使用 share_id=102；独立保留官方字段，避免旧礼包 bool 请求只能编码为 1。
+message RanchShareInfo {
+    int64 share_count = 1;
+    bool is_claimed = 2;
+}
+
+message RanchReportShareRequest {
+    int64 share_id = 1;
+    repeated int64 params = 2;
+    int32 channel = 3;
+    int64 doc_id = 4;
+}
+
+message RanchReportShareReply {
+    map<int64, RanchShareInfo> share_infos = 1;
+}
+
+message RanchClaimShareRewardRequest {
+    int64 share_id = 1;
+}
+
+message RanchClaimShareRewardReply {
+    repeated corepb.Item rewards = 1;
+    map<int64, RanchShareInfo> share_infos = 2;
+    repeated corepb.Item compensated_items = 3;
+}
