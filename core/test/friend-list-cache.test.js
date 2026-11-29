@@ -33,13 +33,33 @@ test('shared list cache merges concurrent reads and refreshes after five minutes
     f.advance(300000); await f.getFriendsList(); assert.equal(calls, 2);
     f.setFriendsListCache(null); await f.getFriendsList(); assert.equal(calls, 3);
 });
-test('empty and failed friend refreshes are rate limited but recover', async () => {
-    for (const fails of [true, false]) {
-        let calls = 0;
-        const f = fixture(async () => { calls++; if (fails && calls === 1) throw Error('offline'); return { game_friends: [] }; });
-        await f.getFriendsList(); await f.getFriendsList(); assert.equal(calls, 1);
-        f.advance(300000); await f.getFriendsList(); assert.equal(calls, 2);
-    }
+test('empty successful refreshes are rate limited', async () => {
+    let calls = 0;
+    const f = fixture(async () => { calls++; return { game_friends: [] }; });
+    await f.getFriendsList(); await f.getFriendsList(); assert.equal(calls, 1);
+    f.advance(300000); await f.getFriendsList(); assert.equal(calls, 2);
+});
+test('force flag reaches API and failed refresh preserves cache without reporting success', async () => {
+    const flags = [];
+    const f = fixture(async force => {
+        flags.push(force);
+        if (flags.length === 2) throw Error('offline');
+        return { game_friends: [{ gid: 11, name: 'old' }] };
+    });
+    const old = await f.getFriendsList();
+    await assert.rejects(f.getFriendsList(true), /offline/);
+    assert.equal(f.getFriendsListCache(), old);
+    await f.getFriendsList();
+    assert.deepEqual(flags, [false, true, false]);
+});
+test('all failed QQ batches reject before replacing cache while partial data remains usable', async () => {
+    let calls = 0;
+    const f = fixture(async () => ++calls === 1
+        ? { game_friends: [{ gid: 11, name: 'old' }] }
+        : { game_friends: [], qqSyncDiagnostics: { failedBatches: 2, returned: 0 } });
+    const old = await f.getFriendsList();
+    await assert.rejects(f.getFriendsList(true), /已保留/);
+    assert.equal(f.getFriendsListCache(), old);
 });
 
 test('missing friend avatars are backfilled from visitor records by gid', async () => {

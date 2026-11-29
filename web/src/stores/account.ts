@@ -22,6 +22,8 @@ export interface Account {
   qqFriendImportResult?: {
     status: 'pending' | 'success' | 'partial' | 'failed' | 'not_requested'
     total: number
+    actualFriendCount?: number
+    recommendedCount?: number
     converted: number
     imported: number
     failed: number

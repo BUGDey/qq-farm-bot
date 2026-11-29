@@ -12,6 +12,9 @@ function normalizeResult(value) {
     error: value.error ? (value.status === 'partial' ? '部分 QQ 好友导入失败' : 'QQ 好友导入失败，请查看服务端日志') : '',
     updatedAt: updatedAt(value),
   };
+  for (const key of ['actualFriendCount', 'recommendedCount']) {
+    if (value[key] != null && Number.isFinite(Number(value[key]))) result[key] = count(value, key);
+  }
   const bootstrap = value.bootstrap;
   if (bootstrap && ['success', 'partial', 'failed'].includes(bootstrap.status)) {
     result.bootstrap = {

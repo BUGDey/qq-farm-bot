@@ -29,6 +29,8 @@ const toast = useToastStore()
 const { currentAccountId, currentAccount } = storeToRefs(accountStore)
 const {
   friends,
+  qqSyncDiagnostics,
+  friendsError,
   loading,
   dogInfoLoading,
   friendLands,
@@ -743,6 +745,23 @@ async function handleBatchAddKnownFriendGids() {
           @open-batch-add="showBatchAddGidModal = true"
         />
 
+        <div v-if="friendsError" role="alert" class="rounded-lg bg-red-50 p-3 text-sm text-red-700 dark:bg-red-900/20 dark:text-red-300">
+          {{ friendsError }}
+        </div>
+        <div v-if="isQqAccount && qqSyncDiagnostics" role="status" class="rounded-lg bg-white p-3 text-sm text-gray-600 shadow dark:bg-gray-800 dark:text-gray-300">
+          <p class="font-medium">QQ 好友资料同步：{{ friendsError ? '失败' : qqSyncDiagnostics.partial ? '同步不完整' : '已完成' }}</p>
+          <p class="mt-1 break-words">
+            已知 {{ qqSyncDiagnostics.known }} · 可查询 {{ qqSyncDiagnostics.eligible }} · 已过滤/等待 {{ qqSyncDiagnostics.filtered }} · 本轮查询 {{ qqSyncDiagnostics.attempted }} · 返回 {{ qqSyncDiagnostics.returned }} · 缺失 {{ qqSyncDiagnostics.missing }} · 失败批 {{ qqSyncDiagnostics.failedBatches }} · 等待重试 {{ qqSyncDiagnostics.pendingRetryCount }} · 暂停 {{ qqSyncDiagnostics.pausedCount }}
+          </p>
+          <p class="mt-1 text-xs">缺失仅指成功查询批中未返回的资料，不代表好友失效；缺失资料等待 30 分钟后，可在后续自动查询中重试；再次缺失暂停，手动刷新解除等待和暂停。</p>
+          <details v-if="qqSyncDiagnostics.batches.length" class="mt-2 text-xs">
+            <summary class="cursor-pointer">本轮各批统计</summary>
+            <p v-for="(batch, index) in qqSyncDiagnostics.batches" :key="index" class="mt-1">
+              第 {{ index + 1 }} 批：查询 {{ batch.requested }} · 返回 {{ batch.returned }} · 缺失 {{ batch.missing }} · {{ batch.error ? '查询失败' : '查询完成' }}
+            </p>
+          </details>
+          <button class="mt-2 rounded bg-gray-100 px-3 py-1 dark:bg-gray-700 disabled:opacity-50" :disabled="loading" @click="handleRefreshFriends">{{ loading ? '刷新中…' : '手动刷新并解除暂停' }}</button>
+        </div>
         <div v-if="friends.length === 0" class="rounded-lg bg-white p-8 text-center text-gray-500 shadow dark:bg-gray-800">
           <div class="i-carbon-user-multiple mx-auto mb-3 text-4xl text-gray-300" />
           <div class="text-base text-gray-700 font-medium dark:text-gray-200">

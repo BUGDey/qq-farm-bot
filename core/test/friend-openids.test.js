@@ -74,6 +74,8 @@ test('用 open_id 列表调 SyncAll 换回 gid 映射', async () => {
     );
     assert.equal(result.requested, 2, '重复的 open_id 要去重，小写要归一成大写');
     assert.equal(result.returned, 2);
+    assert.equal(result.actualFriendCount, 2);
+    assert.equal(result.recommendedCount, 0);
     assert.deepEqual(
       result.matched.map((friend) => [friend.gid, friend.name]),
       [
@@ -106,6 +108,35 @@ test('超过一批的 open_id 会分批发送', async () => {
     assert.equal(result.requested, 5);
     assert.equal(calls.length, 3, '5 个 open_id、每批 2 个 → 3 次请求');
     assert.equal(result.batches, 3);
+  } finally {
+    restore();
+  }
+});
+
+test('真实 SyncAll protobuf 夹具区分实际关系与去重推荐，普通关系优先', async () => {
+  await protoUtil.loadProto();
+  const Rep = protoUtil.types.SyncAllReply || protoUtil.types.SyncAllFriendsReply;
+  let batch = 0;
+  const { api, restore } = withFakeNetwork(() => Rep.encode(Rep.create(++batch === 1 ? {
+    game_friends: [{ gid: 1001, name: 'ordinary' }],
+    recommended_friends: [
+      { gid: 1001, open_id: 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA' },
+      { gid: 1002, open_id: 'BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB' },
+      { gid: 1002, open_id: 'BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB' },
+    ],
+  } : {
+    game_friends: [{ gid: 1002, name: 'now ordinary' }],
+    recommended_friends: [{ gid: 1003, open_id: 'CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC' }],
+  })).finish());
+  try {
+    const result = await api.syncFriendsFromOpenIds([
+      'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA', 'BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB',
+    ], { batchSize: 1, remember: false });
+    assert.equal(result.returned, 3);
+    assert.equal(result.actualFriendCount, 2);
+    assert.equal(result.recommendedCount, 1);
+    assert.equal(result.recommended, 1);
+    assert.equal(result.matched.find(friend => friend.gid === 1002).recommended, undefined);
   } finally {
     restore();
   }

@@ -23,8 +23,24 @@ export interface KnownFriendGidImportResult {
   error?: string
 }
 
+export interface QqSyncDiagnostics {
+  known: number
+  eligible: number
+  filtered: number
+  attempted: number
+  returned: number
+  missing: number
+  failedBatches: number
+  pendingRetryCount: number
+  pausedCount: number
+  partial: boolean
+  batches: Array<{ requested: number, returned: number, missing: number, error: string }>
+}
+
 export const useFriendStore = defineStore('friend', () => {
   const friends = ref<any[]>([])
+  const qqSyncDiagnostics = ref<QqSyncDiagnostics | null>(null)
+  const friendsError = ref('')
   const loading = ref(false)
   const dogInfoLoading = ref(false)
   const friendLands = ref<Record<string, any[]>>({})
@@ -49,6 +65,8 @@ export const useFriendStore = defineStore('friend', () => {
     friendsRequest++
     loading.value = false
     friends.value = []
+    qqSyncDiagnostics.value = null
+    friendsError.value = ''
     friendLands.value = {}
     friendLandsLoading.value = {}
     blacklist.value = []
@@ -122,15 +140,31 @@ export const useFriendStore = defineStore('friend', () => {
     const requestedId = String(accountId)
     const request = ++friendsRequest
     loading.value = true
+    friendsError.value = ''
     try {
       const res = await api.get('/api/friends', {
         headers: { 'x-account-id': accountId },
         params: forceSync ? { forceSync: 'true' } : {},
+        timeout: forceSync ? 190000 : 60000,
       })
       if (request !== friendsRequest || !isCurrentAccount(requestedId))
         return
-      if (res.data.ok) {
-        friends.value = res.data.data || []
+      const payload = res.data.data
+      qqSyncDiagnostics.value = res.data.qqSyncDiagnostics ?? payload?.qqSyncDiagnostics ?? null
+      if (res.data.ok && payload?.failed !== true) {
+        const list = Array.isArray(payload) ? payload : payload?.friends
+        if (Array.isArray(list))
+          friends.value = list
+      }
+      else {
+        friendsError.value = res.data.error || payload?.error || '好友列表刷新失败，已保留上次数据'
+      }
+    }
+    catch (error: any) {
+      if (request === friendsRequest && isCurrentAccount(requestedId)) {
+        friendsError.value = error?.response?.data?.error || error?.message || '好友列表刷新失败，已保留上次数据'
+        if (error?.response?.data?.qqSyncDiagnostics)
+          qqSyncDiagnostics.value = error.response.data.qqSyncDiagnostics
       }
     }
     finally {
@@ -477,6 +511,8 @@ export const useFriendStore = defineStore('friend', () => {
 
   return {
     friends,
+    qqSyncDiagnostics,
+    friendsError,
     loading,
     dogInfoLoading,
     friendLands,

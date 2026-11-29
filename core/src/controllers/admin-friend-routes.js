@@ -38,7 +38,8 @@ async function getFriendMetaByGid(provider, accountId) {
   let friends = [];
   try {
     if (provider && typeof provider.getFriends === "function") {
-      friends = (await provider.getFriends(accountId)) || [];
+      const result = await provider.getFriends(accountId);
+      friends = Array.isArray(result) ? result : (Array.isArray(result?.friends) ? result.friends : []);
     }
   } catch {}
 
@@ -112,7 +113,11 @@ function registerAdminFriendRoutes({
     try {
       const forceSync = req.query.forceSync === "true";
       const data = await provider.getFriends(accountId, forceSync);
-      res.json({ ok: true, data });
+      // Preserve the public array payload for existing API consumers.
+      const friends = Array.isArray(data) ? data : (Array.isArray(data?.friends) ? data.friends : undefined);
+      res.json({ ok: data?.failed !== true, data: friends,
+        qqSyncDiagnostics: data?.qqSyncDiagnostics || null,
+        ...(data?.failed ? { error: data.error } : {}) });
     } catch (error) {
       sendProviderError(res, error);
     }

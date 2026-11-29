@@ -39,6 +39,7 @@ module.exports = {
   batchGetFriendDogInfo,
   syncFriendsFromGids,
   bootstrapQqFriendGids: friendApi.bootstrapQqFriendGids,
+  getLastQqSyncDiagnostics: () => friendApi.getLastQqSyncDiagnostics(),
   fetchFriendsDogInfo,
   delFriend: friendApi.delFriend,
 };

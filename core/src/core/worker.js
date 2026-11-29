@@ -54,6 +54,7 @@ const {
     runBadOnceOnStartup,
     runGoldenBugPlacement,
     getFriendsList,
+    getLastQqSyncDiagnostics,
     getFriendLandsDetail,
     doFriendOperation,
     getFriendDogInfo,
@@ -2112,6 +2113,11 @@ async function startBot(config) {
                     if (openIds.length) {
                         const imported = await require('../services/friend-api').syncFriendsFromOpenIds(openIds);
                         if (!isCurrentLogin()) return;
+                        for (const key of ['actualFriendCount', 'recommendedCount']) {
+                            if (imported[key] != null && Number.isFinite(Number(imported[key]))) {
+                                result[key] = Math.max(0, Math.floor(Number(imported[key])));
+                            }
+                        }
                         result.converted = imported.returned || 0;
                         result.imported = imported.remembered === false ? 0 : result.converted;
                         if (imported.errors?.length) {
@@ -2677,9 +2683,16 @@ async function handleApiCallInScene(msg) {
             case 'getFarmScene':
                 result = await require('../services/farm-scene').getFarmScene();
                 break;
-            case 'getFriends':
-                result = await getFriendsList(args[0] === true);
+            case 'getFriends': {
+                try {
+                    const friends = await getFriendsList(args[0] === true);
+                    result = { friends, qqSyncDiagnostics: getLastQqSyncDiagnostics() };
+                } catch {
+                    result = { failed: true, error: '好友列表刷新失败，已保留上次数据',
+                        qqSyncDiagnostics: getLastQqSyncDiagnostics() };
+                }
                 break;
+            }
             case 'getDiamondBalance':
                 result = await require('../services/pay').getDiamondBalance();
                 {

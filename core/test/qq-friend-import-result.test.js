@@ -11,6 +11,18 @@ test('friend import public DTO whitelists counts and removes raw errors and IDs'
     error: 'QQ 好友导入失败，请查看服务端日志', updatedAt: 0 });
 });
 
+test('source counts preserve explicit zero but remain unknown for old records', () => {
+  const old = normalizeResult({ status: 'success' });
+  assert.equal(Object.hasOwn(old, 'actualFriendCount'), false);
+  assert.equal(Object.hasOwn(old, 'recommendedCount'), false);
+  const current = normalizeResult({ status: 'success', actualFriendCount: 8.9, recommendedCount: 0 });
+  assert.equal(current.actualFriendCount, 8);
+  assert.equal(current.recommendedCount, 0);
+  const invalid = normalizeResult({ status: 'success', actualFriendCount: null, recommendedCount: Infinity });
+  assert.equal(Object.hasOwn(invalid, 'actualFriendCount'), false);
+  assert.equal(Object.hasOwn(invalid, 'recommendedCount'), false);
+});
+
 test('no capture and independent farm bootstrap expose safe bounded statistics', () => {
   const result = normalizeResult({ status: 'not_requested', failed: 0,
     bootstrap: { status: 'partial', discovered: 33, added: 5.9, verified: -2,

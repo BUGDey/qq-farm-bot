@@ -154,7 +154,10 @@ function apiFixture({ gids = [1], failAt = 0, platform = 'qq', checkpoint } = {}
     const start = file.indexOf('async function fetchQqFriendsByKnownGids(');
     const end = file.indexOf('/** Get pending friend applications.', start);
     const context = { CONFIG: { platform }, QQ_FRIEND_LIST_BATCH_SIZE: 35,
-        getEffectiveKnownQqFriendGids: () => gids, toLong: n => n,
+        getEffectiveKnownQqFriendGids: () => gids, getKnownFriendGids: () => gids,
+        getUserState: () => ({ gid: 999 }), process: { env: { FARM_ACCOUNT_ID: 'fixture' } },
+        normalizeFriendGids: n => [...new Set(n)], toNum: Number, isTransientNetworkError: () => false,
+        networkEvents: null, toLong: n => n,
         types: { GetGameFriendsRequest: { create: n => n, encode: n => ({ finish: () => n }) },
             GetAllFriendsRequest: { create: n => n, encode: n => ({ finish: () => n }) },
             GetAllFriendsReply: { decode: n => n } },
@@ -165,9 +168,11 @@ function apiFixture({ gids = [1], failAt = 0, platform = 'qq', checkpoint } = {}
         }, syncKnownFriendGidsFromRecentVisitorsOnce: async () => { visitors++; },
         syncKnownFriendGidsFromFriends: () => { remember++; },
         extractReplyFriends: reply => reply.game_friends, dedupeFriendsByGid: n => n,
-        buildFriendReply: game_friends => ({ game_friends }), logWarn() {}, randomDelay: async () => {},
+        buildFriendReply: game_friends => ({ game_friends }), logWarn() {}, log() {}, randomDelay: async () => {},
     };
-    vm.runInNewContext(`${file.slice(start, end)}; this.getAllFriends = getAllFriends;`, context);
+    const state = file.slice(file.indexOf('const QQ_MISSING_RETRY_MS'), file.indexOf('// ===== Dog Name'));
+    const helpers = file.slice(file.indexOf('function safeQqSyncError('), start);
+    vm.runInNewContext(`${state}\n${helpers}\n${file.slice(start, end)}; this.getAllFriends = getAllFriends;`, context);
     return { run: (options = {}) => context.getAllFriends(true,
         { strict: true, skipVisitorSeed: true, checkpoint, ...options }), methods,
     visitors: () => visitors, remember: () => remember };

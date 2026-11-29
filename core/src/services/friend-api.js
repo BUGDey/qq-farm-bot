@@ -38,6 +38,37 @@ let nextEmptyVisitorRetryAt = 0;
 let hasBootstrappedQqFriendGids = false;
 const invalidKnownFriendGidCooldownUntil = new Map();
 const visitTokensByGid = new Map();
+const QQ_MISSING_RETRY_MS = 30 * 60 * 1000;
+const QQ_MISSING_STATE_LIMIT = 5000;
+const missingQqFriendGids = new Map(); // gid -> { retryAt, checking }; no credentials or friend metadata
+let qqSyncScope = '';
+let qqSyncEpoch = 0;
+let lastQqSyncDiagnostics = null;
+
+function resetQqSyncState() {
+  missingQqFriendGids.clear();
+  lastQqSyncDiagnostics = null;
+  qqSyncScope = '';
+  qqSyncEpoch++;
+}
+
+function ensureQqSyncScope() {
+  const scope = JSON.stringify([process.env.FARM_ACCOUNT_ID || '', toNum(getUserState().gid)]);
+  if (scope !== qqSyncScope) {
+    resetQqSyncState();
+    qqSyncScope = scope;
+  }
+  return qqSyncEpoch;
+}
+
+function getLastQqSyncDiagnostics() {
+  ensureQqSyncScope();
+  return lastQqSyncDiagnostics ? JSON.parse(JSON.stringify(lastQqSyncDiagnostics)) : null;
+}
+
+if (networkEvents && typeof networkEvents.on === 'function') {
+  networkEvents.on('disconnect', resetQqSyncState);
+}
 
 // ===== Dog Name =====
 function getDogName(dogId) {
@@ -431,6 +462,7 @@ async function bootstrapQqFriendGids() {
     try {
       const verified = await fetchQqFriendsByKnownGids();
       verifiedCount = verified.length;
+      if (verified.qqSyncDiagnostics?.partial) errors.push('verify: 好友批量查询结果不完整');
       syncKnownFriendGidsFromFriends(verified);
     } catch (err) {
       errors.push(`verify: ${err.message}`);
@@ -580,6 +612,21 @@ function handleFriendEnterError(gid, friendName, error) {
 
 // ===== QQ friend APIs =====
 
+/** Only expose a bounded error category: upstream messages can contain credentials and IDs. */
+function safeQqSyncError(err) {
+  if (isTransientNetworkError(err) || /network|timeout|socket|connection/i.test(String(err?.message || ''))) {
+    return '网络请求失败，请稍后重试';
+  }
+  return '好友批量查询失败';
+}
+
+function storeMissingQqFriend(gid, previous, now) {
+  if (!missingQqFriendGids.has(gid) && missingQqFriendGids.size >= QQ_MISSING_STATE_LIMIT) {
+    missingQqFriendGids.delete(missingQqFriendGids.keys().next().value);
+  }
+  missingQqFriendGids.set(gid, { retryAt: previous ? null : now + QQ_MISSING_RETRY_MS, checking: false });
+}
+
 /** Fetch QQ friends by batch-requesting known GIDs via GetGameFriends. */
 async function fetchQqFriendsByKnownGids(options = {}) {
   const checkpoint = options.checkpoint || (() => {});
@@ -588,13 +635,52 @@ async function fetchQqFriendsByKnownGids(options = {}) {
     throw new Error('GetGameFriends 接口类型未加载');
   }
 
-  const gids = getEffectiveKnownQqFriendGids();
-  if (gids.length === 0) {
-    if (options.strict) throw new Error('没有可查询的 QQ 好友 GID，请先在好友页同步或维护好友');
-    return [];
+  const epoch = ensureQqSyncScope();
+  if (options.force) missingQqFriendGids.clear();
+  const now = Date.now();
+  const known = normalizeFriendGids(getKnownFriendGids());
+  const ownGid = toNum(getUserState().gid);
+  const effective = getEffectiveKnownQqFriendGids().filter(gid => gid !== ownGid);
+  const knownSet = new Set(known);
+  for (const gid of missingQqFriendGids.keys()) {
+    if (!knownSet.has(gid)) missingQqFriendGids.delete(gid);
   }
-
+  const gids = effective.filter(gid => {
+    const state = missingQqFriendGids.get(gid);
+    return !state || (!state.checking && state.retryAt !== null && state.retryAt <= now);
+  });
+  const diagnostics = { known: known.length, eligible: gids.length, filtered: known.length - gids.length,
+    attempted: 0, returned: 0, missing: 0, failedBatches: 0, pendingRetryCount: 0, pausedCount: 0,
+    partial: false, batches: [] };
   const allFriends = [];
+  const returnedRequestedGids = new Set();
+  const finish = () => {
+    const unique = dedupeFriendsByGid(allFriends);
+    diagnostics.returned = returnedRequestedGids.size;
+    diagnostics.pendingRetryCount = 0;
+    diagnostics.pausedCount = 0;
+    if (epoch === qqSyncEpoch) {
+      const eligibleSet = new Set(effective);
+      for (const [gid, state] of missingQqFriendGids) {
+        if (!eligibleSet.has(gid)) continue;
+        if (state.retryAt === null) diagnostics.pausedCount++;
+        else diagnostics.pendingRetryCount++;
+      }
+      diagnostics.partial = diagnostics.missing > 0 || diagnostics.failedBatches > 0
+        || diagnostics.pendingRetryCount > 0 || diagnostics.pausedCount > 0;
+      lastQqSyncDiagnostics = diagnostics;
+    }
+    Object.defineProperty(unique, 'qqSyncDiagnostics', { value: diagnostics, enumerable: false });
+    return unique;
+  };
+  if (gids.length === 0) {
+    const result = finish();
+    (diagnostics.partial ? logWarn : log)('好友', 'QQ 好友批量查询结束', {
+      module: 'friend', event: '好友列表接口', result: diagnostics.partial ? 'partial' : 'empty', ...diagnostics,
+    });
+    if (options.strict && effective.length === 0) throw new Error('没有可查询的 QQ 好友 GID，请先在好友页同步或维护好友');
+    return result;
+  }
   for (let i = 0; i < gids.length; i += QQ_FRIEND_LIST_BATCH_SIZE) {
     checkpoint();
     const batch = gids.slice(i, i + QQ_FRIEND_LIST_BATCH_SIZE);
@@ -602,6 +688,16 @@ async function fetchQqFriendsByKnownGids(options = {}) {
       types.GetGameFriendsRequest.create({ gids: batch.map(g => toLong(g)), sync_flag: 1 })
     ).finish();
 
+    const prior = new Map(batch.map(gid => [gid, missingQqFriendGids.get(gid)]));
+    if (epoch === qqSyncEpoch) {
+      for (const gid of batch) {
+        const state = prior.get(gid);
+        if (state) state.checking = true;
+      }
+    }
+    const batchDiagnostic = { requested: batch.length, returned: 0, missing: 0, error: '' };
+    diagnostics.attempted += batch.length;
+    diagnostics.batches.push(batchDiagnostic);
     try {
       const { body } = await sendMsgAsync(
         'gamepb.friendpb.FriendService',
@@ -609,21 +705,41 @@ async function fetchQqFriendsByKnownGids(options = {}) {
         payload
       );
       checkpoint();
+      ensureQqSyncScope();
+      if (epoch !== qqSyncEpoch) throw Object.assign(new Error('好友查询连接已变化'), { code: 'SCENE_CANCELLED' });
       const reply = types.GetAllFriendsReply.decode(body);
-      allFriends.push(...extractReplyFriends(reply));
-    } catch (err) {
-      if (options.strict || err?.code === 'SCENE_CANCELLED' || err?.code === 'FRIEND_OPTIONS_TIMEOUT') throw err;
-      logWarn('好友',
-        `QQ 新好友接口分批请求失败(${i + 1}-${i + batch.length}/${gids.length}): ${err.message}`,
-        {
-          module: 'friend',
-          event: '好友列表接口',
-          result: 'error',
-          method: 'GetGameFriends',
-          batchSize: batch.length,
+      const rows = dedupeFriendsByGid(extractReplyFriends(reply));
+      const returned = new Set(rows.map(friend => toNum(friend.gid)));
+      allFriends.push(...rows);
+      const matchedGids = batch.filter(gid => returned.has(gid));
+      matchedGids.forEach(gid => returnedRequestedGids.add(gid));
+      batchDiagnostic.returned = matchedGids.length;
+      batchDiagnostic.missing = batch.length - matchedGids.length;
+      diagnostics.missing += batchDiagnostic.missing;
+      if (epoch === qqSyncEpoch) {
+        for (const gid of batch) {
+          if (returned.has(gid)) missingQqFriendGids.delete(gid);
+          else storeMissingQqFriend(gid, prior.get(gid), Date.now());
         }
-      );
+      }
+    } catch (err) {
+      batchDiagnostic.error = safeQqSyncError(err);
+      diagnostics.failedBatches++;
+      if (epoch === qqSyncEpoch) {
+        for (const gid of batch) {
+          const state = prior.get(gid);
+          if (state) state.checking = false;
+        }
+      }
+      finish();
+      if (options.strict || err?.code === 'SCENE_CANCELLED' || err?.code === 'FRIEND_OPTIONS_TIMEOUT') throw err;
     }
+    const batchPartial = batchDiagnostic.missing > 0 || !!batchDiagnostic.error;
+    (batchPartial ? logWarn : log)('好友', 'QQ 好友批量查询', {
+      module: 'friend', event: '好友列表接口', result: batchPartial ? 'partial' : 'ok',
+      method: 'GetGameFriends', ...batchDiagnostic,
+    });
+    finish();
 
     if (i + QQ_FRIEND_LIST_BATCH_SIZE < gids.length) {
       await randomDelay(500, 1500);
@@ -631,7 +747,12 @@ async function fetchQqFriendsByKnownGids(options = {}) {
     }
   }
 
-  return dedupeFriendsByGid(allFriends);
+  const result = finish();
+  (diagnostics.partial ? logWarn : log)('好友', 'QQ 好友批量查询结束', {
+    module: 'friend', event: '好友列表接口', result: diagnostics.partial ? 'partial' : 'ok',
+    ...diagnostics,
+  });
+  return result;
 }
 
 /** Get QQ friends by known GIDs; WeChat uses its normal GetAll endpoint. */
@@ -645,9 +766,9 @@ async function getAllFriends(forceRefresh = false, options = {}) {
     if (!options.skipVisitorSeed) await syncKnownFriendGidsFromRecentVisitorsOnce(forceRefresh);
     checkpoint();
 
-    const knownFriends = await fetchQqFriendsByKnownGids(options).catch((err) => {
+    const knownFriends = await fetchQqFriendsByKnownGids({ ...options, force: forceRefresh || options.force }).catch((err) => {
       if (options.strict || err?.code === 'SCENE_CANCELLED' || err?.code === 'FRIEND_OPTIONS_TIMEOUT') throw err;
-      logWarn('好友', `GetGameFriends 失败: ${err.message}`, {
+      logWarn('好友', `GetGameFriends 失败: ${safeQqSyncError(err)}`, {
         module: 'friend', event: '好友列表接口', result: 'error', method: 'GetGameFriends',
       });
       return [];
@@ -662,7 +783,7 @@ async function getAllFriends(forceRefresh = false, options = {}) {
         { module: 'friend', event: '好友列表接口', result: 'empty' }
       );
     }
-    return buildFriendReply(knownFriends);
+    return { ...buildFriendReply(knownFriends), qqSyncDiagnostics: knownFriends.qqSyncDiagnostics || getLastQqSyncDiagnostics() };
   }
 
   // WeChat platform: direct GetAll
@@ -888,7 +1009,6 @@ async function syncFriendsFromOpenIds(openIds, options = {}) {
   const friends = new Map();
   const errors = [];
   let batches = 0;
-  let recommended = 0;
   let failed = 0;
 
   for (let cursor = 0; cursor < ids.length; cursor += batchSize) {
@@ -922,7 +1042,6 @@ async function syncFriendsFromOpenIds(openIds, options = {}) {
           level: toNum(rec.level) || 0,
           recommended: true,
         });
-        recommended += 1;
       }
     } catch (err) {
       failed += slice.length;
@@ -944,7 +1063,9 @@ async function syncFriendsFromOpenIds(openIds, options = {}) {
     failed,
     remembered: !errors.some(error => error.startsWith('写入已知 GID 失败')),
     batches,
-    recommended,
+    recommended: list.filter(friend => friend.recommended === true).length,
+    actualFriendCount: list.filter(friend => friend.recommended !== true).length,
+    recommendedCount: list.filter(friend => friend.recommended === true).length,
     returned: list.length,
     matched: list,
     errors,
@@ -1049,6 +1170,7 @@ async function harvestFriendOpenIds(options = {}) {
 }
 
 module.exports = {
+  getLastQqSyncDiagnostics,
   getFriendApiDiagnostics: () => ({
     invalidKnownFriendCooldowns: invalidKnownFriendGidCooldownUntil.size,
     visitTokens: visitTokensByGid.size,

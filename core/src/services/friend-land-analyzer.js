@@ -323,7 +323,7 @@ async function getFriendsList(forceRefresh = false) {
   if (!forceRefresh && Date.now() < friendsListRefreshAt) return friendsListCache || [];
   friendsListRefreshAt = Date.now() + FRIEND_LIST_REFRESH_MS;
   friendsListPendingAt = Date.now();
-  friendsListPending = fetchFriendsList();
+  friendsListPending = fetchFriendsList(forceRefresh);
   try {
     return await friendsListPending;
   } finally {
@@ -372,7 +372,7 @@ async function backfillFriendAvatarsFromVisitors(friends) {
   return backfilled;
 }
 
-async function fetchFriendsList() {
+async function fetchFriendsList(forceRefresh = false) {
   try {
     log('好友', '开始获取好友列表', {
       module: 'friend',
@@ -380,7 +380,11 @@ async function fetchFriendsList() {
     });
 
     const { getAllFriends } = require('./friend-api');
-    const allFriendsReply = await getAllFriends(true);
+    const allFriendsReply = await getAllFriends(forceRefresh);
+    const diagnostics = allFriendsReply.qqSyncDiagnostics;
+    if (diagnostics?.failedBatches > 0 && diagnostics.returned === 0) {
+      throw new Error('QQ 好友资料查询失败，已保留上次好友列表');
+    }
     const rawFriends = allFriendsReply.game_friends || [];
     const userState = getUserState();
     const accountId = process.env.FARM_ACCOUNT_ID || '';
@@ -433,12 +437,12 @@ async function fetchFriendsList() {
 
     const cachedDogCount = dogInfoCache ? Object.keys(dogInfoCache).length : 0;
     log('好友',
-      `获取好友列表成功，共 ${friends.length} 位好友${ 
+      `${diagnostics?.partial ? '好友资料同步不完整，本轮返回' : '获取好友列表成功，共'} ${friends.length} 位好友${
         cachedDogCount > 0 ? `，已从缓存加载 ${cachedDogCount} 个狗信息` : ''}`,
       {
         module: 'friend',
         event: '获取好友列表',
-        result: 'ok',
+        result: diagnostics?.partial ? 'partial' : 'ok',
         count: friends.length,
         cachedDogInfoCount: cachedDogCount,
         avatarCount,
@@ -466,7 +470,8 @@ async function fetchFriendsList() {
       result: 'error',
       error: err.message,
     });
-    return [];
+    friendsListRefreshAt = 0;
+    throw err;
   }
 }
 

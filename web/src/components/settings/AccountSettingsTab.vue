@@ -264,6 +264,10 @@ function accountAvatar(acc: any) {
           <p v-if="acc.qqFriendImportResult.status !== 'not_requested'" class="mt-1">
             获取 {{ acc.qqFriendImportResult.total }} · 转换 {{ acc.qqFriendImportResult.converted }} · 导入 {{ acc.qqFriendImportResult.imported }} · 失败 {{ acc.qqFriendImportResult.failed }}
           </p>
+          <p v-if="acc.qqFriendImportResult.actualFriendCount != null || acc.qqFriendImportResult.recommendedCount != null" class="mt-1">
+            <span v-if="acc.qqFriendImportResult.actualFriendCount != null">普通好友 {{ acc.qqFriendImportResult.actualFriendCount }}</span>
+            <span v-if="acc.qqFriendImportResult.recommendedCount != null"> · 推荐好友 {{ acc.qqFriendImportResult.recommendedCount }}</span>
+          </p>
           <p v-if="acc.qqFriendImportResult.error" class="mt-1 break-words text-amber-700 dark:text-amber-400">
             {{ acc.qqFriendImportResult.error }}
           </p>

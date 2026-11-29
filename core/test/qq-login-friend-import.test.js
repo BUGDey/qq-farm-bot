@@ -57,6 +57,13 @@ test('saved-profile friend OpenIDs import then bootstrap and force-refresh list 
   assert.equal(config.friendOpenIdsError, '');
 });
 
+test('game conversion source counts reach persisted worker result', async () => {
+  const result = await runImport({ loginType: 'napcat_open_auth', qqFriendOpenIds: ['A'] },
+    { syncResult: { returned: 3, actualFriendCount: 2, recommendedCount: 1, errors: [] } });
+  assert.equal(result.messages[0].result.actualFriendCount, 2);
+  assert.equal(result.messages[0].result.recommendedCount, 1);
+});
+
 test('missing QQ OpenIDs retains existing farm-side bootstrap', async () => {
   const result = await runImport({ loginType: 'napcat_open_auth' });
   assert.deepEqual(result.calls, [['bootstrap']]);
