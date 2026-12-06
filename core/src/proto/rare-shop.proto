@@ -1,0 +1,42 @@
+syntax = "proto3";
+package gamepb.shoppb;
+import "corepb.proto";
+
+// Separate file to leave the existing shop protocol unchanged. Field numbers
+// match the 2026-12-04 captured RefreshShopInfo / RefreshShopBuy messages.
+message RefreshShopGoods {
+    int64 index = 1;
+    int64 item_id = 2;
+    int64 item_count = 3; // remaining individual seeds, not a reward bundle size
+    int64 price_id = 4;
+    int64 price = 5; // unit price
+    int64 bought_count = 7; // total slot limit, not purchased-so-far
+    string discount = 8;
+}
+message RefreshShopRotation { int64 next_refresh_time = 4; }
+message RefreshShopRefreshOption {
+    int64 id = 1;
+    int64 count = 3;
+    corepb.Item cost = 4;
+}
+message RefreshShopInfoRequest { int64 shop_id = 1; }
+message RefreshShopInfoReply {
+    int64 status = 1;
+    repeated RefreshShopGoods goods_list = 2;
+    repeated RefreshShopRefreshOption refresh_options = 3;
+    RefreshShopRotation rotation = 4;
+    int64 ad_remaining = 5;
+    int64 ad_unit_id = 6;
+}
+message RefreshShopBuyRequest {
+    int64 shop_id = 1;
+    int64 source = 2;
+    int64 index = 3;
+    int64 count = 4;
+}
+message RefreshShopBuyReply {
+    RefreshShopGoods goods = 1;
+    corepb.Item get_item = 2;
+    corepb.Item cost_item = 3;
+    RefreshShopRotation rotation = 4;
+}

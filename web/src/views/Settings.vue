@@ -316,14 +316,14 @@ async function saveCurrentAccountSettings(_module?: string, quiet = false, autom
 }
 
 async function saveAutoCodeRefreshSettings() {
-  if (!accountConfigReady.value || autoCodeRefreshSaving.value)
+  if (currentAccount.value?.platform !== 'wx' || !accountConfigReady.value || autoCodeRefreshSaving.value)
     return
   autoCodeRefreshSaving.value = true
   try {
     const result = await settingStore.saveAutoCodeRefresh(String(currentAccountId.value), localAutoCodeRefresh.value)
     if (!result.ok)
       throw new Error(result.error || '保存失败')
-    showAlert('自动重登设置已保存')
+    showAlert('微信定时刷新重登设置已保存')
   }
   catch (error: any) {
     showAlert(error.response?.data?.error || error.message || '刷新设置保存失败', 'danger')
@@ -580,23 +580,23 @@ onMounted(async () => {
         <div v-else-if="activeTab === 'my-account'" class="space-y-4">
           <RenewalPanel />
           <div class="border border-gray-200 rounded-xl p-4 dark:border-gray-700">
-            <label for="relogin-account" class="mb-2 block text-sm font-medium">选择自动重登账号（微信 / QQ）</label>
+            <label for="relogin-account" class="mb-2 block text-sm font-medium">选择微信自动重登账号</label>
             <select
               id="relogin-account"
-              :value="currentAccountId || ''"
+              :value="currentAccount?.platform === 'wx' ? currentAccountId : ''"
               class="w-full border border-gray-300 rounded-lg bg-transparent px-3 py-2 dark:border-gray-600"
               @change="selectAccount(accounts.find(account => String(account.id) === ($event.target as HTMLSelectElement).value))"
             >
               <option disabled value="">请选择账号</option>
-              <option v-for="account in accounts" :key="account.id" :value="account.id">
-                {{ account.name || account.id }} · {{ account.platform === 'wx' ? '微信' : 'QQ' }}
+              <option v-for="account in accounts.filter(account => account.platform === 'wx')" :key="account.id" :value="account.id">
+                {{ account.name || account.id }} · 微信
               </option>
             </select>
-            <p class="mt-2 text-xs text-gray-500">选择微信账号可配置微信定时刷新与自动重登，选择 QQ 账号可配置 QQ 自动重登。</p>
+            <p class="mt-2 text-xs text-gray-500">选择微信账号可配置微信定时刷新与自动重登。</p>
           </div>
           <AutoCodeRefreshCard
+            v-if="currentAccount?.platform === 'wx'"
             v-model:config="localAutoCodeRefresh"
-            :login-type="currentAccount?.loginType"
             :current-account-name="currentAccountName"
             :current-account-id="currentAccountId"
             :loading="settingsLoading"

@@ -4,10 +4,11 @@ const fs = require('node:fs');
 const vm = require('node:vm');
 const EventEmitter = require('node:events');
 const networkRequire = require('node:module').createRequire(require.resolve('../src/utils/network'));
+const { DEFAULT_CLIENT_VERSION, resolveClientVersion } = require('../src/config/config');
 
 const flush = async () => { for (let i = 0; i < 100; i++) await Promise.resolve(); };
 
-function fixture({ runtimeInit, pacing, sceneScheduling = false, sceneReply, clientVersion = sceneScheduling ? '1.17.0.3_20261117' : 'fixture', unlockedScenes = [1, 2], sceneError } = {}) {
+function fixture({ runtimeInit, pacing, sceneScheduling = false, sceneReply, clientVersion = sceneScheduling ? '1.17.0.3_20261117' : 'fixture', unlockedScenes = [1, 2], sceneError, loginBasic = {}, hostedSnapshot } = {}) {
   let now = 0;
   // Legacy tests isolate transport gate/watchdog semantics; scene integration uses a fresh real executor.
   const sceneSession = sceneScheduling
@@ -17,6 +18,7 @@ function fixture({ runtimeInit, pacing, sceneScheduling = false, sceneReply, cli
   const sockets = [];
   const logs = [];
   const debugLogs = [];
+  const hostedAdapters = [];
   const protoType = {
     create: value => value,
     encode: value => ({ finish: () => Buffer.from(JSON.stringify(value)) }),
@@ -24,7 +26,7 @@ function fixture({ runtimeInit, pacing, sceneScheduling = false, sceneReply, cli
   };
   class Socket extends EventEmitter {
     static OPEN = 1;
-    constructor() { super(); this.readyState = 0; this.sent = []; sockets.push(this); }
+    constructor(url, options) { super(); this.readyState = 0; this.sent = []; this.url = url; this.headers = options?.headers; sockets.push(this); }
     send(bytes) {
       const request = protoType.decode(bytes);
       this.sent.push(request);
@@ -63,15 +65,20 @@ function fixture({ runtimeInit, pacing, sceneScheduling = false, sceneReply, cli
       decode: (_method, bytes) => protoType.decode(bytes),
     }) },
     'node:perf_hooks': { performance: { now: () => now } },
-    'node:process': { env: { FARM_ACCOUNT_ID: 'fixture' }, exit: () => { throw new Error('unexpected exit'); } },
-    '../config/config': { CONFIG: { serverUrl: 'ws://fixture', clientVersion, heartbeatInterval: 25000, tsdkAceEnabled: true } },
+    'node:process': { env: { FARM_ACCOUNT_ID: 'fixture', ...(hostedSnapshot ? { FARM_SESSION_SOCKET: 'fixture' } : {}) }, exit: () => { throw new Error('unexpected exit'); } },
+    '../session/hosted-network': { HostedNetwork: class {
+      constructor(_config, _events, restore, notify) { this.restore = restore; this.notify = notify; hostedAdapters.push(this); }
+      async connect(_code, callback) { this.restore(hostedSnapshot); this.socket = { readyState: 1 }; await callback?.(); }
+      release() { this.socket = null; }
+    } },
+    '../config/config': { CONFIG: { serverUrl: 'ws://fixture', clientVersion, heartbeatInterval: 25000, tsdkAceEnabled: true }, resolveClientVersion },
     '../services/ace-service': { AceService: class { start() {} stop() {} } },
     '../services/scheduler': { createScheduler: () => scheduler },
-    '../services/status': { updateStatusFromLogin() {} },
+    '../services/status': { updateStatusFromLogin() {}, updateStatusGold() {}, updateStatusLevel() {} },
     '../services/stats': {},
     '../models/store': { getDeviceProtocolForAccount: () => null },
     './proto': { types: new Proxy({}, { get: () => protoType }) },
-    './utils': { toLong: x => x, toNum: Number, syncServerTime() {}, log: (...args) => logs.push(args), logWarn: (...args) => logs.push(args) },
+    './utils': { toLong: x => x, toNum: Number, syncServerTime() {}, getServerTimeSec: () => Math.floor(now / 1000), log: (...args) => logs.push(args), logWarn: (...args) => logs.push(args) },
     './request-priority': {
       ...networkRequire('./request-priority'),
       createRequestGate: options => networkRequire('./request-priority').createRequestGate({ ...options,
@@ -86,18 +93,117 @@ function fixture({ runtimeInit, pacing, sceneScheduling = false, sceneReply, cli
     require: name => Object.hasOwn(stubs, name) ? stubs[name] : networkRequire(name) });
   vm.runInContext(fs.readFileSync(require.resolve('../src/utils/network'), 'utf8'), context);
   const network = module.exports;
-  async function login() {
+  async function login(versionInfo) {
     network.connect('fixture-code', () => {});
     const socket = sockets.at(-1);
     socket.readyState = Socket.OPEN;
     socket.emit('open');
     await flush();
-    socket.reply(socket.sent.at(-1), { basic: { gid: 1, name: 'fixture', level: 1 }, unlocked_scene_ids: unlockedScenes });
+    socket.reply(socket.sent.at(-1), { basic: { gid: 1, name: 'fixture', level: 1, ...loginBasic }, unlocked_scene_ids: unlockedScenes, version_info: versionInfo });
     await flush();
     return socket;
   }
-  return { network, sceneSession, tasks, sockets, logs, debugLogs, crypto, login, advance: ms => { now += ms; }, flush };
+  return { network, sceneSession, tasks, sockets, logs, debugLogs, crypto, login, hostedAdapters, config: stubs['../config/config'].CONFIG, advance: ms => { now += ms; }, flush };
 }
+
+test('client version stays aligned across handshake, player login and heartbeat despite stale server versions', async () => {
+  const f = fixture({ clientVersion: DEFAULT_CLIENT_VERSION });
+  const updates = [];
+  f.network.networkEvents.on('client_version_update', event => updates.push(event));
+  try {
+    const socket = await f.login({ version_force: '1.17.0.4_20261117' });
+    assert.equal(new URL(socket.url).searchParams.get('ver'), DEFAULT_CLIENT_VERSION);
+    assert.equal(socket.headers.Referer, 'https://appservice.qq.com/1112386029/1.18.0.6/page-frame.html');
+    const login = socket.sent.find(request => request.meta.method_name === 'PlayerLogin');
+    assert.ok(login);
+    assert.equal(JSON.parse(Buffer.from(login.body.data).toString()).device_info.client_version, DEFAULT_CLIENT_VERSION);
+    assert.equal(f.network.getUserState().loginMode, 'player');
+    assert.equal(f.config.clientVersion, DEFAULT_CLIENT_VERSION);
+    const heartbeat = f.tasks.get('heartbeat_interval').callback();
+    await flush();
+    const request = socket.sent.at(-1);
+    assert.equal(request.meta.method_name, 'Heartbeat');
+    assert.equal(JSON.parse(Buffer.from(request.body.data).toString()).client_version, DEFAULT_CLIENT_VERSION);
+    socket.reply(request, { version_info: { version_recommend: '1.18.0.4_20261201' } });
+    await heartbeat;
+    assert.equal(f.config.clientVersion, DEFAULT_CLIENT_VERSION);
+    assert.equal(updates.length, 0, 'stale metadata must not announce or persist a downgrade');
+  } finally {
+    f.network.stopNetwork();
+  }
+});
+
+test('server upgrade survives later older heartbeat metadata and reaches the next connection', async () => {
+  const f = fixture({ clientVersion: DEFAULT_CLIENT_VERSION });
+  const newer = '1.18.0.10_20261201';
+  const updates = [];
+  f.network.networkEvents.on('client_version_update', event => updates.push(event));
+  try {
+    const socket = await f.login({ version_force: newer });
+    assert.equal(f.config.clientVersion, newer);
+    assert.equal(updates.length, 1);
+    assert.equal(updates[0].clientVersion, newer);
+    assert.equal(updates[0].previous, DEFAULT_CLIENT_VERSION);
+    const heartbeat = f.tasks.get('heartbeat_interval').callback();
+    await flush();
+    const request = socket.sent.at(-1);
+    assert.equal(JSON.parse(Buffer.from(request.body.data).toString()).client_version, newer);
+    socket.reply(request, { version_info: { version_force: '1.18.0.7_20261201' } });
+    await heartbeat;
+    assert.equal(f.config.clientVersion, newer);
+    assert.equal(updates.length, 1);
+    f.network.reconnect('next-fixture-code');
+    const next = f.sockets.at(-1);
+    assert.notEqual(next, socket);
+    assert.equal(new URL(next.url).searchParams.get('ver'), newer);
+    assert.equal(next.headers.Referer, 'https://appservice.qq.com/1112386029/1.18.0.10/page-frame.html');
+  } finally {
+    f.network.stopNetwork();
+  }
+});
+
+test('login defaults have no asset observation; explicit zero and pushes are independent', async () => {
+  const f = fixture(); f.advance(1000); await f.login();
+  const state = f.network.getUserState();
+  assert.equal(Object.keys(state.balanceObservedAt).length, 0);
+  const frame = (type, body) => Buffer.from(JSON.stringify({ meta: { message_type: 3 }, body: Buffer.from(JSON.stringify({ message_type: type, body: Buffer.from(JSON.stringify(body)) })) }));
+  f.network.ingestFrame(frame('gamepb.itempb.ItemNotify', { items: [{ item: { id: 1002 }, delta: 7 }] }));
+  assert.equal(state.balanceObservedAt.coupon, undefined);
+  assert.equal(state.coupon, 0);
+  f.network.ingestFrame(frame('gamepb.userpb.BasicNotify', { basic: { gold: 0 } }));
+  assert.equal(state.balanceObservedAt.gold, 1000);
+  f.advance(1000);
+  f.network.ingestFrame(frame('gamepb.itempb.ItemNotify', { items: [{ item: { id: 1002, count: 30 } }] }));
+  assert.equal(state.coupon, 30);
+  assert.equal(state.balanceObservedAt.coupon, 2000);
+  assert.equal(state.balanceObservedAt.goldBean, undefined);
+  f.network.ingestFrame(frame('gamepb.itempb.ItemNotify', { items: [{ item: { id: 1002, count: 0 }, delta: -30 }] }));
+  assert.equal(state.coupon, 0);
+  f.network.stopNetwork();
+  assert.equal(Object.keys(state.balanceObservedAt).length, 0);
+  const zero = fixture({ loginBasic: { gold: 0 } }); zero.advance(1500); await zero.login();
+  assert.equal(zero.network.getUserState().balanceObservedAt.gold, 1500);
+  assert.equal(zero.network.getUserState().balanceObservedAt.coupon, undefined);
+  zero.network.stopNetwork();
+});
+
+test('hosted attach preserves original observation times and shared notify updates only the reported asset', async () => {
+  const snapshot = { userState: { gid: 1, gold: 10, coupon: 0, balanceObservedAt: { gold: 1000 } } };
+  const f = fixture({ hostedSnapshot: snapshot }); f.advance(5000);
+  f.network.configureHostedSession({});
+  f.network.connect('fixture', () => {}); await flush();
+  const state = f.network.getUserState();
+  assert.equal(state.balanceObservedAt.gold, 1000, 'attach must not relabel an old read as now');
+  assert.equal(state.balanceObservedAt.coupon, undefined);
+  const body = Buffer.from(JSON.stringify({ meta: { message_type: 3 }, body: Buffer.from(JSON.stringify({ message_type: 'gamepb.itempb.ItemNotify', body: Buffer.from(JSON.stringify({ items: [{ item: { id: 1005, count: 9 } }] })) })) }));
+  f.hostedAdapters[0].notify(body);
+  assert.equal(state.goldBean, 9);
+  assert.equal(state.balanceObservedAt.goldBean, 5000);
+  assert.equal(state.balanceObservedAt.gold, 1000);
+  const copy = f.network.getSessionSnapshot(); copy.userState.balanceObservedAt.gold = 7000;
+  assert.equal(state.balanceObservedAt.gold, 1000);
+  f.network.stopNetwork();
+});
 
 test('ranch notifications decode only the envelope and known ItemNotify currency fields', async () => {
   const f = fixture();

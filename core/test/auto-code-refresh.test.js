@@ -56,3 +56,31 @@ test('WeChat accounts still report a missing wxid during Code refresh scheduling
   assert.equal(logs.length, 1);
   assert.equal(logs[0][1], '自动刷新 Code 未启动: 账号缺少 wxid');
 });
+
+
+test('QQ login methods never regenerate Code or schedule recovery even with legacy saved credentials', async () => {
+  for (const loginType of ['manual', 'qq_napcat', 'napcat_open_auth', 'har']) {
+    const timers = new Map();
+    let writes = 0;
+    let restarts = 0;
+    const service = createAutoCodeRefreshService({
+      createScheduler: () => ({
+        clear: key => timers.delete(key), clearAll: () => timers.clear(),
+        setTimeoutTask: (key, delay, run) => timers.set(key, { delay, run }),
+        setIntervalTask: (key, delay, run) => timers.set(key, { delay, run }),
+      }),
+      store: { getAutoCodeRefresh: () => ({ enabled: true, intervalMinutes: 5 }) },
+      getAccounts: () => ({ accounts: [{ id: 'qq', platform: 'qq', loginType,
+        uin: '123456', loginBuffer: 'legacy-buffer', wxid: 'legacy-wxid' }] }),
+      addOrUpdateAccount: () => { writes++; },
+      resolveWorkerControls: () => ({ restartWorker: () => { restarts++; } }),
+      log: () => {}, addAccountLog: () => {},
+    });
+    service.scheduleAccount('qq');
+    assert.equal(service.scheduleRelogin('qq', 'ws_400'), false, loginType);
+    assert.equal(await service.refreshAccountCode('qq', 'manual'), false, loginType);
+    assert.equal(timers.size, 0, loginType);
+    assert.equal(writes, 0, loginType);
+    assert.equal(restarts, 0, loginType);
+  }
+});

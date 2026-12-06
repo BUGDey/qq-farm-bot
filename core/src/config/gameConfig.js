@@ -24,7 +24,7 @@ const seedImageMap = new Map();      // seedId/itemId → imageUrl
 const seedAssetImageMap = new Map(); // assetName → imageUrl
 const plantPhaseImageMap = new Map();// assetName → { phase: imageUrl }
 let plantPhaseManifestPath = '';
-let plantPhaseManifestMtimeMs = -1;
+let plantPhaseManifestSignature = '';
 const skinDetailImageMap = new Map();// itemId → skinDetailImageUrl
 
 // 外部素材提供者（活动插件）。目录约定：
@@ -155,7 +155,7 @@ function loadConfigs(version = getActiveVersion()) {
     try {
         const plantPath = resourceFile('Plant.json', version);
         if (fs.existsSync(plantPath)) {
-            plantConfig = filterInvalidPlants(JSON.parse(fs.readFileSync(plantPath, 'utf8')));
+            plantConfig = filterInvalidPlants(readResourceJson('Plant.json', version));
             plantMap.clear();
             seedToPlant.clear();
             fruitToPlant.clear();
@@ -241,7 +241,7 @@ function loadConfigs(version = getActiveVersion()) {
     try {
         const itemInfoPath = resourceFile('ItemInfo.json', version);
         if (fs.existsSync(itemInfoPath)) {
-            itemInfoConfig = JSON.parse(fs.readFileSync(itemInfoPath, 'utf8'));
+            itemInfoConfig = readResourceJson('ItemInfo.json', version);
             itemInfoMap.clear();
             seedItemMap.clear();
             for (const item of itemInfoConfig) {
@@ -386,7 +386,7 @@ function loadConfigs(version = getActiveVersion()) {
 
     // 5. 加载从官方 plant Bundle 导出的阶段图片
     plantPhaseManifestPath = resourceFile('plant_images/manifest.json', version);
-    plantPhaseManifestMtimeMs = -1;
+    plantPhaseManifestSignature = '';
     loadPlantPhaseManifest(true);
 
     // 6. 加载装扮道具图片映射
@@ -693,14 +693,27 @@ function getSeedImageBySeedId(seedId) {
  */
 function loadPlantPhaseManifest(force = false) {
     if (!plantPhaseManifestPath && externalGameConfigProviders.length === 0) return;
+    const manifests = [
+        { file: plantPhaseManifestPath, prefix: '/game-config' },
+        { file: path.join(getResourcePath('gameConfig'), 'plant_images', 'manifest.json'), prefix: '/game-config' },
+        ...externalGameConfigProviders.map(provider => ({
+            file: path.join(provider.dir, 'assets', 'plant_images', 'manifest.json'),
+            prefix: provider.urlPrefix || '/game-config',
+        })),
+    ].filter((entry, index, all) => entry.file && all.findIndex(other => other.file === entry.file) === index);
+    const signature = manifests.map(({ file, prefix }) => {
+        try {
+            const stat = fs.statSync(file);
+            return `${file}:${prefix}:${stat.mtimeMs}:${stat.size}`;
+        } catch {
+            return `${file}:${prefix}:missing`;
+        }
+    }).join('|');
+    if (!force && signature === plantPhaseManifestSignature) return;
     const nextMap = new Map();
-    let needsLoad = force;
     function mergeManifestFile(manifestPath, urlPrefix) {
         if (!manifestPath || !fs.existsSync(manifestPath)) return;
         try {
-            const stat = fs.statSync(manifestPath);
-            if (!force && stat.mtimeMs <= (plantPhaseManifestMtimeMs || 0)) return;
-            needsLoad = true;
             const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
             for (const [assetName, phases] of Object.entries(manifest)) {
                 if (!assetName) continue;
@@ -726,10 +739,8 @@ function loadPlantPhaseManifest(force = false) {
             console.warn(`[配置] 加载 plant_images manifest ${manifestPath} 失败: ${err.message}`);
         }
     }
-    mergeManifestFile(plantPhaseManifestPath, '/game-config');
-    for (const provider of externalGameConfigProviders) {
-        mergeManifestFile(path.join(provider.dir, 'assets', 'plant_images', 'manifest.json'), provider.urlPrefix || '/game-config');
-    }
+    // Active CDN mappings win; builtin and plugin manifests only fill missing assets/phases.
+    for (const { file, prefix } of manifests) mergeManifestFile(file, prefix);
     // manifest 没登记但磁盘上确有阶段图的作物（上游常见：新增图片忘更新清单），
     // 直接按目录补齐，避免面板显示「暂无阶段图」。
     function scanPhaseDir(plantImagesDir, urlPrefix) {
@@ -759,19 +770,10 @@ function loadPlantPhaseManifest(force = false) {
             if (Object.keys(phases).length > 0) nextMap.set(assetName, phases);
         }
     }
-    if (needsLoad) {
-        // plantPhaseManifestPath 指向 <gameConfig>/plant_images/manifest.json
-        if (plantPhaseManifestPath) scanPhaseDir(path.dirname(plantPhaseManifestPath), '/game-config');
-        for (const provider of externalGameConfigProviders) {
-            scanPhaseDir(path.join(provider.dir, 'assets', 'plant_images'), provider.urlPrefix || '/game-config');
-        }
-    }
-    if (!needsLoad) return;
+    for (const { file, prefix } of manifests) scanPhaseDir(path.dirname(file), prefix);
     plantPhaseImageMap.clear();
     for (const [assetName, phases] of nextMap) plantPhaseImageMap.set(assetName, phases);
-    try {
-        plantPhaseManifestMtimeMs = fs.existsSync(plantPhaseManifestPath) ? fs.statSync(plantPhaseManifestPath).mtimeMs : Date.now();
-    } catch { plantPhaseManifestMtimeMs = Date.now(); }
+    plantPhaseManifestSignature = signature;
     console.warn(`[配置] 已加载植物阶段映射 (${  plantPhaseImageMap.size  } 种)`);
 }
 

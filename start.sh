@@ -365,75 +365,6 @@ prepare_napcat_dirs() {
   ok "NapCat 数据目录已就绪: ${APP_DIR}/data/napcat"
 }
 
-# ---- NapCat 定时重启（宿主机 cron）----
-# NapCat 偶尔会卡住：容器 uptime 一直停在首次启动时间，面板却一直显示「维护中」。
-# 容器内部没有 docker 权限、自重启不可靠，所以改成宿主机每 30 分钟执行一次
-# tools/napcat-cron-restart.sh：没有扫码/任务就立刻 docker restart，
-# 有任务就先等最多 10 分钟，还在忙则强制重启。
-NAPCAT_RESTART_MARKER="# qq-farm-bot-napcat-restart: 每 30 分钟重启 qq-farm-napcat（忙时最多等 10 分钟）"
-
-install_napcat_restart_cron() {
-  local script="${APP_DIR}/tools/napcat-cron-restart.sh"
-  if [ ! -f "$script" ]; then
-    warn "未找到 ${script}，跳过 NapCat 定时重启配置"
-    return 1
-  fi
-  chmod +x "$script" 2>/dev/null || true
-
-  if ! command -v crontab >/dev/null 2>&1; then
-    warn "未检测到 crontab，无法自动配置 NapCat 定时重启"
-    warn "请手动执行（root）：crontab -e 后添加"
-    warn "  */30 * * * * bash ${script} >> /var/log/qq-farm-napcat-restart.log 2>&1"
-    return 1
-  fi
-
-  # 日志优先写 /var/log；非 root 不可写时回落到项目 data/logs
-  local log_file="/var/log/qq-farm-napcat-restart.log"
-  if ! { touch "$log_file" 2>/dev/null && [ -w "$log_file" ]; }; then
-    log_file="${APP_DIR}/data/logs/napcat-cron-restart.log"
-    mkdir -p "$(dirname "$log_file")"
-  fi
-
-  local entry="*/30 * * * * bash ${script} >> ${log_file} 2>&1"
-  local current cleaned
-  current="$(crontab -l 2>/dev/null || true)"
-  cleaned="$(printf '%s\n' "$current" \
-    | grep -v -F 'qq-farm-bot-napcat-restart' \
-    | grep -v -F 'napcat-cron-restart.sh' \
-    | grep -v -F 'docker restart qq-farm-napcat' \
-    | grep -v -F '*/30 * * * * /usr/bin/docker restart' \
-    | sed '/^[[:space:]]*$/d')" || true
-
-  if ! { printf '%s\n' "$cleaned" "$NAPCAT_RESTART_MARKER" "$entry" | crontab -; } 2>/dev/null; then
-    warn "写入 crontab 失败（可能没有权限，试试用 root 执行 ./start.sh 2）"
-    return 1
-  fi
-  ok "已配置 NapCat 定时重启：每 30 分钟检查一次（日志: ${log_file}）"
-  log "立即测试一次可执行：bash ${script} --force"
-}
-
-remove_napcat_restart_cron() {
-  command -v crontab >/dev/null 2>&1 || return 0
-  local current cleaned
-  current="$(crontab -l 2>/dev/null || true)"
-  [ -n "$current" ] || return 0
-  cleaned="$(printf '%s\n' "$current" \
-    | grep -v -F 'qq-farm-bot-napcat-restart' \
-    | grep -v -F 'napcat-cron-restart.sh' \
-    | grep -v -F 'docker restart qq-farm-napcat' \
-    | grep -v -F '*/30 * * * * /usr/bin/docker restart' \
-    | sed '/^[[:space:]]*$/d')" || true
-  if [ "$cleaned" = "$current" ]; then
-    return 0
-  fi
-  if [ -n "$cleaned" ]; then
-    printf '%s\n' "$cleaned" | crontab - 2>/dev/null || true
-  else
-    crontab -r 2>/dev/null || true
-  fi
-  log "已移除 NapCat 定时重启任务"
-}
-
 wait_napcat_ready() {
   local token_file="${APP_DIR}/data/napcat/auth/token"
   log "等待 NapCat 启动（首次需拉取镜像，通常 1-3 分钟）..."
@@ -490,13 +421,11 @@ deploy_docker() {
     enable_napcat || return 1
     maybe_migrate_data
     prepare_napcat_dirs
-    install_napcat_restart_cron || true
     if port_in_use "$NAPCAT_PORT"; then
       warn "端口 ${NAPCAT_PORT} 已被占用，NapCat WebUI 可能无法启动"
     fi
   else
     disable_napcat
-    remove_napcat_restart_cron
     mkdir -p "${APP_DIR}/data/logs"
   fi
 
@@ -570,9 +499,10 @@ install_systemd_service() {
     return 1
   fi
   log "安装 systemd 服务..."
-  mkdir -p "${APP_DIR}/core/data/logs" "${APP_DIR}/data/napcat/maintenance"
-  # 面板要往这里写 busy.json，供宿主机 cron 判断「现在能不能重启 NapCat」
-  local maintenance_env="Environment=\"NAPCAT_MAINTENANCE_DIR=${APP_DIR}/data/napcat/maintenance\""
+  mkdir -p "${APP_DIR}/core/data/logs"
+  if install_systemd_napcat_watchdog; then
+    maintenance_env="Environment=\"NAPCAT_MAINTENANCE_DIR=${APP_DIR}/data/napcat/maintenance\""
+  fi
   cat > "$unit" <<EOF
 [Unit]
 Description=QQ Farm Bot (Admin Panel)
@@ -607,6 +537,47 @@ EOF
   return 0
 }
 
+# 仅当用户显式配置了 NapCat 启动命令时，才额外安装独立看护单元；
+# 该单元只重启 NapCat，绝不重启面板服务。
+install_systemd_napcat_watchdog() (
+  unset NAPCAT_LINUX_START_CMD
+  if [ -f "${APP_DIR}/.env" ]; then
+    # shellcheck disable=SC1091
+    . "${APP_DIR}/.env"
+  fi
+  if [ -z "${NAPCAT_LINUX_START_CMD:-}" ]; then
+    systemctl disable --now qq-farm-bot-napcat-watchdog >/dev/null 2>&1 || true
+    return 1
+  fi
+  local unit=/etc/systemd/system/qq-farm-bot-napcat-watchdog.service
+  mkdir -p "${APP_DIR}/data/napcat/maintenance"
+  cat > "$unit" <<EOF
+[Unit]
+Description=QQ Farm Bot NapCat restart watchdog
+After=network.target
+
+[Service]
+Type=simple
+User=root
+WorkingDirectory=${APP_DIR}
+Environment=NAPCAT_MAINTENANCE_DIR=${APP_DIR}/data/napcat/maintenance
+EnvironmentFile=${APP_DIR}/.env
+Environment=TZ=Asia/Shanghai
+ExecStart=$(command -v node) ${APP_DIR}/core/scripts/linux-napcat-watchdog.js
+Restart=always
+RestartSec=10
+StandardOutput=append:${APP_DIR}/core/data/logs/napcat-watchdog.log
+StandardError=append:${APP_DIR}/core/data/logs/napcat-watchdog.log
+
+[Install]
+WantedBy=multi-user.target
+EOF
+  systemctl daemon-reload
+  systemctl enable qq-farm-bot-napcat-watchdog >/dev/null 2>&1
+  systemctl restart qq-farm-bot-napcat-watchdog || return 1
+  ok "NapCat 看护单元已安装：qq-farm-bot-napcat-watchdog（只重启 NapCat）"
+)
+
 start_by_nohup() {
   mkdir -p "${APP_DIR}/core/data/logs"
   if port_in_use "$PORT"; then
@@ -623,14 +594,32 @@ start_by_nohup() {
   export ADMIN_PORT="${PORT}"
   export FARM_DATA_DIR="${APP_DIR}/core/data"
   export TZ=Asia/Shanghai NODE_ENV=production
-  # 面板往这里写 busy.json，供宿主机 cron 判断「现在能不能重启 NapCat」
-  export NAPCAT_MAINTENANCE_DIR="${APP_DIR}/data/napcat/maintenance"
-  mkdir -p "${NAPCAT_MAINTENANCE_DIR}"
+  unset NAPCAT_MAINTENANCE_DIR
+  start_linux_napcat_watchdog
   nohup node client.js >> "${APP_DIR}/core/data/logs/bot.log" 2>&1 &
   sleep 3
   cd "$APP_DIR"
   ok "已启动，日志：${APP_DIR}/core/data/logs/bot.log"
   log "停止：./start.sh stop"
+}
+
+# Linux 源码模式 NapCat 看护：只在用户显式配置启动命令时启用。
+# 项目自身不启动 NapCat；这里只负责「到点后只重启 NapCat」，不碰面板/系统服务。
+start_linux_napcat_watchdog() {
+  local start_cmd="${NAPCAT_LINUX_START_CMD:-}"
+  if [ -z "$start_cmd" ]; then
+    log "未配置 NAPCAT_LINUX_START_CMD，跳过 NapCat 自动重启看护（NapCat 不由此脚本启动）"
+    return 0
+  fi
+  mkdir -p "${APP_DIR}/data/napcat/maintenance" "${APP_DIR}/core/data/logs"
+  export NAPCAT_MAINTENANCE_DIR="${APP_DIR}/data/napcat/maintenance"
+  export NAPCAT_LINUX_START_CMD="$start_cmd"
+  export NAPCAT_LINUX_STOP_CMD="${NAPCAT_LINUX_STOP_CMD:-}"
+  export NAPCAT_LINUX_PID_FILE="${NAPCAT_LINUX_PID_FILE:-}"
+  nohup node "${APP_DIR}/core/scripts/linux-napcat-watchdog.js" \
+    >> "${APP_DIR}/core/data/logs/napcat-watchdog.log" 2>&1 &
+  ok "NapCat 自动重启看护已启动（30 小时一轮，仅重启 NapCat）"
+  log "看护日志：${APP_DIR}/core/data/logs/napcat-watchdog.log"
 }
 
 deploy_node() {
@@ -930,7 +919,6 @@ run_gateway() {
   # 首次安装和已有网关部署都补齐 QQ 登录配置。
   enable_napcat || return 1
   prepare_napcat_dirs
-  install_napcat_restart_cron || true
   # 已在运行时，3 等同在线更新：只替换前后端，会话宿主原样保留，游戏不掉线。
   if run_gateway_command live; then
     log "自动网关模式已在运行：在线更新前后端（保留游戏会话，账号不掉线）"

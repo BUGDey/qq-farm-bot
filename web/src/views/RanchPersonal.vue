@@ -2,6 +2,7 @@
 import { computed, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import ConfirmModal from '@/components/ConfirmModal.vue'
+import GiftCodePanel from '@/components/GiftCodePanel.vue'
 import RanchFarmPanel from '@/components/ranch/RanchFarmPanel.vue'
 import RanchWarehousePanel from '@/components/ranch/RanchWarehousePanel.vue'
 import SceneTabs from '@/components/shared/SceneTabs.vue'
@@ -13,7 +14,7 @@ const store = useRanchSync()
 const account = useAccountStore()
 const route = useRoute()
 const router = useRouter()
-const tabs = [{ value: 'farm', label: '我的牧场', icon: 'i-carbon-sprout' }, { value: 'warehouse', label: '我的仓库', icon: 'i-carbon-box' }, { value: 'tasks', label: '自动任务', icon: 'i-carbon-list-checked' }, { value: 'orders', label: '我的订单', icon: 'i-carbon-task' }]
+const tabs = [{ value: 'farm', label: '我的牧场', icon: 'i-carbon-sprout' }, { value: 'warehouse', label: '我的仓库', icon: 'i-carbon-box' }, { value: 'tasks', label: '自动任务', icon: 'i-carbon-list-checked' }, { value: 'orders', label: '我的订单', icon: 'i-carbon-task' }, { value: 'gift-code', label: '游戏口令', icon: 'i-carbon-gift' }]
 const confirmation = ref<{ title: string, message: string, payload: any, accountId: string } | null>(null)
 watch(() => account.currentAccountId, () => {
   confirmation.value = null
@@ -28,7 +29,7 @@ async function confirmAction() {
     await store.mutate('/api/ranch/action', pending.payload)
 }
 const section = computed({
-  get: () => ['warehouse', 'tasks', 'orders'].includes(String(route.query.view)) ? String(route.query.view) : 'farm',
+  get: () => ['warehouse', 'tasks', 'orders', 'gift-code'].includes(String(route.query.view)) ? String(route.query.view) : 'farm',
   set: (value) => {
     confirmation.value = null
     void router.replace({ query: { ...route.query, view: value, tab: undefined } })
@@ -49,6 +50,7 @@ function label(item: any) {
       <div v-if="!account.currentAccountId" class="ranch-glass-card rounded-lg p-8 text-center text-gray-500">
         请选择账号后查看牧场
       </div>
+      <GiftCodePanel v-else-if="section === 'gift-code'" />
       <div v-else-if="store.error === '账号未运行' || (store.data && !store.data.sceneReady) || sectionError === '账号未运行'" class="ranch-glass-card flex flex-col items-center justify-center gap-4 rounded-lg p-12 text-center text-gray-500">
         <div class="i-carbon-connection-signal-off text-4xl text-gray-400" />
         <div>
@@ -71,7 +73,7 @@ function label(item: any) {
         暂无牧场数据
       </div>
 
-      <template v-if="account.currentAccountId && store.data">
+      <template v-if="account.currentAccountId && store.data && section !== 'gift-code'">
         <p v-if="sectionError && sectionError !== '账号未运行'" class="rounded-xl bg-red-100 p-4 text-red-700" role="alert">
           {{ sectionError }}
         </p>

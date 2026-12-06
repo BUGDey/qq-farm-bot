@@ -26,6 +26,7 @@ const { FIREWORK_ITEM_ID, createFireworkUse } = require('./firework-use');
 const { evaluateSellCondition } = require('../config/sell-conditions');
 const { compareBagSeedGameOrder } = require('../utils/bag-seed-order');
 const { updateStatusGold } = require('./status');
+const { observeBalance } = require('../utils/balance-observation');
 
 // ItemInfo.json 里没有登记、但牧场配置里存在的物品（例如 1008 松果、101624 故友重逢礼包）。
 // 这类物品原本会退化成「物品1008」这样的占位名，这里按 id 回落到 MCItemInfo 的 name/type。
@@ -108,9 +109,23 @@ function getDateKey() {
 async function getBag(options = {}) {
   // options.fresh：藏品写操作核对材料余额时传 true；当前每次都真实请求，参数仅统一调用约定
   void options;
+  const state = getUserState();
+  const gid = state?.gid;
+  const observation = state?.balanceObservedAt;
+  const requestedAt = Date.now();
   const request = types.BagRequest.encode(types.BagRequest.create({})).finish();
   const { body } = await sendMsgAsync('gamepb.itempb.ItemService', 'Bag', request);
-  return types.BagReply.decode(body);
+  const reply = types.BagReply.decode(body);
+  if (gid && state === getUserState() && state.gid === gid && state.balanceObservedAt === observation) {
+    for (const item of getBagItems(reply)) {
+      const key = ({ 1: 'gold', 1001: 'gold', 1002: 'coupon', 1005: 'goldBean' })[String(item.id)];
+      // 不覆盖在 Bag 请求期间已到达的更近推送，也不把未下发资产当作零。
+      if (key && Object.hasOwn(item, 'count') && !(state.balanceObservedAt?.[key] > requestedAt)) {
+        observeBalance(state, key, item.count);
+      }
+    }
+  }
+  return reply;
 }
 
 function toSellItem(raw) {
@@ -133,7 +148,17 @@ async function sellItems(items) {
 /**
  * 使用背包物品。官方请求要求携带物品 UID；未显式传入时从背包查找。
  */
+function assertGeneralItemUse(itemId) {
+  const { requiresTargetedFarmItemUse } = require('./farm-interaction-items');
+  if (requiresTargetedFarmItemUse(getItemById(toNum(itemId)))) {
+    throw Object.assign(new Error('此农场道具需要明确选择目标，请在农场道具面板中操作'), {
+      code: 'FARM_ITEM_VALIDATION', outcomeUnknown: false,
+    });
+  }
+}
+
 async function useItem(itemId, count = 1, uid = 0) {
+  assertGeneralItemUse(itemId);
   if (toNum(itemId) === FIREWORK_ITEM_ID) return useFirework(count, uid);
   return describeUseReply(await useBagItem(itemId, count, uid));
 }
@@ -196,6 +221,8 @@ async function useBagItem(itemId, count, uid, target) {
 }
 
 async function batchUseItems(entries) {
+  // Validate the entire batch before encoding or dispatching any item use.
+  for (const entry of entries || []) assertGeneralItemUse(entry.itemId);
   const items = (entries || []).map((e) => ({
     id: toLong(e.itemId),
     count: toLong(e.count || 1),

@@ -80,6 +80,7 @@ services:
     environment:
       NAPCAT_UID: "${NAPCAT_UID:-1000}"
       NAPCAT_GID: "${NAPCAT_GID:-1000}"
+      NAPCAT_MAINTENANCE_DIR: /app/napcat-maintenance
     ports:
       # NapCat WebUI：默认只监听本机，且会走 NapCat 自带的 Token 校验
       - "${NAPCAT_WEBUI_HOST:-127.0.0.1}:${NAPCAT_WEBUI_PORT:-6099}:6099"
@@ -87,6 +88,7 @@ services:
       - ./data/napcat/config:/app/napcat/config
       - ./data/napcat/QQ:/app/.config/QQ
       - ./data/napcat/auth:/app/napcat-auth
+      - ./data/napcat/maintenance:/app/napcat-maintenance
     logging:
       driver: json-file
       options:

@@ -10,6 +10,7 @@ import MallGoodsCard from '@/components/shop/MallGoodsCard.vue'
 import MysteryGoodsCard from '@/components/shop/MysteryGoodsCard.vue'
 import PetGoodsCard from '@/components/shop/PetGoodsCard.vue'
 import PurchaseQuantityModal from '@/components/shop/PurchaseQuantityModal.vue'
+import RareShopPanel from '@/components/shop/RareShopPanel.vue'
 import SeedGoodsCard from '@/components/shop/SeedGoodsCard.vue'
 import ShopAccountHeader from '@/components/shop/ShopAccountHeader.vue'
 import ShopEmptyState from '@/components/shop/ShopEmptyState.vue'
@@ -17,6 +18,7 @@ import ShopTabToolbar from '@/components/shop/ShopTabToolbar.vue'
 import { createShopAvailability } from '@/composables/shop/useShopAvailability'
 import { useAccountStore } from '@/stores/account'
 import { useGameSpaceStore } from '@/stores/game-space'
+import { useRareShopStore } from '@/stores/rare-shop'
 import { useShopStore } from '@/stores/shop'
 import { useStatusStore } from '@/stores/status'
 import { useToastStore } from '@/stores/toast'
@@ -26,6 +28,7 @@ import { purchaseMaxCount } from '@/utils/purchase-count'
 const { isRanch } = storeToRefs(useGameSpaceStore())
 const accountStore = useAccountStore()
 const shopStore = useShopStore()
+const rareShopStore = useRareShopStore()
 const statusStore = useStatusStore()
 const toast = useToastStore()
 const route = useRoute()
@@ -54,10 +57,10 @@ const {
   userDiamond,
 } = storeToRefs(shopStore)
 
-const tab = ref<'seed' | 'pet' | 'decoration' | 'mall' | 'mystery'>('seed')
+const tab = ref<'seed' | 'pet' | 'decoration' | 'mall' | 'mystery' | 'rare'>('seed')
 const ascending = ref(true)
 const FERTILIZER_MALL_GOODS_IDS = new Set([1002, 1003])
-const SHOP_TABS = new Set(['seed', 'pet', 'decoration', 'mall', 'mystery'])
+const SHOP_TABS = new Set(['seed', 'pet', 'decoration', 'mall', 'mystery', 'rare'])
 const mysteryAutoBuyEnabled = ref(false)
 const nowSeconds = ref(Math.floor(Date.now() / 1000))
 let mallExpiryTimer: ReturnType<typeof setInterval> | undefined
@@ -79,7 +82,7 @@ const quantityModal = ref({
 const currentLevel = computed(() => status.value?.status?.level || 0)
 const currentGold = computed(() => status.value?.status?.gold || 0)
 const currentCoupon = computed(() => status.value?.status?.coupon || 0)
-const isAnyLoading = computed(() => loading.value || petLoading.value || decorationLoading.value || mallLoading.value || mysteryLoading.value)
+const isAnyLoading = computed(() => tab.value === 'rare' ? rareShopStore.loading || rareShopStore.buying : loading.value || petLoading.value || decorationLoading.value || mallLoading.value || mysteryLoading.value)
 const mysteryBalance = computed(() => {
   if (mysteryOffer.value?.currencyId === 1002)
     return currentCoupon.value
@@ -205,6 +208,10 @@ function closeQuantityModal() {
 async function refreshAll() {
   if (isRanch.value || !currentAccountId.value)
     return
+  if (tab.value === 'rare') {
+    await rareShopStore.load()
+    return
+  }
   await shopStore.refreshAll(currentAccountId.value)
 }
 
@@ -393,6 +400,7 @@ watch([currentAccountId, isRanch], () => {
   quantityModal.value.show = false
   quantityModal.value.item = null
   mysteryAutoBuyEnabled.value = false
+  rareShopStore.reset()
   shopStore.clearShopData()
   refreshAll()
   refreshMysteryAutoBuyStatus()
@@ -413,6 +421,7 @@ onMounted(() => {
 })
 
 onUnmounted(() => {
+  rareShopStore.reset()
   if (mallExpiryTimer)
     clearInterval(mallExpiryTimer)
 })
@@ -445,6 +454,8 @@ onUnmounted(() => {
       <div v-if="!currentAccountId" class="rounded-lg bg-gray-50 p-8 text-center text-sm text-gray-500 dark:bg-gray-900/40 dark:text-gray-400">
         请先选择账号，再查看商城。
       </div>
+
+      <RareShopPanel v-else-if="tab === 'rare'" />
 
       <div v-else-if="isAnyLoading && activeIsEmpty" class="rounded-lg bg-gray-50 p-8 text-center text-sm text-gray-500 dark:bg-gray-900/40 dark:text-gray-400">
         正在加载当前分区商品...

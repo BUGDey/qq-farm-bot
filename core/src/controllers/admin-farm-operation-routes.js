@@ -46,8 +46,18 @@ function registerAdminFarmOperationRoutes({
     if (!accountId) return;
 
     try {
-      const { opType } = req.body;
-      await provider.doFarmOp(accountId, opType);
+      const body = req.body || {};
+      const { opType, landId } = body;
+      const hasTargetLandId = Object.prototype.hasOwnProperty.call(body, 'landId');
+      if (hasTargetLandId && (opType !== 'upgrade' || !Number.isSafeInteger(landId) || landId <= 0)) {
+        res.status(400).json({ ok: false, error: '只有土地升级可指定正整数土地ID' });
+        return;
+      }
+      if (hasTargetLandId) {
+        await provider.doFarmOp(accountId, opType, landId);
+      } else {
+        await provider.doFarmOp(accountId, opType);
+      }
       res.json({ ok: true });
     } catch (error) {
       sendProviderError(res, error);

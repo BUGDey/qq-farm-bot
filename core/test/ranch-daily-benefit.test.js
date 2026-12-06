@@ -32,6 +32,7 @@ test('official mall goods from the capture decode as a free daily benefit', asyn
     assert.equal(goods.is_free, true);
     assert.equal(state.available, true);
     assert.equal(state.claimed, false);
+    assert.equal(state.reason, '');
     assert.equal(state.resetText, '每日重置');
     assert.deepEqual(state.rewards.map(r => [r.id, r.count]), [['80021', '1']]);
     assert.match(state.rewards[0].name, /罐头/);
@@ -51,6 +52,7 @@ test('claim sends the captured purchase body and confirms with the reply', async
     const result = await benefit.claim();
     assert.equal(result.claimed, true);
     assert.equal(result.available, false);
+    assert.equal(result.reason, '今日已领取');
     assert.deepEqual(result.rewards.map(r => [r.id, r.count]), [['80021', '1']]);
     assert.equal(sent[0].hex, '080610001802', 'slot_type=6 scene=2 matches the capture');
     assert.equal(sent[1].service, 'gamepb.mallpb.MallService');
@@ -74,6 +76,7 @@ test('confirmed purchase stays successful when the subsequent status refresh fai
     assert.equal(result.claimed, true);
     assert.equal(result.available, false);
     assert.equal(result.refreshError, 'refresh disconnected');
+    assert.equal(result.reason, '今日已领取');
     assert.equal(purchases, 1);
 });
 
@@ -109,6 +112,42 @@ test('already claimed or missing goods stop before any purchase', async () => {
     assert.equal(purchases, 0);
 });
 
+test('unavailable goods expose the server condition without loosening purchase checks', async () => {
+    await proto.loadProto();
+    const scenarios = [
+        [g => { g.is_free = false; }, /不是免费/],
+        [g => { g.price = { id: '1002', count: '1' }; }, /价格不为零/],
+        [g => { g.purchase_limit.limit_type = 2; }, /限购规则未确认/],
+        [g => { g.is_available = false; }, /服务端标记/],
+        [g => { g.is_owned = true; }, /已拥有/],
+        [g => { g.ad_only = true; }, /观看广告/],
+        [g => { g.share = { share_only: true }; }, /完成分享/],
+        [g => { g.reward_items = []; }, /未下发福利奖励/],
+    ];
+    for (const [mutate, pattern] of scenarios) {
+        const goods = proto.types.RanchMallGoods.decode(Buffer.from(BENEFIT_GOODS_HEX, 'hex'));
+        mutate(goods);
+        const state = describeGoods(goods);
+        assert.equal(state.available, false);
+        assert.equal(state.claimed, false);
+        assert.match(state.reason, pattern);
+        let purchases = 0;
+        const benefit = createRanchDailyBenefit({ send: async (_service, method) => {
+            if (method === 'GetMallListBySlotType') return listResponse([goods]);
+            purchases++;
+            throw new Error('must not purchase unavailable goods');
+        } });
+        await assert.rejects(benefit.claim(), pattern);
+        assert.equal(purchases, 0);
+    }
+    const goods = proto.types.RanchMallGoods.decode(Buffer.from(BENEFIT_GOODS_HEX, 'hex'));
+    goods.purchase_limit.bought_count = '1';
+    assert.equal(describeGoods(goods).reason, '今日已领取');
+    const missing = await createRanchDailyBenefit({ send: async () => listResponse([]) }).read();
+    assert.equal(missing.available, false);
+    assert.equal(missing.reason, '服务端未下发每日福利商品');
+});
+
 async function automationFixture(t, time = '2026-11-18T12:00:00+08:00') {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ranch-benefit-'));
     const previous = process.env.FARM_DATA_DIR;
@@ -122,10 +161,11 @@ async function automationFixture(t, time = '2026-11-18T12:00:00+08:00') {
     const accountId = '123';
     const key = SETTINGS_KEYS.autoDailyBenefit;
     const settings = { [key]: true };
-    const f = { accountId, setEnabled: value => { settings[key] = value; }, at: Date.parse(time), reads: 0, purchases: 0, beforeList: () => {}, onPurchase: () => {} };
+    const f = { accountId, goods, logs: [], setEnabled: value => { settings[key] = value; }, at: Date.parse(time), reads: 0, purchases: 0, beforeList: () => {}, onPurchase: () => {} };
     f.createService = () => createRanchService({
         session: createRanchSession(), getUserState: () => ({ gid: accountId }), getSettings: () => settings, now: () => f.at,
         rpc: async () => ({}),
+        log: (...args) => f.logs.push(args),
         send: async (_service, method) => {
             if (method === 'GetMallListBySlotType') {
                 f.beforeList(++f.reads);
@@ -141,6 +181,27 @@ async function automationFixture(t, time = '2026-11-18T12:00:00+08:00') {
     f.service = f.createService();
     return f;
 }
+
+test('automatic unavailability logs the reason at most once per half hour unless it changes', async t => {
+    const f = await automationFixture(t);
+    f.goods.is_free = false;
+    await f.service.runAutomation('farm');
+    await f.service.runAutomation('farm');
+    const skips = () => f.logs.filter(([, , meta]) => meta?.event === 'dailyBenefit' && meta.result === 'skipped');
+    assert.equal(skips().length, 1);
+    assert.match(skips()[0][1], /不是免费/);
+    assert.equal(f.purchases, 0);
+    assert.equal(f.service.getOperationStats().operations.dailyBenefit, undefined);
+    f.at += 30 * 60000;
+    await f.service.runAutomation('farm');
+    assert.equal(skips().length, 2);
+    f.goods.is_free = true;
+    f.goods.ad_only = true;
+    await f.service.runAutomation('farm');
+    assert.equal(skips().length, 3);
+    assert.match(skips()[2][1], /观看广告/);
+    assert.equal(f.purchases, 0);
+});
 
 test('auto purchase timeout is not confirmed; a new service only rechecks in the same window', async t => {
     const f = await automationFixture(t);

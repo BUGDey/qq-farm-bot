@@ -11,12 +11,15 @@ test('pet diary mutations resolve numeric and protocol string IDs with local ico
   assert.deepEqual(getMutantEffectsByIds([14, '15', 16, 999999]).map(row => [row.id, row.name, row.icon]), [
     [14, '晶辉', 'crystal'], [15, '比熊', 'bichon'], [16, '乐园', 'leyuan'],
   ]);
+  // The archived image source keeps its original fields; only current UI sort
+  // is refreshed from the pinned reference configuration.
+  const currentSort = new Map([[14, 120], [15, 118], [16, 11]]);
   for (const source of images) {
     const effect = getMutantEffectById(source.id);
     assert.equal(getMutantEffectByIcon(effect.icon), effect);
     const { icon, description, ...fields } = effect;
     const { icon: officialIcon, ...officialFields } = source.official;
-    assert.deepEqual(fields, officialFields);
+    assert.deepEqual(fields, { ...officialFields, sort: currentSort.get(source.id) });
     assert.equal(officialIcon, `gui/texture/mutant/icon/${icon}/spriteFrame`);
     assert.ok(description);
     assert.equal(source.file, `${icon}.png`);

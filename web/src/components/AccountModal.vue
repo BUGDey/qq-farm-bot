@@ -1,17 +1,15 @@
 <script setup lang="ts">
+import type { HarAccountPayload } from '@/stores/account'
 import { useEventListener, useIntervalFn } from '@vueuse/core'
 import { computed, reactive, ref, useId, watch } from 'vue'
-import QqLoginPanel from '@/components/QqLoginPanel.vue'
-import HarLoginPanel from '@/components/HarLoginPanel.vue'
-import type { HarAccountPayload } from '@/stores/account'
-import { useLoginFeatureFlagsStore } from '@/stores/login-feature-flags'
-import { useQqImportVisibilityStore } from '@/stores/qq-import-visibility'
 import api from '@/api'
 import { DEFAULT_YYB_PARAMS, getCodeFromYYB } from '@/api/yyb'
+import HarLoginPanel from '@/components/HarLoginPanel.vue'
 import BaseButton from '@/components/ui/BaseButton.vue'
 import BaseInput from '@/components/ui/BaseInput.vue'
 import BaseTextarea from '@/components/ui/BaseTextarea.vue'
 import { useModalFocus } from '@/composables/useModalFocus'
+import { useLoginFeatureFlagsStore } from '@/stores/login-feature-flags'
 import { useWxLoginStore } from '@/stores/wx-login'
 import { parseManualLoginInput } from '@/utils/gateway-url'
 
@@ -24,6 +22,7 @@ const emit = defineEmits(['close', 'saved'])
 
 const CODE_QUERY_RE = /[?&]code=([^&]+)/i
 const QR_AUTO_REFRESH_MS = 110_000
+const QQ_QR_AUTO_REFRESH_MS = 100_000
 const CAPTURE_SUCCESS_STORAGE_KEY = 'capture_login_succeeded'
 
 const wxLoginStore = useWxLoginStore()
@@ -59,8 +58,9 @@ watch(() => loginFeatureFlags.harLogin, (enabled) => {
     activeTab.value = 'manual'
 }, { flush: 'sync' })
 watch(() => props.editData?.id, () => {
-  if (activeTab.value === 'har')
+  if (activeTab.value === 'har' || activeTab.value === 'qq')
     activeTab.value = 'manual'
+  void cancelQqTask()
 }, { flush: 'sync' })
 
 const harChecking = ref(false)
@@ -106,11 +106,24 @@ async function submitHar(payload: HarAccountPayload) {
   }
 }
 const loading = ref(false)
+let accountSaveGeneration = 0
+watch(() => [props.show, props.editData?.id], () => {
+  ++accountSaveGeneration
+  loading.value = false
+}, { flush: 'sync' })
 const wxChecking = ref(false)
 const errorMessage = ref('')
 const wxAccountName = ref('')
 const qqEnabled = ref(false)
 const qqAccountName = ref('')
+const qqTaskId = ref('')
+const qqQrImage = ref('')
+const qqStatus = ref('点击获取二维码')
+const qqError = ref('')
+const qqLoading = ref(false)
+const qqChecking = ref(false)
+const qqQrCreatedAt = ref(0)
+let qqGeneration = 0
 const captureEnabled = ref(false)
 const captureLoading = ref(false)
 const captureChecking = ref(false)
@@ -272,6 +285,59 @@ const { pause: stopCaptureCheck, resume: startCaptureCheck } = useIntervalFn(asy
   }
 }, 1500, { immediate: false })
 
+function isCurrentQqFlow(generation: number, accountId: unknown) {
+  return generation === qqGeneration && props.show && activeTab.value === 'qq'
+    && props.editData?.id === accountId
+}
+
+const { pause: stopQqCheck, resume: startQqCheck } = useIntervalFn(pollQqLogin, 1500, { immediate: false })
+
+async function pollQqLogin() {
+  if (!props.show || activeTab.value !== 'qq' || !qqTaskId.value || qqLoading.value || qqChecking.value)
+    return
+  if (qqQrCreatedAt.value && Date.now() - qqQrCreatedAt.value >= QQ_QR_AUTO_REFRESH_MS) {
+    await startQqLogin()
+    return
+  }
+  const generation = qqGeneration
+  const accountId = props.editData?.id
+  const taskId = qqTaskId.value
+  const isCurrent = () => isCurrentQqFlow(generation, accountId) && qqTaskId.value === taskId
+  qqChecking.value = true
+  try {
+    const { data } = await api.post(`/api/napcat-login/tasks/${taskId}/status`, undefined, { timeout: 20000, skipErrorToast: true } as any)
+    if (!isCurrent())
+      return
+    if (!data?.ok)
+      throw new Error(data?.error || '查询扫码状态失败')
+    qqStatus.value = data.data.status === 'scanned' ? '已扫码，请在 QQ 中确认' : '请使用 QQ 扫码登录'
+    if (data.data.status === 'confirmed') {
+      stopQqCheck()
+      qqLoading.value = true
+      qqStatus.value = '正在获取农场 Code 并清理 QQ 会话…'
+      const result = await api.post(`/api/napcat-login/tasks/${taskId}/code`, undefined, { timeout: 120000, skipErrorToast: true } as any)
+      if (!isCurrent())
+        return
+      if (!result.data?.ok || !result.data.data?.code)
+        throw new Error(result.data?.error || '获取农场 Code 失败')
+      qqTaskId.value = ''
+      await addAccount({ id: accountId, name: props.editData?.name || qqAccountName.value.trim() || result.data.data.nickname || `QQ账号${result.data.data.uin || Date.now()}`, code: result.data.data.code, platform: 'qq', loginType: 'qq_napcat', qq: result.data.data.uin || '', uin: result.data.data.uin || '', startAfterSave: true }, () => isCurrentQqFlow(generation, accountId))
+    }
+  }
+  catch (e: any) {
+    if (isCurrent()) {
+      stopQqCheck()
+      qqError.value = e.response?.data?.error || e.message || 'QQ 扫码登录失败'
+    }
+  }
+  finally {
+    if (generation === qqGeneration) {
+      qqChecking.value = false
+      qqLoading.value = false
+    }
+  }
+}
+
 const qqCapabilityLoading = ref(false)
 /** 启动器是否选过「QQ 扫码版」——决定页签显不显示 */
 const qqReady = ref(false)
@@ -296,11 +362,74 @@ async function loadQqCapability() {
 /** 面板单独重启后 NapCat 可能已经起来了，允许用户手动重新检测一次 */
 async function retryQqCapability() {
   await loadQqCapability()
+  if (qqReady.value) {
+    qqError.value = ''
+    if (!qqTaskId.value)
+      void startQqLogin()
+    return
+  }
+  qqError.value = '仍未能连接到 NapCat：请用 start.bat 选 2 启动扫码版，再回来点「重新检测」'
 }
 
-async function completeQqLogin(result: { code: string, uin?: string, nickname?: string, taskId: string, accountId?: string }) {
-  if (!props.show || activeTab.value !== 'qq') return
-  await addAccount({ id: result.accountId || props.editData?.id, name: result.accountId ? undefined : (props.editData?.name || qqAccountName.value.trim() || result.nickname || `QQ账号${result.uin || Date.now()}`), code: result.code, napcatLoginTaskId: result.taskId, platform: 'qq', loginType: 'qq_napcat', qq: result.uin || '', uin: result.uin || '', startAfterSave: true })
+async function releaseQqTask(id: string) {
+  if (!id)
+    return
+  try {
+    await api.post(`/api/napcat-login/tasks/${id}/cancel`, undefined, { timeout: 30000, skipErrorToast: true } as any)
+  }
+  catch {}
+}
+
+async function cancelQqTask() {
+  ++qqGeneration
+  stopQqCheck()
+  const id = qqTaskId.value
+  qqTaskId.value = ''
+  qqQrImage.value = ''
+  qqQrCreatedAt.value = 0
+  qqLoading.value = false
+  qqChecking.value = false
+  await releaseQqTask(id)
+}
+
+async function startQqLogin(forceRefresh = Boolean(qqQrImage.value)) {
+  if (qqLoading.value || !props.show || activeTab.value !== 'qq' || !qqReady.value)
+    return
+  const previousId = qqTaskId.value
+  const generation = ++qqGeneration
+  const accountId = props.editData?.id
+  stopQqCheck()
+  qqTaskId.value = ''
+  qqQrImage.value = ''
+  qqQrCreatedAt.value = 0
+  qqLoading.value = true
+  qqChecking.value = false
+  qqError.value = ''
+  try {
+    await releaseQqTask(previousId)
+    if (!isCurrentQqFlow(generation, accountId))
+      return
+    const { data } = await api.post('/api/napcat-login/tasks', { refresh: forceRefresh }, { timeout: 30000, skipErrorToast: true } as any)
+    if (!isCurrentQqFlow(generation, accountId)) {
+      await releaseQqTask(data?.data?.taskId || '')
+      return
+    }
+    if (!data?.ok || !data.data?.taskId)
+      throw new Error(data?.error || '获取 QQ 二维码失败')
+    qqTaskId.value = data.data.taskId
+    qqQrImage.value = data.data.qrImage
+    qqQrCreatedAt.value = Date.now()
+    qqStatus.value = '请使用 QQ 扫码并确认登录'
+    startQqCheck()
+  }
+  catch (e: any) {
+    if (isCurrentQqFlow(generation, accountId))
+      qqError.value = e.response?.data?.error || e.message || '获取 QQ 二维码失败'
+  }
+  finally {
+    if (generation === qqGeneration)
+      qqLoading.value = false
+  }
 }
 
 async function loadYybCapability() {
@@ -452,17 +581,16 @@ async function loadWxQRCode() {
     startWxCheck()
 }
 
-async function addAccount(data: any) {
+async function addAccount(data: any, isCurrent = () => true) {
+  const generation = ++accountSaveGeneration
+  const canUpdate = () => generation === accountSaveGeneration && isCurrent()
   loading.value = true
   errorMessage.value = ''
   try {
     const res = await api.post('/api/accounts', data)
+    if (!canUpdate())
+      return
     if (res.data.ok) {
-      if (data.napcatLoginTaskId) {
-        const savedId = data.id || res.data.data?.accounts?.at(-1)?.id
-        if (savedId)
-          useQqImportVisibilityStore().showAfterLogin(savedId)
-      }
       emit('saved')
       close()
     }
@@ -471,10 +599,12 @@ async function addAccount(data: any) {
     }
   }
   catch (e: any) {
-    errorMessage.value = `保存失败: ${e.response?.data?.error || e.message}`
+    if (canUpdate())
+      errorMessage.value = `保存失败: ${e.response?.data?.error || e.message}`
   }
   finally {
-    loading.value = false
+    if (generation === accountSaveGeneration)
+      loading.value = false
   }
 }
 
@@ -582,6 +712,7 @@ function close() {
   if (captureFlow.value?.completed)
     emit('saved')
   stopWxCheck()
+  void cancelQqTask()
   stopCaptureCheck()
   void cancelCaptureSession()
   wxLoginStore.resetState()
@@ -621,6 +752,7 @@ watch(() => props.show, (newVal) => {
   }
   else {
     stopWxCheck()
+    void cancelQqTask()
     stopCaptureCheck()
     void cancelCaptureSession()
     wxLoginStore.resetState()
@@ -646,6 +778,10 @@ watch(activeTab, (tab) => {
   }
   if (tab === 'wx')
     loadWxQRCode()
+  if (tab === 'qq' && qqReady.value && !qqTaskId.value)
+    void startQqLogin()
+  if (tab !== 'qq')
+    void cancelQqTask()
   if (tab !== 'capture')
     void cancelCaptureSession()
 })
@@ -686,7 +822,7 @@ useModalFocus(() => props.show, modalSurface, close)
               :style="{ color: activeTab === 'qq' ? 'var(--theme-primary)' : 'var(--theme-text)', borderColor: 'var(--theme-primary)' }"
               @click="activeTab = 'qq'"
             >
-              QQ 登录
+              QQ 扫码
             </button>
             <button
               class="flex-1 py-2 text-center text-sm font-medium transition-colors"
@@ -784,7 +920,34 @@ useModalFocus(() => props.show, modalSurface, close)
             </div>
             <template v-else>
               <BaseInput v-model="qqAccountName" label="账号备注（可选）" placeholder="留空则使用默认账号名" />
-              <QqLoginPanel v-if="show" :key="String(editData?.id || 'new')" @success="completeQqLogin" />
+              <div class="flex flex-col items-center justify-center py-4 space-y-4">
+                <div
+                  v-if="qqQrImage"
+                  class="border rounded-lg bg-white p-2 transition-opacity"
+                  :class="qqLoading ? 'cursor-wait opacity-60' : 'cursor-pointer hover:opacity-80'"
+                  title="点击刷新二维码"
+                  role="button"
+                  tabindex="0"
+                  @click="!qqLoading && startQqLogin()"
+                  @keydown.enter.prevent="!qqLoading && startQqLogin()"
+                  @keydown.space.prevent="!qqLoading && startQqLogin()"
+                >
+                  <img :src="qqQrImage" class="h-48 w-48">
+                </div>
+                <div v-else class="h-48 w-48 flex items-center justify-center rounded-lg" :style="{ background: 'color-mix(in srgb, var(--theme-bg) 90%, var(--theme-text))' }">
+                  <div v-if="qqLoading" i-svg-spinners-90-ring-with-bg class="text-3xl" :style="{ color: 'var(--theme-primary)' }" />
+                  <span v-else class="text-sm" :style="{ color: 'var(--theme-text)' }">正在获取二维码…</span>
+                </div>
+                <p class="text-center text-sm" :style="{ color: 'var(--theme-text)' }">
+                  {{ qqStatus }}
+                </p>
+                <p v-if="qqError" class="text-center text-sm text-red-600">
+                  {{ qqError }}
+                </p>
+              </div>
+              <div class="text-center text-xs opacity-60" :style="{ color: 'var(--theme-text)' }">
+                扫码成功后会自动获取 Code，并退出临时 NapCat QQ 会话
+              </div>
             </template>
           </div>
 

@@ -1,0 +1,133 @@
+syntax = "proto3";
+package gamepb.closefriendpb;
+import "avatarframepb.proto";
+
+// Fixed source: muyuewang/qq-farm-bot-404@ec3f48136faba62659f7ddb8733ad2cba3c238c7
+// core/src/proto/closefriendpb.proto and core/tests/close-friend.test.js.
+// 2026-12-05 HAR replies and TSDK-decoded request bodies confirm the fields used
+// below. Relation IDs are verified by FriendIntimacyRelation client config:
+// 1 lover, 2 sisters, 3 brothers, 4 farm friends. No cancel-application RPC is
+// evidenced, so no cancel message is invented here.
+
+message CheckIntimacyWeeklyLimitRequest {
+    int64 gid = 1;
+    int64 item_id = 2; // Captured request: 6011 (interaction item).
+}
+message CheckIntimacyWeeklyLimitReply {
+    int64 uid = 1;
+    int64 remaining = 2;
+    int64 period_start = 3;
+    int64 period_end = 4;
+    int64 limit = 5; // Absent in captured replies; UI shows a limit of 500.
+    int64 flag = 6;
+}
+message CloseFriendStats {
+    int64 days = 1;
+    int64 stolen_crops = 2;
+    int64 farm_tended = 3;
+    int64 item_interactions = 4;
+}
+message CloseFriend {
+    int64 gid = 1;
+    int64 relation_type = 2;
+    string name = 3;
+    string avatar_url = 4;
+    int64 status = 6;
+    int64 intimacy = 7;
+    int64 intimacy_next = 8;
+    int64 relation_level = 10;
+    CloseFriendStats stats = 11;
+    int64 level = 12;
+    repeated gamepb.avatarframepb.AvatarFrame equip_avatar_frames = 13;
+    string remark = 15;
+}
+message GetCloseFriendsRequest { int64 page = 1; }
+message GetCloseFriendsReply {
+    repeated CloseFriend friends = 1;
+    int64 page = 2;
+    int64 total = 3; // Preserve raw value; total semantics are not confirmed.
+}
+message CloseFriendApplication {
+    int64 gid = 1;
+    string name = 2;
+    string avatar_url = 3;
+    int64 status = 4;
+    int64 relation_type = 5;
+    int64 created_at = 6;
+    int64 unread = 7;
+    int64 level = 8;
+    repeated gamepb.avatarframepb.AvatarFrame equip_avatar_frames = 9;
+}
+message GetCloseFriendApplicationsRequest { int64 page = 1; }
+message GetCloseFriendApplicationsReply {
+    repeated CloseFriendApplication applications = 1;
+    int64 page = 2;
+    int64 total = 3;
+}
+message CloseFriendCandidate {
+    int64 gid = 1;
+    string name = 2;
+    string avatar_url = 3;
+    int64 intimacy = 4;
+    int64 level = 7;
+    repeated gamepb.avatarframepb.AvatarFrame equip_avatar_frames = 8;
+}
+message GetCloseFriendCandidatesRequest {}
+message GetCloseFriendCandidatesReply { repeated CloseFriendCandidate candidates = 1; }
+message CloseFriendRelationState {
+    int64 relation_type = 1;
+    int64 relation_level = 2;
+    int64 intimacy = 3;
+}
+message CloseFriendBrief {
+    int64 gid = 1;
+    string name = 2;
+    string avatar_url = 3;
+    int64 level = 4;
+    repeated gamepb.avatarframepb.AvatarFrame equip_avatar_frames = 5;
+    CloseFriendRelationState relation = 7;
+}
+message CloseFriendInteraction {
+    CloseFriendBrief friend = 1;
+    int64 event_type = 3;
+    int64 created_at = 4;
+}
+message GetCloseFriendInteractionsRequest { int64 page = 1; }
+message GetCloseFriendInteractionsReply {
+    repeated CloseFriendInteraction interactions = 1;
+    int64 page = 3;
+    int64 unread = 4;
+}
+message CloseFriendIntimacyChangeNotify {
+    int64 uid = 1;
+    int64 intimacy_gained = 2;
+    int64 weekly_gained = 3;
+    int64 item_id = 4;
+    int64 item_count = 5;
+    int64 weekly_remaining = 6;
+}
+
+// Confirmed plaintext request: 08f5effbc7041003.
+message ApplyCloseFriendRequest { int64 gid = 1; int64 relation_type = 2; }
+message ApplyCloseFriendReply { CloseFriendApplication application = 1; }
+message AcceptCloseFriendRequest { int64 gid = 1; }
+message AcceptCloseFriendReply { CloseFriend friend = 1; }
+message RejectCloseFriendRequest { int64 gid = 1; }
+message RejectCloseFriendReply {}
+message DissolveCloseFriendRequest { int64 gid = 1; }
+message DissolveCloseFriendReply { CloseFriendResult result = 2; }
+message CloseFriendResult { int32 code = 2; }
+// Confirmed plaintext: 08f5effbc70410001801. Explicit f2=0 must be encoded.
+message ClaimCloseFriendRewardRequest {
+    int64 gid = 1;
+    int64 page_index = 2;
+    int64 event_type = 3;
+}
+message ClaimCloseFriendRewardReply {}
+message SetCloseFriendRemarkRequest { int64 gid = 1; string remark = 2; }
+message SetCloseFriendRemarkReply {}
+message MarkCloseFriendApplicationsViewedRequest { repeated int64 gids = 1 [packed = true]; }
+message MarkCloseFriendApplicationsViewedReply {}
+// Confirmed plaintext for page 1: 0801. Reading does not mark it viewed.
+message MarkCloseFriendInteractionsViewedRequest { int64 page = 1; }
+message MarkCloseFriendInteractionsViewedReply {}

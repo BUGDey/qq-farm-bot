@@ -19,25 +19,6 @@ export interface Account {
   owner?: string
   platform?: string
   loginType?: string
-  qqFriendImportResult?: {
-    status: 'pending' | 'success' | 'partial' | 'failed' | 'not_requested'
-    total: number
-    actualFriendCount?: number
-    recommendedCount?: number
-    converted: number
-    imported: number
-    failed: number
-    error: string
-    updatedAt: number
-    bootstrap?: {
-      status: 'success' | 'partial' | 'failed'
-      discovered: number
-      added: number
-      verified: number
-      error: string
-      updatedAt: number
-    }
-  }
   running?: boolean
   online?: boolean
   workerAlive?: boolean

@@ -3,6 +3,7 @@ const { createHash } = require('node:crypto');
 const { AsyncLocalStorage } = require('node:async_hooks');
 const path = require('node:path');
 const { getDataDir, getResourcePath } = require('./runtime-paths');
+const referenceSupplementIds = require('../gameConfig/ReferenceConfigSupplement.json');
 
 const BUILTIN = 'builtin';
 const VERSION_PATTERN = /^[a-f0-9]{64}$/;
@@ -123,7 +124,20 @@ function readResourceJson(name, version = getActiveVersion()) {
     const file = resourceFile(name, version);
     const cached = jsonCache.get(name);
     if (cached?.file === file) return cached.value;
-    const value = ['ItemImages.json', 'CdnVersions.json'].includes(name) && !fs.existsSync(file) ? {} : JSON.parse(fs.readFileSync(file, 'utf8'));
+    let value = ['ItemImages.json', 'CdnVersions.json'].includes(name) && !fs.existsSync(file) ? {} : JSON.parse(fs.readFileSync(file, 'utf8'));
+    const builtinFile = path.join(builtinRoot, name);
+    if (file !== builtinFile && (name === 'ItemImages.json' || referenceSupplementIds[name])) {
+        const builtin = JSON.parse(fs.readFileSync(builtinFile, 'utf8'));
+        if (name === 'ItemImages.json') {
+            // CDN mappings win; local images remain available when an older bundle omits them.
+            value = { ...builtin, ...value };
+        } else if (Array.isArray(value) && Array.isArray(builtin)) {
+            // Only the reviewed incremental IDs are supplemented. Do not revive retired rows.
+            const allowed = new Set(referenceSupplementIds[name].map(Number));
+            const present = new Set(value.map(row => Number(row?.id)));
+            value = value.concat(builtin.filter(row => allowed.has(Number(row?.id)) && !present.has(Number(row?.id))));
+        }
+    }
     jsonCache.set(name, { file, value });
     return value;
 }

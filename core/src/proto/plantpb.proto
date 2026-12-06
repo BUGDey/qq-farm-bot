@@ -204,6 +204,8 @@ message FarmingReply {
     repeated LandInfo land = 1;
     repeated OperationLimit operation_limits = 2;
     repeated SocialItemResult social_rewards = 3;
+    // 农场级互动清理/点燃奖励，参考固定版本实证；仅消费其中 items(field 2)。
+    repeated SocialItemResult social_event_rewards = 4;
 }
 
 // --- 除草 ---

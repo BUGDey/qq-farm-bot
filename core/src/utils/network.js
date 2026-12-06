@@ -9,13 +9,14 @@ const EventEmitter = require('node:events');
 
 const process = require('node:process');
 const WebSocket = require('ws');
-const { CONFIG } = require('../config/config');
+const { CONFIG, resolveClientVersion } = require('../config/config');
 const { AceService } = require('../services/ace-service');
 const { createScheduler } = require('../services/scheduler');
 const { updateStatusFromLogin, updateStatusGold, updateStatusLevel } = require('../services/status');
 const { recordOperation, recordTongQiGift, getTongQiGiftCount } = require('../services/stats');
 const { types } = require('./proto');
 const { toLong, toNum, syncServerTime, getServerTimeSec, log, logWarn } = require('./utils');
+const { observeBalance, observeItemBalance } = require('./balance-observation');
 
 // 会话宿主模式：本进程不直接持有 WebSocket，由独立 session-host 进程持有。
 // 设置 FARM_SESSION_SOCKET 并通过 configureHostedSession() 注入后，connect/sendMsg
@@ -58,8 +59,10 @@ function extractServerClientVersion(versionInfo) {
 }
 
 function applyServerVersionInfo(versionInfo) {
-    const clientVersion = extractServerClientVersion(versionInfo);
-    if (!clientVersion || clientVersion === CONFIG.clientVersion) return false;
+    const serverVersion = extractServerClientVersion(versionInfo);
+    if (!serverVersion) return false;
+    const clientVersion = resolveClientVersion(serverVersion, CONFIG.clientVersion);
+    if (clientVersion === CONFIG.clientVersion) return false;
     const previous = CONFIG.clientVersion;
     CONFIG.clientVersion = clientVersion;
     log('系统', `服务端版本信息已自动更新客户端版本: ${previous} -> ${clientVersion}`);
@@ -277,6 +280,7 @@ const userState = {
     coupon: 0, // 点券(ID:1002)
     diamond: 0, // 钻石(ID:1004)
     goldBean: 0, // 金豆豆(ID:1005)
+    balanceObservedAt: {},
     openId: '',
     avatar: '',
     loginMode: 'legacy',
@@ -675,27 +679,12 @@ function handleNotify(msg) {
                         // 这里调用 updateStatusLevel 会触发 status.js -> worker.js -> stats.js 的更新流程
                         updateStatusLevel(userState.level, userState.exp);
                     } else if (id === 1 || id === 1001) {
-                        // 金币通知有时只有 delta 没有总量，避免把未提供总量误当 0 覆盖
-                        if (count > 0) {
-                            userState.gold = count;
-                        } else if (delta !== 0) {
-                            userState.gold = Math.max(0, Number(userState.gold || 0) + delta);
-                        }
-                        updateStatusGold(userState.gold);
+                        // 明确的总量（含 0）或有可靠基数的 delta 才是资产观测。
+                        if (observeItemBalance(userState, 'gold', itemChg, Date.now())) updateStatusGold(userState.gold);
                     } else if (id === 1002) {
-                        // 点券
-                        if (count > 0) {
-                            userState.coupon = count;
-                        } else if (delta !== 0) {
-                            userState.coupon = Math.max(0, Number(userState.coupon || 0) + delta);
-                        }
+                        observeItemBalance(userState, 'coupon', itemChg, Date.now());
                     } else if (id === 1005) {
-                        // 金豆豆
-                        if (count > 0) {
-                            userState.goldBean = count;
-                        } else if (delta !== 0) {
-                            userState.goldBean = Math.max(0, Number(userState.goldBean || 0) + delta);
-                        }
+                        observeItemBalance(userState, 'goldBean', itemChg, Date.now());
                     } else if (id === 1004) {
                         // 钻石
                         if (count > 0) {
@@ -735,9 +724,7 @@ function handleNotify(msg) {
                     }
                     let shouldUpdateGoldView = false;
                     if (hasOwn(notify.basic, 'gold')) {
-                        const nextGold = toNum(notify.basic.gold);
-                        if (Number.isFinite(nextGold) && nextGold >= 0) {
-                            userState.gold = nextGold;
+                        if (observeBalance(userState, 'gold', notify.basic.gold, Date.now())) {
                             shouldUpdateGoldView = true;
                         }
                     }
@@ -885,6 +872,7 @@ async function sendLogin(onLoginSuccess, deviceProtocol) {
                 userState.name = reply.basic.name || '未知';
                 userState.level = toNum(reply.basic.level);
                 userState.gold = toNum(reply.basic.gold);
+                if (hasOwn(reply.basic, 'gold')) observeBalance(userState, 'gold', reply.basic.gold, Date.now());
                 userState.exp = toNum(reply.basic.exp);
                 userState.openId = String(reply.basic.open_id || '').trim();
                 userState.avatar = String(reply.basic.avatar_url || '').trim();
@@ -1088,6 +1076,7 @@ function scheduleReconnect(reason) {
 }
 
 function connect(code, onLoginSuccess) {
+    userState.balanceObservedAt = {};
     if (hosted) {
         void hosted.connect(code, onLoginSuccess);
         return;
@@ -1206,6 +1195,7 @@ function connect(code, onLoginSuccess) {
 }
 
 function cleanup(reason = '网络清理') {
+    userState.balanceObservedAt = {};
     if (hosted) return hosted.release('close');
     ranchSession.suspend();
     ranchSession.reset();
@@ -1335,7 +1325,11 @@ function configureHostedSession(config) {
         networkEvents,
         snapshot => {
             try { clearWsErrorState(); } catch { /* ignore */ }
-            if (snapshot && snapshot.userState) Object.assign(userState, snapshot.userState);
+            if (snapshot && snapshot.userState) {
+                Object.assign(userState, snapshot.userState);
+                // 附着会话只恢复原始观测时间，不能把旧余额重新标成刚刚读取。
+                userState.balanceObservedAt = { ...(snapshot.userState.balanceObservedAt || {}) };
+            }
             if (snapshot && Number.isFinite(snapshot.serverTime) && snapshot.serverTime > 0) {
                 syncServerTime(snapshot.serverTime > 1e12 ? snapshot.serverTime : snapshot.serverTime * 1000);
             }
@@ -1349,7 +1343,7 @@ function configureHostedSession(config) {
 
 function getSessionSnapshot() {
     return {
-        userState: { ...userState },
+        userState: { ...userState, balanceObservedAt: { ...userState.balanceObservedAt } },
         serverTime: getServerTimeSec(),
         load: hosted ? hosted.load : getGatewayHealth(),
         heartbeatReplies: sessionHeartbeatReplies,

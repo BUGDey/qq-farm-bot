@@ -115,6 +115,7 @@ async function runRanchExtraAutomation(ctx) {
         if (!decision.shouldClaim) return;
         const benefit = await service.getResource('dailyBenefit', { fresh: decision.readOnly || decision.reason === 'first-enable' });
         if (!enabled('autoDailyBenefit')) return;
+        if (!benefit?.available && benefit?.claimed !== true) ctx.onDailyBenefitUnavailable?.(benefit?.reason || '领取条件未满足');
         // An ambiguous Purchase leaves this window open for status checks only.
         const result = benefit?.available && !decision.readOnly ? await perform({ action: 'dailyBenefit' }) : null;
         if ((benefit?.claimed === true || result?.reply?.claimed === true) && settings().autoDailyBenefit) {

@@ -6,7 +6,7 @@ const path = require('node:path');
 const vm = require('node:vm');
 const source = fs.readFileSync(path.join(__dirname, '../src/core/worker.js'), 'utf8');
 const start = source.indexOf("        if (loginType === 'har' && !harFriendsHydrated)");
-const end = source.indexOf('        // Saved-profile authorization', start);
+const end = source.indexOf('        // NapCat only supplies Code/UIN.', start);
 assert.ok(start > 0 && end > start);
 function worker(loginType = 'har', read = async () => {}) {
   const calls = [], context = { loginType, read, calls, current: true };

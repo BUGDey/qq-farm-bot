@@ -10,8 +10,8 @@ function getStatsFilePath(accountId) {
 }
 
 /** 获取 YYYY-MM-DD 格式的当天日期键 */
-function getTodayKey() {
-  const d = new Date();
+function getTodayKey(now = new Date()) {
+  const d = new Date(now);
   const year = d.getFullYear();
   const month = String(d.getMonth() + 1).padStart(2, '0');
   const day = String(d.getDate()).padStart(2, '0');
@@ -128,6 +128,74 @@ const session = {
   lastGoldGain: 0
 };
 
+const DAILY_ASSET_KEYS = ['gold', 'coupon', 'goldBean'];
+// 每个资产以当天第一次可靠回包为基线；不能用初始化 0 或旧缓存补齐缺失资产。
+let dailyBaseline = emptyDailyBaseline('');
+function emptyDailyBaseline(date) {
+  return { date, gold: null, coupon: null, goldBean: null, observedAt: { gold: null, coupon: null, goldBean: null } };
+}
+function confirmedBalance(value) {
+  if (typeof value !== 'number' && (typeof value !== 'string' || !value.trim())) return null;
+  const amount = Number(value);
+  return Number.isSafeInteger(amount) && amount >= 0 ? amount : null;
+}
+function confirmedObservation(value, date, now) {
+  const at = confirmedBalance(value);
+  return at !== null && at > 0 && at <= now && getTodayKey(at) === date ? at : null;
+}
+function restoreDailyBaseline(saved, today) {
+  const restored = emptyDailyBaseline(today);
+  if (!saved || saved.date !== today) return restored;
+  for (const key of DAILY_ASSET_KEYS) {
+    const amount = confirmedBalance(saved[key]);
+    const at = confirmedObservation(saved.observedAt?.[key], today, Date.now());
+    if (amount !== null && at !== null) {
+      restored[key] = amount;
+      restored.observedAt[key] = at;
+    }
+  }
+  return restored;
+}
+function getDailyAssetStats(farmUser, userState, connected) {
+  const today = getTodayKey();
+  const now = Date.now();
+  const ready = {};
+  const observedAt = {};
+  const gained = {};
+  let changed = false;
+  for (const key of DAILY_ASSET_KEYS) {
+    let amount = null, at = null;
+    if (connected && currentAccountId) {
+      for (const source of [userState, farmUser]) {
+        const candidate = confirmedBalance(source[key]);
+        const candidateAt = confirmedObservation(source.balanceObservedAt?.[key], today, now);
+        if (candidate !== null && candidateAt !== null) {
+          amount = candidate;
+          at = candidateAt;
+          break;
+        }
+      }
+    }
+    if (amount !== null && at !== null && dailyBaseline[key] === null) {
+      dailyBaseline[key] = amount;
+      dailyBaseline.observedAt[key] = at;
+      changed = true;
+    }
+    ready[key] = amount !== null && at !== null && dailyBaseline[key] !== null && at >= dailyBaseline.observedAt[key];
+    observedAt[key] = ready[key] ? at : null;
+    gained[key] = ready[key] ? amount - dailyBaseline[key] : null;
+  }
+  if (changed) scheduleSave();
+  return {
+    dailyGoldGained: gained.gold,
+    dailyCouponGained: gained.coupon,
+    dailyGoldBeanGained: gained.goldBean,
+    dailyBaseline: { ...dailyBaseline, observedAt: { ...dailyBaseline.observedAt } },
+    dailyBaselineReady: ready,
+    dailyBalanceObservedAt: observedAt,
+  };
+}
+
 let currentAccountId = null;
 let saveTimer = null;
 
@@ -175,7 +243,10 @@ function checkAndResetDailyStats() {
     Object.keys(operations).forEach(k => { operations[k] = 0; });
     tongQiGiftCount = 0;
     rank.daily = { key: todayKey, steal: 0, earn: 0 };
+    dailyBaseline = emptyDailyBaseline(todayKey);
+    scheduleSave();
   }
+  if (!dailyBaseline.date) dailyBaseline = emptyDailyBaseline(todayKey);
   currentDateKey = todayKey;
 }
 
@@ -191,6 +262,7 @@ function scheduleSave() {
 
 function doSave() {
   if (!currentAccountId) return;
+  checkAndResetDailyStats();
   const todayKey = getTodayKey();
   const ops = { ...operations };
   const init = { ...initialState };
@@ -206,6 +278,7 @@ function doSave() {
     },
     tongQiGiftCount,
     initialState: init,
+    dailyBaseline: { ...dailyBaseline, observedAt: { ...dailyBaseline.observedAt } },
     savedAt: Date.now()
   };
   savePersistedStats(currentAccountId, data);
@@ -237,9 +310,13 @@ function initStats(gold, exp, coupon = 0) {
  * @param {number} coupon - 点券（默认 0）
  */
 function initStatsWithPersistence(accountId, gold, exp, coupon = 0) {
+  // 取消旧账号防抖任务，避免稍后的 timer 把旧状态写入新账号。
+  if (saveTimer) { clearTimeout(saveTimer); saveTimer = null; }
+  if (currentAccountId) doSave();
   currentAccountId = accountId;
   const todayKey = getTodayKey();
   currentDateKey = todayKey;
+  dailyBaseline = emptyDailyBaseline(todayKey);
   // 重置运行时状态
   Object.keys(operations).forEach(k => { operations[k] = 0; });
   tongQiGiftCount = 0;
@@ -258,6 +335,7 @@ function initStatsWithPersistence(accountId, gold, exp, coupon = 0) {
   // 尝试恢复今日持久化数据
   const persisted = loadPersistedStats(accountId);
   if (persisted && persisted.date === todayKey) {
+    dailyBaseline = restoreDailyBaseline(persisted.dailyBaseline, todayKey);
     Object.keys(persisted.operations || {}).forEach(k => {
       if (operations[k] !== undefined) {
         operations[k] = Number(persisted.operations[k]) || 0;
@@ -420,6 +498,7 @@ function getStats(farmUser, userState, connected, limits, uptimeSec) {
     sessionExpGained: session.expGained,
     sessionGoldGained: session.goldGained,
     sessionCouponGained: session.couponGained,
+    ...getDailyAssetStats(fu, us, connected),
     lastExpGain: session.lastExpGain,
     lastGoldGain: session.lastGoldGain,
     limits

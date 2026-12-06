@@ -52,6 +52,15 @@ const METHOD_TIMEOUT_MS = {
     // 神秘商店：读 = 1 次 GetActiveNPC，但同样排在网关队列后面；
     // 购买 = 先 getActiveMysteryShop 再 Buy，共 2 次串行 RPC，10 秒必然误判。
     getMysteryShop: 30000,
+    // These manual features validate a snapshot before writing, then verify the reply.
+    redeemGiftCode: 60000,
+    getRareShop: 60000,
+    purchaseRareShop: 90000,
+    getCloseFriends: 90000,
+    operateCloseFriend: 120000,
+    getFarmInteractionItems: 90000,
+    operateFarmInteractionItem: 120000,
+    doFarmOp: 90000,
     buyMysteryShopGoods: 60000,
     abandonMysteryShop: 45000,
 };

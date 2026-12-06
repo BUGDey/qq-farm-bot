@@ -1,0 +1,8 @@
+syntax = "proto3";
+package gamepb.giftcode;
+
+// Captured request: field 1 is the case-sensitive code. The successful
+// reply's reward fields have not been verified; do not invent a reply schema.
+message GiftCodeRedeemRequest {
+    string code = 1;
+}

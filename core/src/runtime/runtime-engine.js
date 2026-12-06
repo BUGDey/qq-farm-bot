@@ -218,9 +218,6 @@ function createRuntimeEngine(options = {}) {
         getAccounts: store.getAccounts,
         addOrUpdateAccount: store.addOrUpdateAccount,
         resolveWorkerControls: () => engine,
-        isAccountOnline: id => !!workers[String(id)] && !workers[String(id)].stopping
-            && (workers[String(id)].connectionState === 'online'
-                || workers[String(id)].status?.connection?.connected === true),
         log,
         addAccountLog
     });
@@ -247,7 +244,6 @@ function createRuntimeEngine(options = {}) {
         getAccounts: store.getAccounts,
         deleteAccount: store.deleteAccount,
         scheduleAutoRelogin: autoCodeRefresh.scheduleRelogin,
-        cancelAutoRelogin: id => autoCodeRefresh.cancelRelogin(id, { online: true }),
         refreshAccountCode: autoCodeRefresh.refreshAccountCode,
         updateSystemClientVersion: (clientVersion) => {
             const value = String(clientVersion || '').trim();

@@ -14,6 +14,7 @@ import { useAccountStore } from '@/stores/account'
 import { useBagStore } from '@/stores/bag'
 import { useStatusStore } from '@/stores/status'
 import { useToastStore } from '@/stores/toast'
+import { dailyAssetChange } from '@/utils/daily-assets'
 import { DASHBOARD_EMPTY, formatCouponAmount, formatDashboardValue, formatGoldAmount, formatGoldBeanAmount } from '@/utils/number-format'
 import { compactRuntimeLogs, matchesRuntimeLog, normalizeRuntimeLog } from '@/utils/runtime-log'
 
@@ -273,6 +274,11 @@ const expText = computed(() => {
   return current === DASHBOARD_EMPTY && needed === DASHBOARD_EMPTY ? DASHBOARD_EMPTY : `${current} / ${needed}`
 })
 
+const dailyAssets = computed(() => ({
+  gold: dailyAssetChange(status.value, 'gold', formatGoldAmount),
+  coupon: dailyAssetChange(status.value, 'coupon', formatCouponAmount),
+  bean: dailyAssetChange(status.value, 'goldBean', formatGoldBeanAmount),
+}))
 const resourceCards = computed(() => [
   {
     key: 'gold',
@@ -322,7 +328,7 @@ const resourceCards = computed(() => [
     icon: '/game-config/resource-icons/illustrated-mutant.png',
     amount: formatDashboardValue(illustratedLevels.value.mutant, level => `Lv.${level}`),
   },
-])
+].map(card => ({ ...card, dailyChange: dailyAssets.value[card.key as keyof typeof dailyAssets.value] || null })))
 
 const featureCards = computed(() => [
   {
@@ -845,6 +851,9 @@ useIntervalFn(updateCountdowns, 1000)
             <div class="resource-amount">
               {{ res.amount }}
             </div>
+            <div v-if="res.dailyChange" class="text-[10px]" :class="res.dailyChange.color" :title="res.dailyChange.hint">
+              {{ res.dailyChange.text }}
+            </div>
             <img :src="res.icon" :alt="res.label" class="resource-big-icon">
           </div>
         </div>
@@ -1049,12 +1058,8 @@ useIntervalFn(updateCountdowns, 1000)
               <div class="text-2xl text-yellow-600 font-bold dark:text-yellow-500">
                 {{ formatDashboardValue(status?.status?.gold, formatGoldAmount) }}
               </div>
-              <div
-                v-if="(status?.sessionGoldGained || 0) !== 0"
-                class="text-[10px]"
-                :class="(status?.sessionGoldGained || 0) > 0 ? 'text-green-500' : 'text-red-500'"
-              >
-                {{ (status?.sessionGoldGained || 0) > 0 ? '+' : '' }}{{ formatGoldAmount(status?.sessionGoldGained || 0) }}
+              <div class="text-[10px]" :class="dailyAssets.gold.color" :title="dailyAssets.gold.hint">
+                {{ dailyAssets.gold.text }}
               </div>
             </div>
             <div class="min-w-0 text-center">
@@ -1065,12 +1070,8 @@ useIntervalFn(updateCountdowns, 1000)
               <div class="text-2xl text-emerald-500 font-bold dark:text-emerald-400">
                 {{ formatDashboardValue(status?.status?.coupon, formatCouponAmount) }}
               </div>
-              <div
-                v-if="(status?.sessionCouponGained || 0) !== 0"
-                class="text-[10px]"
-                :class="(status?.sessionCouponGained || 0) > 0 ? 'text-green-500' : 'text-red-500'"
-              >
-                {{ (status?.sessionCouponGained || 0) > 0 ? '+' : '' }}{{ formatCouponAmount(status?.sessionCouponGained || 0) }}
+              <div class="text-[10px]" :class="dailyAssets.coupon.color" :title="dailyAssets.coupon.hint">
+                {{ dailyAssets.coupon.text }}
               </div>
             </div>
             <div class="min-w-0 text-center">
@@ -1089,6 +1090,9 @@ useIntervalFn(updateCountdowns, 1000)
               </div>
               <div class="text-2xl text-amber-500 font-bold dark:text-amber-400">
                 {{ formatDashboardValue(status?.status?.goldBean, formatGoldBeanAmount) }}
+              </div>
+              <div class="text-[10px]" :class="dailyAssets.bean.color" :title="dailyAssets.bean.hint">
+                {{ dailyAssets.bean.text }}
               </div>
             </div>
           </div>

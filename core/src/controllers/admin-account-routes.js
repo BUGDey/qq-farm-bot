@@ -270,6 +270,9 @@ function registerAdminAccountRoutes({
       const isHarLogin = rawBody.loginType === 'har';
       const harImport = isHarLogin ? validateHarLogin(rawBody, store) : null;
       if (harImport?.error) return res.status(harImport.status).json({ ok: false, error: harImport.error });
+      if (rawBody.napcatLoginTaskId) {
+        return res.status(400).json({ ok: false, error: "登录会话已过期，请重新扫码" });
+      }
       const body = isHarLogin
         ? Object.fromEntries(['id', 'name', 'code', 'platform', 'loginType', 'startAfterSave']
           .filter(field => Object.hasOwn(rawBody, field)).map(field => [field, rawBody[field]]))
@@ -287,46 +290,6 @@ function registerAdminAccountRoutes({
       delete body.friendOpenIdsError;
       delete body.qqFriendImportResult;
       delete body.napcatChannelId;
-      let qqBinding = null;
-      const qqTaskId = String(body.napcatLoginTaskId || "").trim();
-      if (qqTaskId) {
-        if (!req.currentUser) return res.status(401).json({ ok: false, error: "请先登录" });
-        const login = require("../services/napcat-login");
-        qqBinding = login.peekPendingQqInfo(qqTaskId, req.currentUser.username);
-        if (!qqBinding || !qqBinding.code || !qqBinding.uin) {
-          return res.status(400).json({ ok: false, error: "QQ 登录会话无效或已过期，请重新登录" });
-        }
-        if ((body.platform && body.platform !== "qq")
-          || (body.uin && String(body.uin) !== String(qqBinding.uin))
-          || (body.openId && String(body.openId) !== String(qqBinding.openId))
-          || body.wxSessionId || body.wxLoginTaskId) {
-          return res.status(400).json({ ok: false, error: "QQ 登录会话与账号参数不一致" });
-        }
-        if (qqBinding.accountId) {
-          const boundId = String(qqBinding.accountId);
-          if (body.id && String(resolveAccountReference(body.id) || body.id) !== boundId) {
-            return res.status(400).json({ ok: false, error: "快速登录必须更新原账号" });
-          }
-          const existing = getAccountsForUser().find(account => String(account.id) === boundId);
-          if (!existing || !canAccessAccount(req, boundId)
-            || String(existing.uin || "") !== String(qqBinding.uin)) {
-            return res.status(403).json({ ok: false, error: "快速登录账号已变更或无权访问" });
-          }
-          body.id = boundId;
-        }
-        Object.assign(body, {
-          platform: "qq", loginType: "napcat_open_auth", code: qqBinding.code,
-          uin: String(qqBinding.uin),
-          ...(qqBinding.openId ? { openId: String(qqBinding.openId) } : {}),
-          napcatChannelId: String(qqBinding.channelId || "default"),
-          qqFriendOpenIds: qqBinding.friendOpenIds || null,
-          friendOpenIdsError: qqBinding.friendOpenIdsError || '',
-          qqFriendImportResult: { status: 'pending', total: Number(qqBinding.friendOpenIds?.qqFriendCount) || 0,
-            converted: 0,
-            imported: 0, failed: 0, error: '', updatedAt: Date.now() },
-        });
-      }
-      delete body.napcatLoginTaskId;
       const startAfterSave = body.startAfterSave === true;
       delete body.startAfterSave;
       const currentUser = req.currentUser;
@@ -451,9 +414,6 @@ function registerAdminAccountRoutes({
         if (wasRunning && typeof provider.clearFriendsCache === 'function') {
           await provider.clearFriendsCache(targetId);
         }
-      }
-      if (qqBinding) {
-        require("../services/napcat-login").consumePendingQqInfo(qqTaskId, currentUser.username);
       }
       // 重新扫码 / 重新填码 = 一次全新登录：把「已运行」的计时锚点清零，从这次登录重新算。
       // 自动刷新 Code 走的是 restartWorker，不经过这里，所以累计时长不会被误清。

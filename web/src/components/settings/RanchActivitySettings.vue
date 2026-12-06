@@ -14,6 +14,10 @@ const error = ref('')
 const capabilities = ref<Record<string, boolean>>({})
 const draft = ref<Record<string, boolean>>({})
 const original = ref<Record<string, boolean>>({})
+const dailyBenefit = ref<{ claimed?: boolean, available?: boolean, reason?: string } | null>(null)
+const benefitLoading = ref(false)
+const benefitError = ref('')
+const benefitText = computed(() => benefitLoading.value ? '正在读取状态…' : benefitError.value || (dailyBenefit.value?.claimed ? '今日已领取' : dailyBenefit.value?.available ? '当前可领取' : dailyBenefit.value?.reason || '尚未取得福利状态'))
 const items = [
   { key: 'autoClaimTasks', capability: 'claimTask', label: '自动领取每日、成长任务奖励' },
   { key: 'autoSubmitOrders', capability: 'submitOrder', label: '自动提交安全物品订单' },
@@ -25,11 +29,33 @@ const available = computed(() => items.filter(item => capabilities.value[item.ca
 let generation = 0
 let controller: AbortController | null = null
 
+async function loadDailyBenefit(accountId: string, version: number, signal: AbortSignal) {
+  benefitLoading.value = true
+  try {
+    const { data } = await api.get('/api/ranch/daily-benefit', { signal, timeout: 120000, headers: { 'x-account-id': accountId } })
+    if (!data.ok)
+      throw new Error(data.error || '福利状态读取失败')
+    if (version === generation)
+      dailyBenefit.value = data.data
+  }
+  catch (e: any) {
+    if (version === generation && e.code !== 'ERR_CANCELED')
+      benefitError.value = e.response?.data?.error || e.message || '福利状态读取失败'
+  }
+  finally {
+    if (version === generation)
+      benefitLoading.value = false
+  }
+}
+
 watch(() => account.currentAccountId, async (accountId) => {
   const version = ++generation
   controller?.abort()
   controller = new AbortController()
   error.value = ''
+  dailyBenefit.value = null
+  benefitError.value = ''
+  benefitLoading.value = false
   capabilities.value = {}
   loaded.value = false
   draft.value = {}
@@ -48,6 +74,8 @@ watch(() => account.currentAccountId, async (accountId) => {
     capabilities.value = data.data.capabilities || {}
     original.value = Object.fromEntries(items.map(item => [item.key, data.data[item.key] === true]))
     draft.value = { ...original.value }
+    if (capabilities.value.dailyBenefit)
+      void loadDailyBenefit(accountId, version, controller.signal)
   }
   catch (e: any) {
     if (version === generation && e.code !== 'ERR_CANCELED')
@@ -113,6 +141,9 @@ defineExpose({ save })
     </p>
     <p v-if="error" class="text-sm text-red-600 dark:text-red-300" role="alert">
       {{ error }}
+    </p>
+    <p v-if="capabilities.dailyBenefit" class="text-xs text-gray-500 dark:text-gray-400" role="status">
+      每日福利：{{ benefitText }}
     </p>
     <p v-if="loading" class="text-sm text-gray-500" role="status">
       正在读取或保存牧场配置…

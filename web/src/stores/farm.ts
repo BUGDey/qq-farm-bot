@@ -130,13 +130,33 @@ export const useFarmStore = defineStore('farm', () => {
     }
   }
 
-  async function operate(accountId: string, opType: string) {
+  async function operate(accountId: string, opType: string, landId?: number) {
     if (!accountId)
       return
-    await api.post('/api/farm/operate', { opType }, {
+    if (landId !== undefined && (opType !== 'upgrade' || !Number.isSafeInteger(landId) || landId <= 0))
+      throw new Error('只有土地升级可指定正整数土地ID')
+    const { data } = await api.post('/api/farm/operate', { opType, ...(landId === undefined ? {} : { landId }) }, {
       headers: { 'x-account-id': accountId },
+      ...(landId === undefined ? {} : { timeout: 90000 }),
     })
-    await fetchLands(accountId)
+    if (data?.ok !== true)
+      throw new Error(data?.error || '农场操作未能确认，请刷新核对')
+    if (isCurrentAccount(accountId)) {
+      try {
+        await fetchLands(accountId)
+      }
+      catch (error) {
+        if (landId === undefined)
+          throw error
+        // 写入已确认，刷新失败不能提示重新升级；先撤下旧土地，避免据旧费用重复提交。
+        if (isCurrentAccount(accountId)) {
+          lands.value = []
+          summary.value = {}
+        }
+        return { ...data, refreshError: '土地操作已完成，但状态刷新失败，请刷新农场核对，勿重复提交。' }
+      }
+    }
+    return data
   }
 
   async function fertilizeLand(accountId: string, landId: number) {

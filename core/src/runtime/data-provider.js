@@ -263,12 +263,21 @@ function createDataProvider(deps) {
         getProtectLogs: (ref) => callWorkerApi(resolveAccountId(ref), 'getProtectLogs'),
         runPetAutoFeed: (ref) => callWorkerApi(resolveAccountId(ref), 'runPetAutoFeed'),
         getPetAutoFeedState: (ref) => callWorkerApi(resolveAccountId(ref), 'getPetAutoFeedState'),
-        doFarmOp: (ref, op) => callWorkerApi(resolveAccountId(ref), 'doFarmOp', op),
+        doFarmOp: (ref, op, landId) => landId === undefined
+            ? callWorkerApi(resolveAccountId(ref), 'doFarmOp', op)
+            : callWorkerApi(resolveAccountId(ref), 'doFarmOp', op, landId),
         buyFertilizer: (ref, type, count) => callWorkerApi(resolveAccountId(ref), 'buyFertilizer', type, count),
         checkAndBuyFertilizer: (ref, opts) => callWorkerApi(resolveAccountId(ref), 'checkAndBuyFertilizer', opts),
         fertilizeLand: (ref, landId) => callWorkerApi(resolveAccountId(ref), 'fertilizeLand', landId),
         removePlant: (ref, landId) => callWorkerApi(resolveAccountId(ref), 'removePlant', landId),
         removeAllPlants: (ref) => callWorkerApi(resolveAccountId(ref), 'removeAllPlants'),
+        redeemGiftCode: (ref, code) => callWorkerApi(resolveAccountId(ref), 'redeemGiftCode', code),
+        getRareShop: (ref) => callWorkerReadOnce(`rare-shop:${resolveAccountId(ref)}`, resolveAccountId(ref), 'getRareShop'),
+        purchaseRareShop: (ref, input) => callWorkerApi(resolveAccountId(ref), 'purchaseRareShop', input || {}),
+        getCloseFriends: (ref, options) => callWorkerApi(resolveAccountId(ref), 'getCloseFriends', options || {}),
+        operateCloseFriend: (ref, action, input) => callWorkerApi(resolveAccountId(ref), 'operateCloseFriend', action, input || {}),
+        getFarmInteractionItems: (ref, input) => callWorkerApi(resolveAccountId(ref), 'getFarmInteractionItems', input || {}),
+        operateFarmInteractionItem: (ref, action, input) => callWorkerApi(resolveAccountId(ref), 'operateFarmInteractionItem', action, input || {}),
         getShopInfo: (ref, shopId) => callWorkerApi(resolveAccountId(ref), 'getShopInfo', shopId),
         buyGoods: (ref, goodsId, count, price) => callWorkerApi(resolveAccountId(ref), 'buyGoods', goodsId, count, price),
         doAnalytics: (ref, days) => callWorkerApi(resolveAccountId(ref), 'getAnalytics', days),
@@ -516,7 +525,7 @@ function createDataProvider(deps) {
                 delete acc.accesstoken;
                 delete acc.qqFriendOpenIds;
                 delete acc.friendOpenIdsError;
-                acc.qqFriendImportResult = require('../services/qq-friend-import-result').normalizeResult(acc.qqFriendImportResult);
+                delete acc.qqFriendImportResult;
                 delete acc.napcatChannelId;
                 acc.credentialValidityHours = validityHours;
                 const credentialUpdatedAt = Number(acc.credentialUpdatedAt) || 0;
@@ -539,7 +548,7 @@ function createDataProvider(deps) {
             const account = findAccount(id || ref);
             if (!account) return false;
             if (typeof deps.assertAccountStartAllowed === 'function') deps.assertAccountStartAllowed(account);
-            if (typeof scheduleAutoCodeRefresh === 'function') scheduleAutoCodeRefresh(account.id, { resumeStopped: true });
+            if (typeof scheduleAutoCodeRefresh === 'function') scheduleAutoCodeRefresh(account.id);
             // 手动启动 QQ 账号必然要重新扫码/填 Code，按用户约定从这次登录重新计时
             if (account.platform !== 'wx' && typeof store.clearAccountLogin === 'function') {
                 store.clearAccountLogin(account.id);
@@ -573,7 +582,7 @@ function createDataProvider(deps) {
             const account = findAccount(id || ref);
             if (!account) return false;
             if (typeof deps.assertAccountStartAllowed === 'function') deps.assertAccountStartAllowed(account);
-            if (typeof scheduleAutoCodeRefresh === 'function') scheduleAutoCodeRefresh(account.id, { resumeStopped: true });
+            if (typeof scheduleAutoCodeRefresh === 'function') scheduleAutoCodeRefresh(account.id);
             return (await restartWorker(account)) !== false;
         },
 

@@ -5,19 +5,20 @@ import { storeToRefs } from 'pinia'
 import { computed, ref, watch } from 'vue'
 import api from '@/api'
 import ConfirmModal from '@/components/ConfirmModal.vue'
+import CloseFriendsPanel from '@/components/friends/CloseFriendsPanel.vue'
 import FriendCheatPanel from '@/components/friends/FriendCheatPanel.vue'
 import FriendsFriendList from '@/components/friends/FriendsFriendList.vue'
 import FriendsPageHeader from '@/components/friends/FriendsPageHeader.vue'
 import FriendsSyncSettings from '@/components/friends/FriendsSyncSettings.vue'
-import { isHelpAction, isNuisanceAction, isStealAction } from '@/utils/interact-types'
 import FriendsTabs from '@/components/friends/FriendsTabs.vue'
-import RanchFriends from '@/views/RanchFriends.vue'
 import { useAccountStore } from '@/stores/account'
 import { useFriendStore } from '@/stores/friend'
 import { useGameSpaceStore } from '@/stores/game-space'
 import { useStatusStore } from '@/stores/status'
 import { useToastStore } from '@/stores/toast'
+import { isHelpAction, isNuisanceAction, isStealAction } from '@/utils/interact-types'
 import { formatGoldAmount } from '@/utils/number-format'
+import RanchFriends from '@/views/RanchFriends.vue'
 
 const GID_BATCH_SEPARATOR_RE = /[,，\s]+/
 
@@ -49,6 +50,7 @@ const { status, loading: statusLoading, realtimeConnected, currentStatusReady } 
 
 const TABS = [
   { key: 'friends', label: '好友列表', icon: 'i-carbon-user-multiple' },
+  { key: 'close-friends', label: '密友关系', icon: 'i-carbon-friendship' },
   { key: 'cheat', label: '外挂检测', icon: 'i-carbon-warning-alt' },
   { key: 'blacklist', label: '好友黑名单', icon: 'i-carbon-list-blocked' },
   { key: 'visitors', label: '最近访客', icon: 'i-carbon-user-activity' },
@@ -701,7 +703,9 @@ async function handleBatchAddKnownFriendGids() {
       :blacklist-count="blacklist.length"
     />
 
-    <div v-if="showInitialLoading" class="flex justify-center py-12">
+    <CloseFriendsPanel v-if="activeTab === 'close-friends'" />
+
+    <div v-else-if="showInitialLoading" class="flex justify-center py-12">
       <div class="i-svg-spinners-90-ring-with-bg text-4xl text-blue-500" />
     </div>
 

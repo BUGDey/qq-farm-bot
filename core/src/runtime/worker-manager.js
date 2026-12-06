@@ -28,7 +28,6 @@ function createWorkerManager(deps) {
         getAccounts,
         deleteAccount,
         scheduleAutoRelogin,
-        cancelAutoRelogin,
         refreshAccountCode,
         updateSystemClientVersion,
         onStatusSync,
@@ -587,12 +586,7 @@ function createWorkerManager(deps) {
                     accountKey: accountSessionKey(account),
                     sessionId,
                     platform: account.platform,
-                    loginType: account.loginType || 'manual',
-                    napcatChannelId: String(account.napcatChannelId || ''),
-                    qqFriendOpenIds: account.qqFriendOpenIds || null,
-                    qqFriendImportResult: account.qqFriendImportResult
-                        ? require('../services/qq-friend-import-result').normalizeResult(account.qqFriendImportResult) : null,
-                    friendOpenIdsError: String(account.friendOpenIdsError || '')
+                    loginType: account.loginType || 'manual'
                 }
             });
             proc.send({
@@ -645,8 +639,6 @@ function createWorkerManager(deps) {
             scheduler.clear(`restart_fallback_${  account.id}`);
             retireWorker(account.id, wrk);
             delete workers[account.id];
-            if (!wrk.stopping && findAccount(account.id)?.loginType === 'napcat_open_auth'
-                && typeof scheduleAutoRelogin === 'function') scheduleAutoRelogin(account.id, 'offline:worker_exit');
         });
 
         return true;
@@ -924,13 +916,6 @@ function createWorkerManager(deps) {
         } else if (msg.type === 'task_permit_release') {
             activePermits.delete(permitKey(accountId, wrk.generation, msg.token));
             drainPermitQueue();
-        } else if (msg.type === 'qq_friend_import_result') {
-            const account = findAccount(accountId);
-            const result = require('../services/qq-friend-import-result').normalizeResult(msg.result);
-            if (account?.loginType === 'napcat_open_auth' && result) {
-                addOrUpdateAccount({ id: accountId, qqFriendImportResult: result,
-                    qqFriendOpenIds: null, friendOpenIdsError: '' });
-            }
         } else if (msg.type === 'qq_code_consumed') {
             if (wrk) wrk.codeConsumedAt = Date.now();
             maybeReleaseNapcatQq();
@@ -942,22 +927,16 @@ function createWorkerManager(deps) {
                 connection: { ...wrk.status?.connection, connected } }, accountId, wrk.name);
             if (typeof onStatusSync === 'function') onStatusSync(accountId, wrk.status, wrk.name);
             if (connected) {
-                if (findAccount(accountId)?.loginType === 'napcat_open_auth' && typeof cancelAutoRelogin === 'function') cancelAutoRelogin(accountId);
                 cancelPendingOfflineReminder(accountId, wrk);
                 wrk.disconnectedSince = 0;
                 wrk.offlineReminderTriggered = false;
             } else {
                 if (!wrk.disconnectedSince) wrk.disconnectedSince = Date.now();
-                if (!msg.terminal && findAccount(accountId)?.loginType === 'napcat_open_auth'
-                    && typeof scheduleAutoRelogin === 'function') scheduleAutoRelogin(accountId, 'offline:connection');
                 if (msg.terminal) {
                     notifyAbnormalOffline(accountId, wrk, `session_closed:${cleanText(msg.reason) || '游戏会话已结束'}`);
                     // The old host session is already closed. Never stop an account by key here:
                     // a credential refresh may already be opening a replacement host session.
                     stopWorker(accountId, { closeSession: false });
-                    if (findAccount(accountId)?.loginType === 'napcat_open_auth' && typeof scheduleAutoRelogin === 'function') {
-                        scheduleAutoRelogin(accountId, `session_closed:${cleanText(msg.reason) || 'offline'}`);
-                    }
                 }
             }
         } else if (msg.type === 'status_sync') {
@@ -991,7 +970,6 @@ function createWorkerManager(deps) {
             // 连接状态追踪和离线提醒
             const isConnected = msg.data?.connection?.connected;
             if (isConnected === true) {
-                if (findAccount(accountId)?.loginType === 'napcat_open_auth' && typeof cancelAutoRelogin === 'function') cancelAutoRelogin(accountId);
                 wrk.connectionState = 'online';
                 if (cancelPendingOfflineReminder(accountId, wrk)) {
                     addAccountLog('offline_reminder_cancelled', `账号 ${wrk.name} 已恢复在线，撤销下线提醒`,
@@ -1003,8 +981,6 @@ function createWorkerManager(deps) {
                 wrk.wsError = null;
             } else if (isConnected === false && !wrk.stopping) {
                 if (wrk.connectionState === 'online') wrk.connectionState = 'reconnecting';
-                if (findAccount(accountId)?.loginType === 'napcat_open_auth'
-                    && typeof scheduleAutoRelogin === 'function') scheduleAutoRelogin(accountId, 'offline:status');
                 const now = Date.now();
                 if (!wrk.disconnectedSince) wrk.disconnectedSince = now;
 
@@ -1102,11 +1078,7 @@ function createWorkerManager(deps) {
                     accountId, wrk.name);
                 const account = findAccount(accountId);
                 const isWx = String(account && account.platform || '') === 'wx';
-                if (!isWx && account?.loginType === 'napcat_open_auth') {
-                    resetLoginSince(accountId);
-                    stopWorker(accountId);
-                    if (typeof scheduleAutoRelogin === 'function') scheduleAutoRelogin(accountId, 'ws_400');
-                } else if (!isWx) {
+                if (!isWx) {
                     // QQ 号没有可再生凭证：刷不回来，继续按阶梯重试只会
                     // 反复用已失效的 Code 撞 400，日志刷屏还拖着别的号一起掉。
                     // 这里直接停下，等用户重新扫码。
@@ -1114,7 +1086,7 @@ function createWorkerManager(deps) {
                         accountId, accountName: wrk.name
                     });
                     addAccountLog('ws_400_need_rescan', 'Code 已失效，请重新扫码', accountId, wrk.name);
-                resetLoginSince(accountId);
+                    resetLoginSince(accountId);
                     wrk.stopping = true;
                     stopWorker(accountId);
                 } else if (typeof refreshAccountCode === 'function') {

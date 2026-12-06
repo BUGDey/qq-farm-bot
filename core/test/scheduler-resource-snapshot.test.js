@@ -84,7 +84,9 @@ async function exerciseTimerSnapshots(t, kind) {
                     assert.equal(getActiveVersion(), versions[name]);
                     const next = readResourceJson('ItemInfo.json');
                     resourceReads++;
-                    assert.deepEqual(next, fixtures[name]);
+                    // Resource reads also contain approved builtin supplements; compare the
+                    // version-specific synthetic row while retaining whole-resource identity checks.
+                    assert.deepEqual(next.filter(row => row.id === fixtures[name][0].id), fixtures[name]);
                     if (rows) assert.equal(next, rows);
                     rows = next;
                 }

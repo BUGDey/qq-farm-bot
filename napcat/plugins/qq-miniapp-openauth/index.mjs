@@ -1,8 +1,6 @@
 import fs from 'node:fs';
-import friendProtocol from './farm-openid-protocol.cjs';
 import os from 'node:os';
 import path from 'node:path';
-import { createProfileStore, createQuickLoginClient, normalizeUin } from './quick-login.mjs';
 
 function config(ctx) {
   try { return JSON.parse(fs.readFileSync(ctx.configPath, 'utf8')); } catch { return {}; }
@@ -71,63 +69,8 @@ function authorized(req, res, token) {
   return false;
 }
 
-let recoveryTimer;
-
 export async function plugin_init(ctx) {
-  const settings = config(ctx);
-  const token = String(settings.token || '');
-  const profiles = createProfileStore({
-    liveRoot: process.env.NAPCAT_QQ_ROOT || settings.qqRoot || '/app/.config/QQ',
-    root: process.env.NAPCAT_QUICK_LOGIN_ROOT || settings.quickLoginRoot || '/app/napcat/config/quick-login-profiles',
-  });
-  const quickLogin = createQuickLoginClient({ token: String(settings.webuiToken || token) });
-  const saveCurrent = () => {
-    const profile = selfProfile(ctx);
-    if (!/^\d{5,20}$/.test(profile.uin)) return false;
-    return profiles.save(profile);
-  };
-  ctx.router.getNoAuth('/quick-login/profiles', async (req, res) => {
-    if (!authorized(req, res, token)) return;
-    try { saveCurrent(); res.json({ ok: true, profiles: profiles.list() }); }
-    catch (error) { res.status(500).json({ ok: false, error: error?.message || String(error) }); }
-  });
-  ctx.router.postNoAuth('/quick-login', async (req, res) => {
-    if (!authorized(req, res, token)) return;
-    let uin;
-    try { uin = normalizeUin(req.body?.uin); }
-    catch (error) { return res.status(400).json({ ok: false, error: error.message }); }
-    try {
-      const current = selfProfile(ctx);
-      if (current.uin === uin) saveCurrent();
-      if (!profiles.liveHas(uin)) {
-        if (!profiles.list().some(profile => profile.uin === uin)) return res.status(404).json({ ok: false, error: 'Saved quick login profile is unavailable' });
-        if (process.env.NAPCAT_CHANNEL_SUPERVISED !== '1') return res.status(409).json({ ok: false, code: 'QUICK_LOGIN_RESTART_REQUIRED', error: 'This channel requires the supervised NapCat entrypoint' });
-        const file = process.env.NAPCAT_RESTART_REQUEST || '/app/napcat/config/quick-login-restart.json';
-        const pending = `${file}.pending`;
-        try {
-          if (fs.existsSync(file)) return res.status(409).json({ ok: false, error: 'Channel restart is already pending' });
-          fs.writeFileSync(pending, JSON.stringify({ uin }), { mode: 0o600, flag: 'wx' });
-          fs.renameSync(pending, file);
-        } catch (error) { if (error.code === 'EEXIST') return res.status(409).json({ ok: false, error: 'Channel restart is already pending' }); throw error; }
-        return res.status(202).json({ ok: true, uin, accepted: true, restarting: true });
-      }
-      res.json(await quickLogin(uin));
-    } catch (error) { res.status(502).json({ ok: false, error: error?.message || String(error) }); }
-  });
-  // V27's launcher -q fallback is expressed through its verified WebUI API.
-  // Keep retries bounded; acceptance still requires core to verify the UIN.
-  const recoveryUin = process.env.NAPCAT_QUICK_LOGIN_UIN || '';
-  if (recoveryUin) {
-    let attempts = 0;
-    const recover = async () => {
-      if (selfProfile(ctx).uin === recoveryUin || attempts++ >= 8) return;
-      try { await quickLogin(recoveryUin); } catch {}
-      recoveryTimer = setTimeout(recover, 3000);
-      recoveryTimer.unref?.();
-    };
-    recoveryTimer = setTimeout(recover, 1500);
-    recoveryTimer.unref?.();
-  }
+  const token = String(config(ctx).token || '');
   ctx.router.getNoAuth('/status', async (req, res) => {
     if (!authorized(req, res, token)) return;
     const service = misc(ctx);
@@ -146,30 +89,7 @@ export async function plugin_init(ctx) {
         const value = operation === 'getOpenAuth' ? await service[operation](true, appId) : await service[operation](appId);
         const code = codeFrom(operation, value);
         attempts.push({ operation, result: safe(value) });
-        if (code) {
-          let quickLoginSaved = false;
-          try { quickLoginSaved = saveCurrent(); } catch (error) { ctx.logger?.warn?.(`Quick login snapshot failed: ${error.message}`); }
-          let friendOpenIds = null;
-          let friendOpenIdsError = '';
-          try {
-            // Same entry and Buffer response as NapCat's send_packet action.
-            const transport = ctx?.core?.apis?.PacketApi?.pkt?.operation;
-            if (typeof transport?.sendPacket !== 'function') throw new Error('QQ friend packet API unavailable');
-            let timer;
-            let bytes;
-            try {
-              bytes = await Promise.race([
-                transport.sendPacket({ cmd: friendProtocol.FARM_FRIEND_OPENID_COMMAND,
-                  data: friendProtocol.encodeFarmFriendOpenIdRequest(appId) }, true),
-                new Promise((_, reject) => { timer = setTimeout(() => reject(new Error('Friend extraction timeout')), 5000); }),
-              ]);
-            } finally { clearTimeout(timer); }
-            const decoded = friendProtocol.decodeFarmFriendOpenIdResponse(bytes);
-            friendOpenIds = { openIds: decoded.openIds, qqFriendCount: decoded.userCount,
-              convertedCount: decoded.openIds.length, failedCount: decoded.invalidCount };
-          } catch { friendOpenIdsError = '读取 QQ 好友 OpenID 失败，请检查授权通道支持与服务端日志'; }
-          return res.json({ ok: true, operation, code, quickLoginSaved, friendOpenIds, friendOpenIdsError, ...selfProfile(ctx) });
-        }
+        if (code) return res.json({ ok: true, operation, code, ...selfProfile(ctx) });
       } catch (error) { attempts.push({ operation, error: error?.message || String(error) }); }
     }
     res.status(502).json({ ok: false, error: 'QQNT OpenAuth methods returned no authorization code', attempts });
@@ -178,8 +98,6 @@ export async function plugin_init(ctx) {
     if (!authorized(req, res, token)) return;
     const service = loginService(ctx);
     try {
-      // Capture credentials while QQ is still online; shutdown can remove them.
-      saveCurrent();
       for (const method of ['offline', 'logout', 'logOut', 'signOut']) {
         if (typeof service?.[method] === 'function') {
           const result = await service[method]();
@@ -198,4 +116,4 @@ export async function plugin_init(ctx) {
   });
 }
 
-export async function plugin_cleanup() { clearTimeout(recoveryTimer); }
+export async function plugin_cleanup() {}

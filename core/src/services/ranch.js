@@ -166,6 +166,14 @@ function createRanchService({ rpc, send, session = ranchSession, getUserState, g
         }, 2000);
     }
     const dailyBenefitCache = { day: '', at: 0, state: null };
+    let lastBenefitUnavailable = null;
+    function logDailyBenefitUnavailable(reason) {
+        const accountId = String(getUserState().gid || '');
+        const day = dayKey();
+        if (lastBenefitUnavailable?.accountId === accountId && lastBenefitUnavailable.day === day && lastBenefitUnavailable.reason === reason && now() - lastBenefitUnavailable.at < 30 * 60000) return;
+        lastBenefitUnavailable = { accountId, day, reason, at: now() };
+        log('牧场', `每日福利暂不领取：${reason}`, { scene: 'ranch', module: 'ranch', event: 'dailyBenefit', trigger: 'automatic', result: 'skipped', reason });
+    }
     const dayKey = () => new Date(now() + 8 * 3600000).toISOString().slice(0, 10);
     let operationsDate = dayKey();
     function syncOperationsDay() {
@@ -1037,6 +1045,7 @@ function createRanchService({ rpc, send, session = ranchSession, getUserState, g
                     await runRanchExtraAutomation({
                         service: automationService, attempt, continuation: progress, hasCompleted: (payload, key) => progress.done.has(identity(payload, key)), onLimit: () => { yielded = true; }, settings: runSettings, rawSettings: settings, policy: () => normalizePolicy(getSettings().ranch_policy),
                         alive, goodsMap, accountId: getUserState().gid, now, serverNow, interactionQuota,
+                        onDailyBenefitUnavailable: logDailyBenefitUnavailable,
                         readFriendRoster: async () => {
                             const roster = await automationService.getResource('friends', {
                                 rosterScan: progress.friendRoster ||= {},

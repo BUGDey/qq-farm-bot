@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import BaseButton from '@/components/ui/BaseButton.vue'
 
-type ShopTab = 'seed' | 'pet' | 'decoration' | 'mall' | 'mystery'
+type ShopTab = 'seed' | 'pet' | 'decoration' | 'mall' | 'mystery' | 'rare'
 
 defineProps<{
   tab: ShopTab
@@ -34,6 +34,7 @@ const tabs: Array<{ value: ShopTab, label: string }> = [
   { value: 'decoration', label: L.decoration },
   { value: 'mall', label: L.mall },
   { value: 'mystery', label: L.mystery },
+  { value: 'rare', label: '稀有商店' },
 ]
 
 function tabClasses(active: boolean) {

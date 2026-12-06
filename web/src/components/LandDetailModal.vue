@@ -5,9 +5,11 @@ const props = defineProps<{
   land: any
   player: any
   connected: boolean
+  operating?: boolean
+  operationError?: string
 }>()
 
-const emit = defineEmits<{ close: [] }>()
+const emit = defineEmits<{ close: [], upgrade: [land: any] }>()
 
 const info = computed(() => props.land?.landInfo)
 
@@ -43,15 +45,49 @@ const balances = computed<Record<string, unknown>>(() => ({
 
 const costs = computed(() => (info.value?.costs || []).map((cost: any) => {
   const balance = props.connected ? integer(balances.value[cost.id]) : null
-  const required = integer(cost.count) ?? BigInt(0)
+  const required = integer(cost.count)
   return {
     ...cost,
     available: balance,
-    missing: balance === null ? null : required > balance ? required - balance : BigInt(0),
+    missing: balance === null || required === null ? null : required > balance ? required - balance : BigInt(0),
   }
 }))
 
-const levelMet = computed(() => props.connected && Number(props.player?.level) >= Number(info.value?.needLevel))
+const levelMet = computed(() => props.connected && info.value?.needLevel != null
+  && Number.isFinite(Number(info.value.needLevel)) && Number(props.player?.level) >= Number(info.value.needLevel))
+
+const canUpgrade = computed(() => props.connected && !props.operating
+  && Number.isSafeInteger(props.land?.id) && props.land.id > 0
+  && ['unlock', 'upgrade'].includes(info.value?.mode) && !info.value.unknown
+  && info.value.serverAllowed === true && levelMet.value
+  && (!info.value.prerequisite || info.value.prerequisite.met === true)
+  && (!info.value.precedingLands || info.value.precedingLands.met === true)
+  && costs.value.every((cost: any) => cost.missing === BigInt(0)))
+
+const upgradeBlockedReason = computed(() => {
+  if (!props.connected)
+    return '账号未连接，暂不可操作'
+  if (props.operating || canUpgrade.value)
+    return ''
+  if (info.value?.unknown || info.value?.needLevel == null)
+    return '条件尚未获取完整，请刷新农场核对'
+  if (!levelMet.value)
+    return '种植等级未达到要求'
+  if ((info.value?.prerequisite && info.value.prerequisite.met !== true)
+    || (info.value?.precedingLands && info.value.precedingLands.met !== true)) {
+    return '前置土地条件尚未满足'
+  }
+  if (costs.value.some((cost: any) => cost.missing === null))
+    return '材料余额尚未同步，请刷新核对'
+  if (costs.value.some((cost: any) => cost.missing > BigInt(0)))
+    return '材料不足，暂不可操作'
+  return '服务端暂未允许此地块操作，请刷新核对'
+})
+
+function requestUpgrade() {
+  if (canUpgrade.value)
+    emit('upgrade', props.land)
+}
 
 function format(value: unknown) {
   const parsed = integer(value)
@@ -196,6 +232,22 @@ function close() {
             </p>
             <p v-else-if="info.serverAllowed && connected" class="mt-3 text-sm text-green-600 dark:text-green-400">
               当前可{{ info.mode === 'unlock' ? '解锁' : '升级' }}
+            </p>
+            <button
+              type="button"
+              class="mt-4 w-full flex items-center justify-center gap-2 rounded-xl bg-purple-600 px-4 py-2.5 text-sm text-white font-medium disabled:cursor-not-allowed hover:bg-purple-700 disabled:opacity-50"
+              :disabled="!canUpgrade"
+              :aria-busy="operating"
+              @click="requestUpgrade"
+            >
+              <span class="i-carbon-upgrade" />
+              {{ operating ? '处理中…' : info.mode === 'unlock' ? '仅解锁本块土地' : '仅升级本块土地' }}
+            </button>
+            <p v-if="upgradeBlockedReason" class="mt-2 text-xs text-gray-500 dark:text-gray-400">
+              {{ upgradeBlockedReason }}
+            </p>
+            <p v-if="operationError" role="alert" class="mt-2 text-xs text-red-600 dark:text-red-400">
+              {{ operationError }}
             </p>
           </section>
         </template>

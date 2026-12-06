@@ -611,13 +611,19 @@ function getIsometricBubbleClass(targetLand: any) {
 
         <button
           type="button"
-          class="mt-2 w-full flex items-center justify-between gap-2 rounded-lg border border-slate-200 bg-white/80 px-2.5 py-2 text-left transition hover:bg-white dark:border-gray-600 dark:bg-gray-900/60 dark:hover:bg-gray-900"
+          class="mt-2 w-full flex items-center justify-between gap-2 border border-slate-200 rounded-lg bg-white/80 px-2.5 py-2 text-left transition dark:border-gray-600 dark:bg-gray-900/60 hover:bg-white dark:hover:bg-gray-900"
           :aria-label="`查看土地 #${land.id} 详情`"
           @click.stop="emit('land', land)"
         >
           <span class="flex items-center gap-2 text-xs text-gray-600 font-medium dark:text-gray-300">
             <span class="i-carbon-grid text-sm" />土地
             <span class="text-[10px] text-gray-400 font-normal">{{ land.level ? `Lv.${land.level}` : '详情' }}</span>
+          </span>
+          <span
+            v-if="showActions && land.landInfo?.serverAllowed && ['unlock', 'upgrade'].includes(land.landInfo?.mode)"
+            class="ml-auto text-[10px] text-purple-600 dark:text-purple-300"
+          >
+            可{{ land.landInfo.mode === 'unlock' ? '解锁' : '升级' }}
           </span>
           <span class="i-carbon-chevron-right text-sm text-gray-400" />
         </button>

@@ -6,15 +6,17 @@ const gameSpace = useGameSpaceStore()
 import { ref } from 'vue'
 import BagPanel from '@/components/BagPanel.vue'
 import FarmPanel from '@/components/FarmPanel.vue'
+import GiftCodePanel from '@/components/GiftCodePanel.vue'
 import TaskPanel from '@/components/TaskPanel.vue'
 
-const currentTab = ref<'farm' | 'bag' | 'task'>('farm')
+const currentTab = ref<'farm' | 'bag' | 'task' | 'gift-code'>('farm')
+const panels = { farm: FarmPanel, bag: BagPanel, task: TaskPanel, 'gift-code': GiftCodePanel }
 </script>
 
 <template>
   <RanchPersonal v-if="gameSpace.isRanch" />
   <div v-else class="h-full flex flex-col p-2 pt-1 sm:p-4 sm:pt-1">
-    <div class="mb-1.5 flex space-x-2">
+    <div class="mb-1.5 flex flex-wrap gap-2">
       <button
         class="rounded-lg px-3 py-2 text-sm font-medium transition-colors sm:px-4 sm:text-base"
         :class="currentTab === 'farm'
@@ -54,6 +56,14 @@ const currentTab = ref<'farm' | 'bag' | 'task'>('farm')
           <span>我的任务</span>
         </div>
       </button>
+      <button
+        class="rounded-lg px-3 py-2 text-sm font-medium transition-colors sm:px-4 sm:text-base"
+        :class="currentTab === 'gift-code' ? 'text-white shadow-md' : 'bg-white text-gray-600 hover:bg-gray-100 dark:bg-gray-800 dark:text-gray-300 dark:hover:bg-gray-700'"
+        :style="currentTab === 'gift-code' ? { backgroundColor: 'var(--theme-primary)' } : {}"
+        @click="currentTab = 'gift-code'"
+      >
+        <span class="flex items-center gap-2"><span class="i-carbon-gift text-lg" />游戏口令</span>
+      </button>
     </div>
 
     <!-- 手机上土地详情卡片向左/右各探出 8px，把留白还给农场场景（PC 保持原样） -->
@@ -70,7 +80,7 @@ const currentTab = ref<'farm' | 'bag' | 'task'>('farm')
         leave-from-class="transform opacity-100 scale-100"
         leave-to-class="transform opacity-0 scale-95"
       >
-        <component :is="currentTab === 'farm' ? FarmPanel : (currentTab === 'bag' ? BagPanel : TaskPanel)" />
+        <component :is="panels[currentTab]" />
       </Transition>
     </div>
   </div>

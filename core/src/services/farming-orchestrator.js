@@ -100,16 +100,50 @@ async function checkFarm() {
 /**
  * 执行农场操作
  * @param {string} opType - 操作类型：'all' | 'harvest' | 'plant' | 'clear' | 'upgrade'
+ * @param {number} [landId] - 仅 upgrade 可指定的目标地块；省略时保留批量操作
  */
-async function runFarmOperation(opType) {
+async function runFarmOperation(opType, landId) {
+  const hasTargetLandId = landId !== undefined;
+  if (hasTargetLandId && opType !== 'upgrade') {
+    throw Object.assign(new Error('只有土地升级操作可指定土地ID'), { code: 'INVALID_FARM_OPERATION_TARGET' });
+  }
+  if (hasTargetLandId && (!Number.isSafeInteger(landId) || landId <= 0)) {
+    throw Object.assign(new Error('土地ID必须为正整数'), { code: 'INVALID_LAND_ID' });
+  }
+
   const landsReply = await getAllLands();
   if (!landsReply.lands || landsReply.lands.length === 0) {
+    if (hasTargetLandId) {
+      throw Object.assign(new Error(`土地#${landId}不存在或当前不可解锁/升级，请刷新后重试`), { code: 'LAND_NOT_UPGRADABLE' });
+    }
     if (opType !== 'all') log('农场', '没有土地数据');
     return { hadWork: false, actions: [] };
   }
 
   const lands = landsReply.lands;
   const analysis = analyzeLands(lands, isFirstFarmCheck);
+
+  // 单块操作先核验服务端 could_*，执行后立即返回；不能进入资本模式准备、收种或施肥。
+  if (hasTargetLandId) {
+    if (analysis.unlockable.includes(landId)) {
+      await unlockLand(landId, false);
+      log('解锁', `土地#${landId} 解锁成功`, {
+        module: 'farm', event: '解锁土地', result: 'ok', landId
+      });
+      return { hadWork: true, actions: [`解锁土地#${landId}`] };
+    }
+    if (analysis.upgradable.includes(landId)) {
+      const result = await upgradeLand(landId);
+      const newLevel = result.land ? toNum(result.land.level) : '?';
+      log('升级', `土地#${landId} 升级成功 → 等级${newLevel}`, {
+        module: 'farm', event: '升级土地', result: 'ok', landId, level: newLevel
+      });
+      recordOperation('upgrade', 1);
+      return { hadWork: true, actions: [`升级土地#${landId}`] };
+    }
+    throw Object.assign(new Error(`土地#${landId}不存在或当前不可解锁/升级，请刷新后重试`), { code: 'LAND_NOT_UPGRADABLE' });
+  }
+
   // 外挂检测：巡田时记录我方各地块成熟时刻，供「秒偷」判定使用
   try {
     require('./cheat-detect').recordOwnMaturityHistory(lands);

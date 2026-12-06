@@ -39,7 +39,8 @@ interface UseAdminSystemConfigOptions {
 
 const defaultSystemConfigValues: SystemConfig = {
   serverUrl: 'wss://gate-obt.nqf.qq.com/prod/ws',
-  clientVersion: '1.15.0.2_20261001',
+  // 与后端 DEFAULT_CLIENT_VERSION 保持一致，用于配置加载前的回退。
+  clientVersion: '1.18.0.6_20261201',
   platform: 'qq',
   os: 'iOS',
   credentialValidityHours: 2,

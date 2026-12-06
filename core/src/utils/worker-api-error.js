@@ -6,6 +6,10 @@ function workerApiError(method, timeoutMs, accountId) {
     error.code = 'WORKER_API_TIMEOUT';
     error.method = method;
     error.timeoutMs = timeoutMs;
+    // A caller timeout cannot cancel a mutation already queued in the worker.
+    if (['doFarmOp', 'redeemGiftCode', 'purchaseRareShop', 'operateCloseFriend', 'operateFarmInteractionItem'].includes(method)) {
+        error.outcomeUnknown = true;
+    }
     return error;
 }
 function serializeWorkerError(error) {
@@ -13,8 +17,14 @@ function serializeWorkerError(error) {
     for (const key of ['code', 'errorType', 'method', 'scene']) {
         if (typeof error?.[key] === 'string') result[key] = error[key].slice(0, 160);
     }
+    if (Number.isSafeInteger(error?.code)) result.code = error.code;
     for (const key of ['timeoutMs', 'elapsedMs']) {
         if (Number.isFinite(error?.[key])) result[key] = error[key];
+    }
+    if (typeof error?.serverCode === 'string') result.serverCode = error.serverCode.slice(0, 80);
+    else if (Number.isSafeInteger(error?.serverCode)) result.serverCode = error.serverCode;
+    for (const key of ['outcomeUnknown', 'rateLimited', 'confirmed']) {
+        if (typeof error?.[key] === 'boolean') result[key] = error[key];
     }
     const causeCode = error?.cause?.code;
     if (typeof causeCode === 'string') result.causeCode = causeCode.slice(0, 80);

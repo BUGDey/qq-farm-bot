@@ -77,6 +77,9 @@ const { registerAdminFriendPoolRoutes } = require("./admin-friend-pool-routes");
 const { registerAdminAutoImportRoutes } = require("./admin-auto-import-routes");
 const { registerAdminLogRoutes } = require("./admin-log-routes");
 const { registerAdminShopRoutes } = require("./admin-shop-routes");
+const { registerAdminExtraShopRoutes } = require('./admin-extra-shop-routes');
+const { registerAdminCloseFriendRoutes } = require('./admin-close-friend-routes');
+const { registerAdminFarmInteractionItemRoutes } = require('./admin-farm-interaction-item-routes');
 const { createAdminSessionManager } = require("./admin-session-manager");
 const { registerAdminSystemRoutes } = require("./admin-system-routes");
 const { registerAdminUserRoutes } = require("./admin-user-routes");
@@ -231,19 +234,26 @@ function registerRequestTimeoutGuard(expressApp) {
   expressApp.use((req, res, next) => {
     if (req.path === "/api/health") return next();
 
+    const timeoutMs = req.method === 'POST' && req.path === '/api/giftcode/redeem'
+      ? 300000
+      : req.method === 'POST' && /^\/api\/(?:close-friends|farm-items)\//.test(req.path)
+        ? 150000
+        : HTTP_REQUEST_TIMEOUT_MS;
+    res.locals.requestDeadlineAt = Date.now() + timeoutMs;
     // Active API work has its own deadline; do not let the 30s idle-socket
     // safeguard close a valid long-running request before this JSON response.
-    req.socket?.setTimeout(HTTP_REQUEST_TIMEOUT_MS + 1000);
+    req.socket?.setTimeout(timeoutMs + 1000);
     const timeout = setTimeout(() => {
       if (res.headersSent || res.writableEnded || res.destroyed) return;
       res.locals.requestTimedOut = true;
       res.status(503).json({
         ok: false,
-        error: `请求处理超时：${req.method} ${req.path}，已等待 ${HTTP_REQUEST_TIMEOUT_MS / 1000} 秒；操作结果尚未确认，请先刷新核对再决定是否重试`,
+        error: `请求处理超时：${req.method} ${req.path}，已等待 ${timeoutMs / 1000} 秒；操作结果尚未确认，请先刷新核对再决定是否重试`,
         code: "HTTP_REQUEST_TIMEOUT",
-        timeoutMs: HTTP_REQUEST_TIMEOUT_MS,
+        timeoutMs,
+        ...(req.method === 'POST' ? { outcomeUnknown: true } : {}),
       });
-    }, HTTP_REQUEST_TIMEOUT_MS);
+    }, timeoutMs);
 
     res.on("finish", () => clearTimeout(timeout));
     res.on("close", () => clearTimeout(timeout));
@@ -612,6 +622,14 @@ function startAdminServer(dataProvider) {
     canAccessAccount,
     sendProviderError,
   });
+  const extraFeatureRoutes = {
+    app,
+    getProvider: () => provider,
+    helpers: { ...adminRouteHelpers, ...adminAccountAccess },
+  };
+  registerAdminExtraShopRoutes(extraFeatureRoutes);
+  registerAdminCloseFriendRoutes(extraFeatureRoutes);
+  registerAdminFarmInteractionItemRoutes(extraFeatureRoutes);
   registerAdminActivityRoutes({
     app,
     provider,
@@ -985,9 +1003,9 @@ function startAdminServer(dataProvider) {
     });
   });
   const napcatLogin = require("../services/napcat-login");
-  const { startNapcatBusyReporter, stopNapcatBusyReporter } = require("../services/napcat-maintenance");
-  startNapcatBusyReporter(napcatLogin);
-  server.once("close", stopNapcatBusyReporter);
+  const { startNapcatMaintenance, stopNapcatMaintenance } = require("../services/napcat-maintenance");
+  startNapcatMaintenance(napcatLogin);
+  server.once("close", stopNapcatMaintenance);
   server.once("close", stopGameResourcePolling);
   configureHttpServerTimeouts(server);
   trackHttpConnections(server);

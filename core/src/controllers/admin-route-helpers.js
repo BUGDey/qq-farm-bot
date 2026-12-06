@@ -1,3 +1,5 @@
+const { serializeWorkerError } = require('../utils/worker-api-error');
+
 function toBooleanFlag(value) {
   return value === true || value === 'true' || value === 1 || value === '1';
 }
@@ -101,11 +103,13 @@ function createAdminRouteHelpers({ store, userStore, logger, getProvider }) {
       return res.json({
         ok: false,
         error: err.message,
+        ...serializeWorkerError(err),
       });
     }
     return res.status(500).json({
       ok: false,
       error: err.message,
+      ...serializeWorkerError(err),
     });
   }
 

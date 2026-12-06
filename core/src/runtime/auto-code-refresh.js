@@ -20,18 +20,14 @@ function createAutoCodeRefreshService(deps) {
     resolveWorkerControls,
     log,
     addAccountLog,
-    isAccountOnline = () => false,
-    napcatLogin,
   } = deps;
 
   const scheduler = (deps.createScheduler || createScheduler)('auto_code_refresh');
   const recoveryState = new Map();
   const stopped = new Set();
   const generations = new Map();
-  const onlineGenerations = new Map();
   const reloginStreak = new Map();
   const inFlight = new Map();
-  const pendingRelogins = new Set();
   const MAX_DAILY_RECOVERIES = 8;
   const MAX_CONSECUTIVE_FAILURES = 3;
 
@@ -105,18 +101,14 @@ function createAutoCodeRefreshService(deps) {
     const account = findAccount(accountId);
     if (!account) return false;
 
-    const qq = account.platform !== 'wx' && account.loginType === 'napcat_open_auth';
-    if (account.platform !== 'wx' && !qq) return false;
-    const onlineGeneration = onlineGenerations.get(key) || 0;
-    const accountCancelled = () => cancelled() || (qq && (
-      !normalizeConfig(accountId).enabled
-      || !findAccount(key) || findAccount(key).desiredState === 'stopped'
-      || String(findAccount(key).uin || findAccount(key).qq || '') !== String(account.uin || account.qq || '')
-      || findAccount(key).username !== account.username
-      || findAccount(key).loginType !== account.loginType));
-    const qqCancelled = () => accountCancelled() || (qq && (isAccountOnline(key)
-      || (onlineGenerations.get(key) || 0) !== onlineGeneration));
-    if (qqCancelled()) return false;
+    if (account.platform !== 'wx') {
+      addAccountLog('auto_code_refresh_skipped', 'QQ 账号没有可再生凭证，需要重新扫码登录',
+        account.id, account.name, { reason });
+      log('警告', `QQ 账号无法自动刷新 Code，请重新扫码: ${account.name}`, {
+        accountId: String(account.id), accountName: account.name,
+      });
+      return false;
+    }
 
     const recovery = isRecoveryReason(reason) ? getRecoveryState(accountId) : null;
     if (recovery && (recovery.attempts >= MAX_DAILY_RECOVERIES
@@ -128,41 +120,17 @@ function createAutoCodeRefreshService(deps) {
     if (recovery) recovery.attempts += 1;
 
     try {
-      const result = qq
-        ? await (napcatLogin || require('../services/napcat-login')).refreshSavedAccount(account)
-        : await requestFarmCode(account);
-      if (qqCancelled()) return false;
-      const code = typeof result === 'string' ? result : String(result?.code || '').trim();
-      if (!code) throw new Error('自动登录未返回 Code');
-      if (qq) {
-        const boundUin = String(account.uin || account.qq || '').trim();
-        if (!boundUin || String(result?.uin || '').trim() !== boundUin) {
-          throw new Error('NapCat 当前QQ与目标账号不匹配');
-        }
-        const boundOpenId = String(account.openId || account.openID || account.openid || '').trim();
-        const returnedOpenId = String(result?.openId || result?.openID || result?.openid || '').trim();
-        if (boundOpenId && returnedOpenId && boundOpenId.toUpperCase() !== returnedOpenId.toUpperCase()) {
-          throw new Error('NapCat 当前QQ与目标农场账号不匹配');
-        }
-      }
-      const nextAccount = { ...findAccount(accountId), code,
-        ...(qq ? { qqFriendOpenIds: result.friendOpenIds || null,
-          friendOpenIdsError: result.friendOpenIdsError || '',
-          qqFriendImportResult: { status: 'pending', total: Number(result.friendOpenIds?.qqFriendCount) || 0,
-            converted: 0,
-            imported: 0, failed: 0, error: '', updatedAt: Date.now() } } : {}),
-        ...(qq && result.channelId ? { napcatChannelId: String(result.channelId) } : {}) };
+      const code = await requestFarmCode(account);
+      const latestAccount = findAccount(accountId);
+      if (cancelled() || !latestAccount) return false;
+      const nextAccount = { ...latestAccount, code };
       addOrUpdateAccount(nextAccount);
 
       const controls = typeof resolveWorkerControls === 'function' ? (resolveWorkerControls() || {}) : {};
       if (typeof controls.restartWorker === 'function') {
-        const runtimeAccount = qq ? { ...nextAccount,
-          friendOpenIdsError: String(result.friendOpenIdsError || '') } : nextAccount;
-        await controls.restartWorker(runtimeAccount, { canStart: () => !qqCancelled() });
+        await controls.restartWorker(nextAccount, { canStart: () => !cancelled() });
       }
-      // Online events from this replacement are success, not cancellation.
-      // canStart still checks online/generation immediately before creating it.
-      if (accountCancelled()) return false;
+      if (cancelled()) return false;
 
       addAccountLog('auto_code_refresh', `自动刷新 Code 成功，已重启账号: ${  account.name}`,
         account.id, account.name, { reason });
@@ -174,7 +142,7 @@ function createAutoCodeRefreshService(deps) {
       reloginStreak.delete(String(accountId));
       return true;
     } catch (err) {
-      if (qqCancelled()) return false;
+      if (cancelled()) return false;
       if (recovery) recovery.failures += 1;
       addAccountLog('auto_code_refresh_failed', `自动刷新 Code 失败: ${  err.message}`,
         account.id, account.name, { reason });
@@ -182,27 +150,18 @@ function createAutoCodeRefreshService(deps) {
         accountId: String(account.id),
         accountName: account.name,
       });
-      if (qq && recovery) scheduleRelogin(accountId, reason);
       return false;
     }
   }
 
-  function scheduleAccount(accountId, { resumeStopped = false } = {}) {
-    const savedAccount = findAccount(accountId);
-    const savedQq = savedAccount && savedAccount.platform !== 'wx' && savedAccount.loginType === 'napcat_open_auth';
-    if (!savedQq || resumeStopped) stopped.delete(String(accountId));
+  function scheduleAccount(accountId) {
+    stopped.delete(String(accountId));
     const cfg = normalizeConfig(accountId);
     const taskName = getTaskName(accountId);
     scheduler.clear(taskName);
     scheduler.clear(getKeepaliveTaskName(accountId));
 
     const account = findAccount(accountId);
-    // QQ uses an offline-only timeout, never an online Code rotation interval.
-    if (account && account.platform !== 'wx' && account.loginType === 'napcat_open_auth') {
-      cancelRelogin(accountId);
-      if (cfg.enabled) scheduleRelogin(accountId, 'offline');
-      return;
-    }
     if (!account || account.platform !== 'wx') return;
 
     if (!String(account.wxid || '').trim()) {
@@ -256,11 +215,9 @@ function createAutoCodeRefreshService(deps) {
     }
   }
 
-  function cancelRelogin(accountId, { online = false } = {}) {
+  function cancelRelogin(accountId) {
     const key = String(accountId);
-    const target = online ? onlineGenerations : generations;
-    target.set(key, (target.get(key) || 0) + 1);
-    pendingRelogins.delete(key);
+    generations.set(key, (generations.get(key) || 0) + 1);
     reloginStreak.delete(key);
     scheduler.clear(`relogin_${key}`);
   }
@@ -279,10 +236,7 @@ function createAutoCodeRefreshService(deps) {
     const cfg = normalizeConfig(accountId);
     if (!cfg.enabled) return false;
     const account = findAccount(accountId);
-    const qq = account && account.platform !== 'wx' && account.loginType === 'napcat_open_auth';
-    if (!account || (qq ? (!String(account.uin || account.qq || '').trim()
-      || account.desiredState === 'stopped' || isAccountOnline(String(accountId))) : !account.loginBuffer)) return false;
-    if (qq && pendingRelogins.has(String(accountId))) return true;
+    if (!account || account.platform !== 'wx' || !account.loginBuffer) return false;
     const recovery = getRecoveryState(accountId);
     if (recovery.attempts >= MAX_DAILY_RECOVERIES
       || recovery.failures >= MAX_CONSECUTIVE_FAILURES) {
@@ -295,14 +249,8 @@ function createAutoCodeRefreshService(deps) {
     const key = String(accountId);
     const attempt = (reloginStreak.get(key) || 0) + 1;
     reloginStreak.set(key, attempt);
-    // QQ saved-profile authorization is delayed by the configured minutes;
-    // WeChat retains its established fast-to-slow ladder.
-    const delayMs = qq ? cfg.intervalMinutes * 60000 : reloginDelayMs(attempt, cfg.intervalMinutes);
-    pendingRelogins.add(key);
-    scheduler.setTimeoutTask(taskName, delayMs, () => {
-      pendingRelogins.delete(key);
-      return refreshAccountCode(accountId, reason);
-    });
+    const delayMs = reloginDelayMs(attempt, cfg.intervalMinutes);
+    scheduler.setTimeoutTask(taskName, delayMs, () => refreshAccountCode(accountId, reason));
     const human = delayMs >= 60000 ? `${Math.round(delayMs / 60000)} 分钟` : `${Math.round(delayMs / 1000)} 秒`;
     log('系统', `账号 ${account.name} 将在 ${human}后自动刷新凭证并重登（第 ${attempt} 次）`, {
       accountId: String(accountId), accountName: account.name, reason, attempt, delayMs,
@@ -315,7 +263,6 @@ function createAutoCodeRefreshService(deps) {
     scheduleAccount,
     rescheduleAll,
     stopAccount,
-    cancelRelogin,
     scheduleRelogin,
     reloginDelayMs,
   };

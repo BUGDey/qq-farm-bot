@@ -8,15 +8,19 @@ import LandDetailModal from '@/components/LandDetailModal.vue'
 import { useAccountStore } from '@/stores/account'
 import { useFarmStore } from '@/stores/farm'
 import { useStatusStore } from '@/stores/status'
+import { useToastStore } from '@/stores/toast'
 
 const farmStore = useFarmStore()
 const accountStore = useAccountStore()
 const statusStore = useStatusStore()
+const toast = useToastStore()
 const { lands, summary, weather, loading, dogSkillGiftPendingCount, dogSkillGiftLoading, dogSkillGiftError } = storeToRefs(farmStore)
 const { currentAccountId, currentAccount } = storeToRefs(accountStore)
 const { status, loading: statusLoading, realtimeConnected, currentStatusReady } = storeToRefs(statusStore)
 
 const operating = ref(false)
+const operationError = ref('')
+let accountGeneration = 0
 const farmLoaded = ref(false)
 const detailLand = ref<any | null>(null)
 const confirmVisible = ref(false)
@@ -24,9 +28,10 @@ const farmViewport = ref<HTMLElement | null>(null)
 const farmStageWidth = ref<number | null>(null)
 // 农场场景舞台的最大展示宽度（画布逻辑尺寸仍为 FarmScene 内的 1200×650，按比例缩放）
 const FARM_STAGE_MAX_WIDTH = 1600
-type PendingLandAction = 'fertilize' | 'remove'
+type PendingLandAction = 'fertilize' | 'remove' | 'upgrade'
 
 const confirmConfig = ref({
+  accountId: '',
   title: '',
   message: '',
   opType: '',
@@ -37,28 +42,47 @@ const confirmConfig = ref({
 })
 
 async function executeOperate() {
-  if (!currentAccountId.value)
-    return
-
   const config = confirmConfig.value
+  const requestedId = config.accountId
+  if (!confirmVisible.value || operating.value || !requestedId || currentAccountId.value !== requestedId)
+    return
   if (!config.opType && !config.bulkAction && (!config.landAction || !config.land))
     return
 
+  const generation = accountGeneration
+  const isCurrentView = () => currentAccountId.value === requestedId && accountGeneration === generation
   confirmVisible.value = false
   operating.value = true
+  operationError.value = ''
   try {
     if (config.opType) {
-      await farmStore.operate(currentAccountId.value, config.opType)
+      await farmStore.operate(requestedId, config.opType)
     }
     else if (config.bulkAction === 'removeAll') {
-      await farmStore.removeAllPlants(currentAccountId.value)
+      await farmStore.removeAllPlants(requestedId)
     }
     else if (config.landAction === 'fertilize') {
-      await farmStore.fertilizeLand(currentAccountId.value, Number(config.land.id))
+      await farmStore.fertilizeLand(requestedId, Number(config.land.id))
     }
     else if (config.landAction === 'remove') {
-      await farmStore.removePlant(currentAccountId.value, Number(config.land.id))
+      await farmStore.removePlant(requestedId, Number(config.land.id))
     }
+    else if (config.landAction === 'upgrade') {
+      const landId = Number(config.land.id)
+      const result = await farmStore.operate(requestedId, 'upgrade', landId)
+      if (isCurrentView()) {
+        detailLand.value = null
+        toast.success(`土地 #${landId} ${config.land.landInfo?.mode === 'unlock' ? '解锁' : '升级'}完成`)
+        if (result?.refreshError) {
+          operationError.value = result.refreshError
+          toast.warning(result.refreshError)
+        }
+      }
+    }
+  }
+  catch (error: any) {
+    if (isCurrentView())
+      operationError.value = String(error?.response?.data?.error || error?.message || '操作未能确认，请刷新核对')
   }
   finally {
     operating.value = false
@@ -66,7 +90,7 @@ async function executeOperate() {
 }
 
 function handleOperate(opType: string) {
-  if (!currentAccountId.value)
+  if (!currentAccountId.value || operating.value)
     return
 
   const confirmMap: Record<string, string> = {
@@ -78,6 +102,7 @@ function handleOperate(opType: string) {
   }
 
   confirmConfig.value = {
+    accountId: currentAccountId.value,
     title: '确认操作',
     message: confirmMap[opType] || '确定执行此操作吗？',
     opType,
@@ -94,6 +119,7 @@ function handleRemoveAllPlants() {
     return
 
   confirmConfig.value = {
+    accountId: currentAccountId.value,
     title: '确认一键铲除',
     message: '确定要铲除全部已种植作物吗？此操作不可恢复。',
     opType: '',
@@ -109,9 +135,35 @@ function getLandActionName(land: any) {
   return `#${land?.id ?? '-'} ${land?.plantName || '该作物'}`
 }
 
-// 土地卡片点击后打开详情弹层（纯只读展示，不触发任何写操作）
+// 点击土地只打开详情；单块解锁/升级在详情中另行确认。
 function openLandDetail(land: any) {
+  if (operating.value)
+    return
+  operationError.value = ''
   detailLand.value = land || null
+}
+
+function handleLandUpgrade(land: any) {
+  if (!currentAccountId.value || operating.value || !status.value?.connection?.connected
+    || !Number.isSafeInteger(land?.id) || land.id <= 0 || detailLand.value?.id !== land.id) {
+    return
+  }
+  const info = land.landInfo
+  if (!info || info.unknown || info.serverAllowed !== true || !['unlock', 'upgrade'].includes(info.mode))
+    return
+  const action = info.mode === 'unlock' ? '解锁' : '升级'
+  const fees = (info.costs || []).map((cost: any) => `${cost.name || '物品'} ×${cost.count}`).join('、') || '无材料消耗'
+  confirmConfig.value = {
+    accountId: currentAccountId.value,
+    title: `确认${action}土地 #${land.id}`,
+    message: `将仅${action}本块土地。消耗：${fees}。`,
+    opType: '',
+    bulkAction: '',
+    landAction: 'upgrade',
+    land,
+    type: 'primary',
+  }
+  confirmVisible.value = true
 }
 
 function handleLandFertilize(land: any) {
@@ -119,6 +171,7 @@ function handleLandFertilize(land: any) {
     return
 
   confirmConfig.value = {
+    accountId: currentAccountId.value,
     title: '确认催熟',
     message: `确定要对 ${getLandActionName(land)} 使用有机肥料催熟吗？`,
     opType: '',
@@ -135,6 +188,7 @@ function handleLandRemove(land: any) {
     return
 
   confirmConfig.value = {
+    accountId: currentAccountId.value,
     title: '确认铲除',
     message: `确定要铲除 ${getLandActionName(land)} 吗？此操作不可恢复。`,
     opType: '',
@@ -214,14 +268,25 @@ watch(farmViewport, (viewport) => {
     nextTick(updateFarmStageSize)
 })
 
+watch(lands, (currentLands) => {
+  if (detailLand.value)
+    detailLand.value = currentLands.find(land => land.id === detailLand.value.id) || null
+})
+
 watch(currentAccountId, (newId, oldId) => {
+  if (newId !== oldId) {
+    accountGeneration++
+    detailLand.value = null
+    confirmVisible.value = false
+    operationError.value = ''
+  }
   if (oldId !== undefined && newId !== oldId) {
     farmLoaded.value = false
     farmStore.clearFarmData()
     statusStore.clearAccountScopedData()
   }
   refresh()
-}, { immediate: true })
+}, { immediate: true, flush: 'sync' })
 
 watch(() => currentAccount.value?.running, () => {
   refresh()
@@ -285,6 +350,10 @@ onUnmounted(() => {
           </button>
         </div>
       </div>
+
+      <p v-if="operationError" role="alert" class="border-b border-red-200 bg-red-50 px-4 py-2 text-xs text-red-700 dark:border-red-800 dark:bg-red-950/30 dark:text-red-300">
+        {{ operationError }}
+      </p>
 
       <div
         v-if="dogSkillGiftPendingCount > 0"
@@ -380,6 +449,9 @@ onUnmounted(() => {
       :land="detailLand"
       :player="status?.status"
       :connected="!!status?.connection?.connected"
+      :operating="operating"
+      :operation-error="operationError"
+      @upgrade="handleLandUpgrade"
       @close="detailLand = null"
     />
 
@@ -388,6 +460,7 @@ onUnmounted(() => {
       :title="confirmConfig.title"
       :message="confirmConfig.message"
       :type="confirmConfig.type"
+      :loading="operating"
       @confirm="executeOperate"
       @close="confirmVisible = false"
       @cancel="confirmVisible = false"

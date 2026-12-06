@@ -56,6 +56,9 @@ async function loadProto() {
         getResourcePath('proto', 'avatarframepb.proto'),
         getResourcePath('proto', 'muge.proto'),
         getResourcePath('proto', 'maple-market.proto'),
+        getResourcePath('proto', 'giftcode.proto'),
+        getResourcePath('proto', 'rare-shop.proto'),
+        getResourcePath('proto', 'close-friend.proto'),
     ], { keepCase: true });
 
     for (const name of ['MilkTeaOperateRequest', 'MilkTeaOperateReply', 'MilkTeaGetGroupReply']) {
@@ -68,6 +71,16 @@ async function loadProto() {
     }
 
     types.MapleMarketOperateRequest = root.lookupType('gamepb.activitypb.MapleMarketOperateRequest');
+
+    // Manual gift codes and the server-refreshed rare shop.
+    types.GiftCodeRedeemRequest = root.lookupType('gamepb.giftcode.GiftCodeRedeemRequest');
+    for (const name of ['RefreshShopInfoRequest', 'RefreshShopInfoReply', 'RefreshShopBuyRequest', 'RefreshShopBuyReply']) {
+        types[name] = root.lookupType(`gamepb.shoppb.${name}`);
+    }
+
+    for (const name of require('../services/close-friend').CLOSE_FRIEND_PROTO_TYPES) {
+        types[name] = root.lookupType(`gamepb.closefriendpb.${name}`);
+    }
 
     // 藏品（蓝晶）
     types.GetCollectionsRequest = root.lookupType('gamepb.collectionpb.GetCollectionsRequest');

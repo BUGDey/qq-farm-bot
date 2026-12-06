@@ -45,6 +45,9 @@ void props
       <div v-if="activeTab === 'friends' && friendsCount" class="text-sm text-gray-900 font-medium dark:text-gray-100">
         共 {{ filteredFriendsCount }}/{{ friendsCount }} 名好友
       </div>
+      <div v-else-if="activeTab === 'close-friends'" class="text-sm text-gray-900 font-medium dark:text-gray-100">
+        密友关系、申请与互动
+      </div>
       <div v-else-if="activeTab === 'cheat'" class="text-sm text-gray-900 font-medium dark:text-gray-100">
         共 {{ cheatSuspiciousCount }} 人嫌疑
       </div>

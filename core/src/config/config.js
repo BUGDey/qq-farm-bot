@@ -1,29 +1,33 @@
 const process = require('node:process');
 
-// 跟随官方客户端版本；resolveClientVersion() 保证只升不降，
-// 服务端下发更旧的版本时会回落到这里。
-// 2026-11-17 成功牧场 HAR：WebSocket ver 与 PlayerLogin device_info 一致。
-const DEFAULT_CLIENT_VERSION = '1.17.0.4_20261117';
+// 跟随已核验的参考客户端版本；resolveClientVersion() 保证只升不降。
+// 2026-12-05 muyuewang/qq-farm-bot-li 与 qq-farm-bot-404：QQ/微信默认值一致。
+const DEFAULT_CLIENT_VERSION = '1.18.0.6_20261201';
 
 function parseClientVersion(value) {
     const match = String(value || '').trim().match(/^(\d+(?:\.\d+){2,4})_(\d{8})$/);
     return match ? { parts: match[1].split('.').map(Number), date: Number(match[2]) } : null;
 }
 
-function resolveClientVersion(value) {
-    const version = String(value || '').trim();
-    const candidate = parseClientVersion(version);
-    const baseline = parseClientVersion(DEFAULT_CLIENT_VERSION);
-    if (!candidate || !baseline) return version || DEFAULT_CLIENT_VERSION;
-    if (candidate.date !== baseline.date) {
-        return candidate.date < baseline.date ? DEFAULT_CLIENT_VERSION : version;
-    }
+function compareClientVersion(candidate, baseline) {
+    if (candidate.date !== baseline.date) return candidate.date - baseline.date;
     const width = Math.max(candidate.parts.length, baseline.parts.length);
     for (let index = 0; index < width; index += 1) {
         const delta = (candidate.parts[index] || 0) - (baseline.parts[index] || 0);
-        if (delta !== 0) return delta < 0 ? DEFAULT_CLIENT_VERSION : version;
+        if (delta !== 0) return delta;
     }
-    return version;
+    return 0;
+}
+
+function resolveClientVersion(value, minimumVersion = DEFAULT_CLIENT_VERSION) {
+    const version = String(value || '').trim();
+    const candidate = parseClientVersion(version);
+    const baseline = parseClientVersion(DEFAULT_CLIENT_VERSION);
+    const minimum = parseClientVersion(minimumVersion);
+    const floorVersion = minimum && compareClientVersion(minimum, baseline) > 0
+        ? String(minimumVersion).trim() : DEFAULT_CLIENT_VERSION;
+    if (!candidate) return version || floorVersion;
+    return compareClientVersion(candidate, parseClientVersion(floorVersion)) < 0 ? floorVersion : version;
 }
 
 // 默认系统配置

@@ -50,12 +50,23 @@ function describeGoods(goods, now = Date.now()) {
         && goods.ad_only !== true
         && goods.share?.share_only !== true
         && rewards.length > 0;
+    const reason = claimed ? '今日已领取'
+        : goods.is_free !== true ? '该商品不是免费福利'
+        : num(goods.price?.count) !== 0 ? '该商品价格不为零'
+        : !dailyLimited ? '限购规则未确认，暂不自动领取'
+        : goods.is_available !== true ? '服务端标记商品当前不可领取'
+        : goods.is_owned === true ? '商品已拥有，当前不可领取'
+        : goods.ad_only === true ? '该商品需要观看广告'
+        : goods.share?.share_only === true ? '该商品需要完成分享'
+        : !rewards.length ? '服务端未下发福利奖励'
+        : '';
     const resetText = dailyLimited ? '每日重置' : '限购规则未确认';
     return {
         goodsId: GOODS_ID,
         name: goods.name || '每日福利',
         claimed,
         available: available && !claimed,
+        reason,
         rewards,
         limitType: num(limit.limit_type),
         limitCount,
@@ -86,7 +97,7 @@ function createRanchDailyBenefit({ send } = {}) {
         const goods = await list();
         const target = goods.find(g => String(g.goods_id) === GOODS_ID);
         const state = describeGoods(target, now);
-        if (!state) return { goodsId: GOODS_ID, name: '每日福利', claimed: false, available: false, rewards: [], resetText: '服务端未下发每日福利商品', missing: true, checkedAt: now };
+        if (!state) return { goodsId: GOODS_ID, name: '每日福利', claimed: false, available: false, reason: '服务端未下发每日福利商品', rewards: [], resetText: '服务端未下发每日福利商品', missing: true, checkedAt: now };
         return { ...state, missing: false };
     }
 
@@ -94,7 +105,7 @@ function createRanchDailyBenefit({ send } = {}) {
         const before = await read(now);
         if (before.missing) throw new Error('服务端未下发每日福利商品，暂不领取');
         if (before.claimed) throw new Error('今天的牧场每日福利已经领过了');
-        if (!before.available) throw new Error('牧场每日福利当前不可领取');
+        if (!before.available) throw new Error(`牧场每日福利当前不可领取：${before.reason || '领取条件未满足'}`);
         const body = types.RanchMallPurchaseRequest.encode(types.RanchMallPurchaseRequest.create({
             goods_id: GOODS_ID,
             count: 1,
@@ -115,7 +126,7 @@ function createRanchDailyBenefit({ send } = {}) {
         let after = before;
         let refreshError;
         try { after = await read(now); } catch (err) { refreshError = err.message; }
-        return { ...after, claimed: true, available: false, rewards: rewards.length ? rewards : before.rewards, ...(refreshError ? { refreshError } : {}) };
+        return { ...after, claimed: true, available: false, reason: '今日已领取', rewards: rewards.length ? rewards : before.rewards, ...(refreshError ? { refreshError } : {}) };
     }
 
     return { read, claim };

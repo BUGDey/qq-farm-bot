@@ -2051,21 +2051,10 @@ async function startBot(config) {
             return;
         }
 
-        // 单次背包请求同步点券和金豆豆，避免登录阶段重复并发查询。
+        // getBag 统一维护已确认的资产余额；缺少的资产不能在这里当作 0。
         try {
-            const bag = await getBag();
+            await getBag();
             if (!isCurrentLogin()) return;
-            const items = getBagItems(bag);
-            let couponCount = 0;
-            let goldBeanCount = 0;
-            for (const item of items || []) {
-                const itemId = toNum(item && item.id);
-                if (itemId === 1002) couponCount = toNum(item.count);
-                else if (itemId === 1005) goldBeanCount = toNum(item.count);
-            }
-            const state = getUserState();
-            state.coupon = Math.max(0, couponCount);
-            state.goldBean = Math.max(0, goldBeanCount);
         } catch { }
 
         if (!isCurrentLogin()) return;
@@ -2106,86 +2095,6 @@ async function startBot(config) {
                 });
             }
             if (!isCurrentLogin()) return;
-        }
-
-        // Saved-profile authorization may supply QQ friend OpenIDs. Import only
-        // after game authentication; keep this local to login initialization.
-        if (loginType === 'napcat_open_auth' && config.qqFriendImportCompleted !== true) {
-            const supplied = config.qqFriendOpenIds;
-            const openIds = Array.isArray(supplied) ? supplied
-                : (Array.isArray(supplied?.openIds) ? supplied.openIds : []);
-            config.qqFriendOpenIds = null;
-            const openIdError = String(config.friendOpenIdsError || '');
-            config.friendOpenIdsError = '';
-            const hasCaptureAttempt = !!supplied || !!openIdError;
-            const previous = require('../services/qq-friend-import-result').normalizeResult(config.qqFriendImportResult);
-            const result = hasCaptureAttempt
-                ? { status: 'success', total: Number(supplied?.qqFriendCount) || openIds.length,
-                    converted: 0, imported: 0, failed: Number(supplied?.failedCount) || 0,
-                    error: Number(supplied?.failedCount) > 0 ? '部分 QQ 好友 OpenID 无效' : '', updatedAt: Date.now() }
-                : (previous || { status: 'not_requested', total: 0, converted: 0, imported: 0, failed: 0, error: '', updatedAt: 0 });
-            if (hasCaptureAttempt) {
-                try {
-                    if (openIdError) throw new Error(openIdError);
-                    if (openIds.length) {
-                        const imported = await require('../services/friend-api').syncFriendsFromOpenIds(openIds);
-                        if (!isCurrentLogin()) return;
-                        for (const key of ['actualFriendCount', 'recommendedCount']) {
-                            if (imported[key] != null && Number.isFinite(Number(imported[key]))) {
-                                result[key] = Math.max(0, Math.floor(Number(imported[key])));
-                            }
-                        }
-                        result.converted = imported.returned || 0;
-                        result.imported = imported.remembered === false ? 0 : result.converted;
-                        if (imported.errors?.length) {
-                            result.failed += imported.failed || Math.max(1, imported.remembered === false ? result.converted : 0);
-                            result.error = '部分好友 GID 转换或保存失败';
-                        }
-                        log('好友', '登录后已同步 QQ 好友 OpenID 对应的 ' + result.imported + ' 个 GID', {
-                            module: 'friend', event: 'QQ好友OpenID导入', result: result.error ? 'error' : 'ok', count: result.imported,
-                        });
-                    }
-                } catch {
-                    result.error = openIdError ? '读取 QQ 好友 OpenID 失败' : 'QQ 好友 GID 转换失败或未取得 OpenID';
-                    result.failed = Math.max(1, result.failed);
-                    log('好友', result.error, { module: 'friend', event: 'QQ好友OpenID导入', result: 'error' });
-                }
-                result.status = result.error || result.failed ? (result.imported ? 'partial' : 'failed') : 'success';
-            }
-            if (!isCurrentLogin()) return;
-            // Farm-side discovery must never change the QQ capture outcome.
-            try {
-                const bootstrap = await bootstrapQqFriendGids();
-                if (bootstrap && !bootstrap.skipped) {
-                    const hasErrors = !!bootstrap.errors?.length;
-                    result.bootstrap = {
-                        status: hasErrors ? (bootstrap.discoveredCount || bootstrap.verifiedCount ? 'partial' : 'failed') : 'success',
-                        discovered: bootstrap.discoveredCount || 0, added: bootstrap.addedCount || 0,
-                        verified: bootstrap.verifiedCount || 0,
-                        error: hasErrors ? '农场好友 GID 补全失败' : '', updatedAt: Date.now(),
-                    };
-                }
-            } catch {
-                result.bootstrap = { status: 'failed', discovered: 0, added: 0, verified: 0,
-                    error: '农场好友 GID 补全失败', updatedAt: Date.now() };
-            }
-            if (!isCurrentLogin()) return;
-            config.qqFriendImportResult = result;
-            config.qqFriendImportCompleted = true;
-            sendToMaster({ type: 'qq_friend_import_result', result });
-            // Hydrate newly imported GIDs through the existing batched list reader.
-            // Persist completion first so reconnects never repeat this one-time read.
-            if (hasCaptureAttempt && result.imported > 0) {
-                try {
-                    await getFriendsList(true);
-                } catch {
-                    if (!isCurrentLogin()) return;
-                    log('好友', 'QQ 好友导入后刷新资料失败', {
-                        module: 'friend', event: 'QQ好友导入后刷新', result: 'error',
-                    });
-                }
-                if (!isCurrentLogin()) return;
-            }
         }
 
         // NapCat only supplies Code/UIN. Bootstrap farm-side GIDs after the
@@ -2369,6 +2278,7 @@ const MANUAL_WRITE_METHODS = new Set([
     'claimQingmeiSeeds', 'brewAndSellQingmeiWine',
     'claimIllustratedRewards', 'operateMilkTea', 'operatePetDiary', 'operateMugeActivity',
     'operateSweetPotato',
+    'redeemGiftCode', 'purchaseRareShop', 'operateCloseFriend', 'operateFarmInteractionItem',
     'ranchConnect', 'ranchDisconnect', 'ranchAction'
 ]);
 
@@ -2474,7 +2384,9 @@ async function handleApiCall(msg) {
     const method = String(msg.method);
     const readOnlyRecords = method === 'operateSweetPotato' && msg.args?.[0] === 'records';
     // 活动查询、领取、兑换和出售均登记手动意图；在当前安全边界让自动化让路。
-    const manualPriority = method === 'operateSweetPotato';
+    const manualPriority = method === 'operateSweetPotato'
+        || ['redeemGiftCode', 'purchaseRareShop', 'operateCloseFriend', 'operateFarmInteractionItem'].includes(method)
+        || (method === 'doFarmOp' && msg.args?.[1] !== undefined);
     const lockTimeoutMs = manualPriority ? 30000 : 5000;
     let manualRegistered = false;
     let paused = false;
@@ -2500,8 +2412,16 @@ async function handleApiCall(msg) {
     } catch (err) {
         if (err && err.errorType === 'automation_busy') {
             if (manualPriority && /等待自动任务锁超时/.test(err.message))
-                err.message = '手动活动操作等待账号空闲超时（最多 30 秒），本次未提交操作，请稍后重试';
+                err.message = '手动操作等待账号空闲超时（最多 30 秒），本次未提交操作，请稍后重试';
+            err.outcomeUnknown = false;
             sendToMaster({ type: 'api_response', id: msg.id, result: null, error: err.message, errorType: classifyError(err, { phase: 'manual' }).errorType, errorDetails: serializeWorkerError(err) });
+            return;
+        }
+        if (manualPriority) {
+            // A task timeout may leave the submitted mutation draining under its lock.
+            if (typeof err.outcomeUnknown !== 'boolean') err.outcomeUnknown = true;
+            sendToMaster({ type: 'api_response', id: msg.id, result: null,
+                error: err.message, errorDetails: serializeWorkerError(err) });
             return;
         }
         throw err;
@@ -2687,6 +2607,13 @@ async function handleApiCallInScene(msg) {
     }
 
     try {
+        if (['redeemGiftCode', 'getRareShop', 'purchaseRareShop', 'getCloseFriends', 'operateCloseFriend',
+            'getFarmInteractionItems', 'operateFarmInteractionItem'].includes(method) && !loginReady) {
+            const offline = new Error('账号已离线，本次未提交操作');
+            offline.code = 'ACCOUNT_OFFLINE';
+            offline.outcomeUnknown = false;
+            throw offline;
+        }
         switch (method) {
             case 'getLands':
                 result = await getLandsDetail();
@@ -2758,6 +2685,18 @@ async function handleApiCallInScene(msg) {
                 // 不走 share.txt 轮询；号池状态与每日上限在 services/invite 里维护
                 result = await require('../services/invite').applyInviteList(args[0], args[1] || {});
                 break;
+            case 'getCloseFriends':
+                result = await require('../services/close-friend').getCloseFriends(args[0] || {});
+                break;
+            case 'operateCloseFriend':
+                result = await require('../services/close-friend').operateCloseFriend(args[0], args[1] || {});
+                break;
+            case 'getFarmInteractionItems':
+                result = await require('../services/farm-interaction-items').getFarmInteractionItems(args[0] || {});
+                break;
+            case 'operateFarmInteractionItem':
+                result = await require('../services/farm-interaction-items').operateFarmInteractionItem(args[0], args[1] || {});
+                break;
             case 'getSeeds':
                 result = await getAvailableSeeds();
                 break;
@@ -2804,6 +2743,13 @@ async function handleApiCallInScene(msg) {
             case 'useItem': {
                 const { useItem } = require('../services/warehouse');
                 const itemId = Number(args[0]) || 0;
+                const { requiresTargetedFarmItemUse } = require('../services/farm-interaction-items');
+                const { getItemById } = require('../config/gameConfig');
+                if (requiresTargetedFarmItemUse(getItemById(itemId))) {
+                    throw Object.assign(new Error('此农场道具需要明确选择目标，请在农场道具面板中操作'), {
+                        code: 'FARM_ITEM_VALIDATION', outcomeUnknown: false,
+                    });
+                }
                 const count = Math.max(1, Number(args[1]) || 1);
                 const uid = Number(args[2]) || 0;
                 result = await useItem(itemId, count, uid);
@@ -2827,7 +2773,7 @@ async function handleApiCallInScene(msg) {
                 break;
             }
             case 'doFarmOp':
-                result = await runFarmOperation(args[0]);
+                result = await runFarmOperation(args[0], args[1]);
                 break;
             case 'buyFertilizer': {
                 const fertType = args[0] || 'organic';
@@ -2845,6 +2791,15 @@ async function handleApiCallInScene(msg) {
                 result = getPlantRankings(args[0]);
                 break;
             }
+            case 'redeemGiftCode':
+                result = await require('../services/giftcode').redeemGiftCode(args[0]);
+                break;
+            case 'getRareShop':
+                result = await require('../services/rare-shop').getRareShop();
+                break;
+            case 'purchaseRareShop':
+                result = await require('../services/rare-shop').purchaseRareShop(args[0] || {});
+                break;
             case 'getShopInfo': {
                 const { getShopInfo } = require('../services/farm');
                 result = await getShopInfo(args[0]);
