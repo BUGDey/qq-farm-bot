@@ -233,10 +233,8 @@ async function getIllustratedListV2(refresh = false, illustratedType = 1) {
     return { items: [], ...summary, __raw: raw };
   } catch (err) {
     logger.error('获取图鉴列表失败', { error: err.message, stack: err.stack });
-    return {
-      items: [],
-      __raw: { rawItemCount: 0, rawItems: [], normalizedItems: [] },
-    };
+    // 读取失败不等于空图鉴；交给既有 Worker/控制器错误路径处理。
+    throw err;
   }
 }
 

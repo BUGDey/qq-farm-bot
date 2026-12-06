@@ -106,12 +106,32 @@ function getDateKey() {
 
 // ---- RPC 调用 ----
 
+// 仅明确选择合并的只读请求共享在途读取，不缓存已完成的结果。
+let pendingBagRead = null;
+
 async function getBag(options = {}) {
-  // options.fresh：藏品写操作核对材料余额时传 true；当前每次都真实请求，参数仅统一调用约定
-  void options;
   const state = getUserState();
   const gid = state?.gid;
   const observation = state?.balanceObservedAt;
+  const coalesce = options?.coalesce === true && options?.fresh !== true && !!gid;
+  if (coalesce && pendingBagRead?.state === state && pendingBagRead.gid === gid
+      && pendingBagRead.observation === observation) {
+    return pendingBagRead.request;
+  }
+
+  const request = readBag(state, gid, observation);
+  if (!coalesce) return request;
+
+  const pending = { state, gid, observation, request };
+  pendingBagRead = pending;
+  try {
+    return await request;
+  } finally {
+    if (pendingBagRead === pending) pendingBagRead = null;
+  }
+}
+
+async function readBag(state, gid, observation) {
   const requestedAt = Date.now();
   const request = types.BagRequest.encode(types.BagRequest.create({})).finish();
   const { body } = await sendMsgAsync('gamepb.itempb.ItemService', 'Bag', request);
@@ -482,8 +502,8 @@ async function getCurrentTotalsFromBag() {
 
 // ---- 背包详情 ----
 
-async function getBagDetail() {
-  const bag = await getBag();
+async function getBagDetail(options = {}) {
+  const bag = await getBag({ coalesce: true, ...options });
   const items = getBagItems(bag);
 
   // 原始物品列表
@@ -798,8 +818,9 @@ async function sellAllFruits() {
 /**
  * 获取背包中的种子列表
  */
-async function getBagSeeds() {
-  const bag = await getBag();
+async function getBagSeeds(options = {}) {
+  // 自动种植也用此接口核验买后库存，默认仍须独立真实读取。
+  const bag = await getBag(options);
   const items = getBagItems(bag);
   const seedMap = new Map();
   const fallbackSeedIds = [];

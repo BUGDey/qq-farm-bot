@@ -37,6 +37,7 @@ function harness() {
         automation: { farm: true, friend_help: true, friend_steal: true, ranch: true },
         levelProgress: { current: 50, needed: 100, percent: 50 },
         uptime: undefined,
+        levelForecast: { source: 'history', automatic: true, estimatedAt: 2_000_000, scheduledExp: 0 },
     };
     const modules = {
         '../services/friend': { getOperationLimits: () => fixture.limits },
@@ -69,6 +70,7 @@ function harness() {
                 getOperationStats: () => plain(fixture.ranchStats),
             }),
         },
+        '../services/level-forecast': { getLevelForecast: () => ({ ...fixture.levelForecast, generatedAt: now }) },
         '../services/ranch-session': { ranchSession: { snapshot: () => plain(fixture.sceneScheduler) } },
     };
     const state = {
@@ -106,6 +108,8 @@ function harness() {
 }
 
 const volatileChanges = [
+    ['forecast observation time', h => { h.advance(1000); }, data => data.levelForecast.generatedAt, 1_001_000],
+    ['historical forecast estimate', h => { h.fixture.levelForecast.estimatedAt += 1000; }, data => data.levelForecast.estimatedAt, 2_001_000],
     ['uptime', h => { h.fixture.uptime = 101; }, data => data.uptime, 101],
     ['diamondCachedAt', h => { h.fixture.diamondCache.updatedAt += 1000; }, data => data.status.diamondCachedAt, 996_000],
     ['nextChecks', h => {
@@ -162,6 +166,8 @@ test('syncStatus sends complete live stats at 60s + 1ms, but not at exactly 60s'
 });
 
 const businessChanges = [
+    ['forecast crop data', h => { h.fixture.levelForecast.scheduledExp += 100; }, data => data.levelForecast.scheduledExp],
+    ['forecast availability', h => { h.fixture.levelForecast.source = 'unavailable'; }, data => data.levelForecast.source],
     ...['gold', 'coupon', 'diamond', 'goldBean'].map(key => [
         `${key} balance`, h => { h.fixture.userState[key] += 1; }, data => data.status[key],
     ]),

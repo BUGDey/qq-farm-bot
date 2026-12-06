@@ -15,6 +15,7 @@ import { useBagStore } from '@/stores/bag'
 import { useStatusStore } from '@/stores/status'
 import { useToastStore } from '@/stores/toast'
 import { dailyAssetChange } from '@/utils/daily-assets'
+import { levelForecastDisplay } from '@/utils/level-forecast'
 import { DASHBOARD_EMPTY, formatCouponAmount, formatDashboardValue, formatGoldAmount, formatGoldBeanAmount } from '@/utils/number-format'
 import { compactRuntimeLogs, matchesRuntimeLog, normalizeRuntimeLog } from '@/utils/runtime-log'
 
@@ -229,33 +230,7 @@ const expRate = computed(() => {
 
 // 升级预估拆成「多久升级」和「还差多少经验」两段：
 // 手机端放同一行会把数字挤出屏幕，模板里会把后半段换行显示。
-const levelForecast = computed(() => {
-  const gain = status.value?.sessionExpGained || 0
-  const uptime = status.value?.sessionUptime ?? status.value?.uptime ?? 0
-  const current = status.value?.levelProgress?.current || 0
-  const needed = status.value?.levelProgress?.needed || 0
-
-  if (!needed || !uptime || gain <= 0)
-    return { eta: '', need: '' }
-
-  const ratePerHour = gain / (uptime / 3600)
-  if (ratePerHour <= 0)
-    return { eta: '', need: '' }
-
-  const expNeeded = Math.max(0, needed - current)
-  if (expNeeded <= 0)
-    return { eta: '经验已满，下次登录即可升级', need: '' }
-
-  const minsToLevel = expNeeded / (ratePerHour / 60)
-  const need = `还差 ${Math.ceil(expNeeded).toLocaleString('zh-CN')} 经验`
-
-  // 短时间说明分钟，超过一天说明天，避免出现「约 72.0 小时后升级」这种不好读的说法
-  if (minsToLevel < 60)
-    return { eta: `约 ${Math.ceil(minsToLevel)} 分钟后升级`, need }
-  if (minsToLevel < 60 * 24)
-    return { eta: `约 ${(minsToLevel / 60).toFixed(1)} 小时后升级`, need }
-  return { eta: `约 ${(minsToLevel / 60 / 24).toFixed(1)} 天后升级`, need }
-})
+const levelForecast = computed(() => levelForecastDisplay(status.value, currentStatusReady.value))
 
 const timeToLevel = computed(() => {
   const { eta, need } = levelForecast.value
@@ -824,7 +799,7 @@ useIntervalFn(updateCountdowns, 1000)
                 <span class="exp-bolt i-fas-bolt" />
                 EXP 效率：{{ expRate }}
               </span>
-              <span v-if="levelForecast.eta" class="level-up-time">
+              <span v-if="levelForecast.eta" class="level-up-time" :title="levelForecast.hint">
                 <span class="i-carbon-arrow-up shrink-0" />
                 <span class="level-eta">{{ levelForecast.eta }}</span>
                 <span v-if="levelForecast.need" class="level-need">{{ levelForecast.need }}</span>
@@ -1043,7 +1018,7 @@ useIntervalFn(updateCountdowns, 1000)
             </div>
             <div class="mt-2 flex justify-between text-xs text-gray-400">
               <span>效率: {{ expRate }}</span>
-              <span>{{ timeToLevel }}</span>
+              <span :title="levelForecast.hint">{{ timeToLevel }}</span>
             </div>
           </div>
         </div>
@@ -1509,7 +1484,10 @@ useIntervalFn(updateCountdowns, 1000)
   font-weight: 600;
 }
 
-.level-eta,
+.level-eta {
+  white-space: normal;
+}
+
 .level-need {
   white-space: nowrap;
 }

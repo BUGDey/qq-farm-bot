@@ -17,6 +17,7 @@ const { recordOperation, recordTongQiGift, getTongQiGiftCount } = require('../se
 const { types } = require('./proto');
 const { toLong, toNum, syncServerTime, getServerTimeSec, log, logWarn } = require('./utils');
 const { observeBalance, observeItemBalance } = require('./balance-observation');
+const { affectsLandForecast, beginLandForecastMutation, invalidateLandForecast } = require('../services/level-forecast');
 
 // 会话宿主模式：本进程不直接持有 WebSocket，由独立 session-host 进程持有。
 // 设置 FARM_SESSION_SOCKET 并通过 configureHostedSession() 注入后，connect/sendMsg
@@ -81,6 +82,10 @@ function getStoreModule() {
 
 // ============ 事件发射器 (用于推送通知) ============
 const networkEvents = new EventEmitter();
+// Forecast observers clear only derived display data; they do not schedule any work.
+networkEvents.on('landsChanged', invalidateLandForecast);
+networkEvents.on('disconnect', invalidateLandForecast);
+networkEvents.on('kickout', invalidateLandForecast);
 
 // ============ 内部状态 ============
 let ws = null;
@@ -428,6 +433,15 @@ ranchSession.configure({
 
 /** Promise 版发送 */
 async function sendMsgAsync(serviceName, methodName, bodyBytes, timeout = 20000, options = {}) {
+    const finishForecastMutation = affectsLandForecast(serviceName, methodName) ? beginLandForecastMutation() : null;
+    try {
+        return await dispatchMsgAsync(serviceName, methodName, bodyBytes, timeout, options);
+    } finally {
+        finishForecastMutation?.();
+    }
+}
+
+async function dispatchMsgAsync(serviceName, methodName, bodyBytes, timeout = 20000, options = {}) {
     if (hosted) {
         return hosted.request(serviceName, methodName, bodyBytes, {
             timeoutMs: Math.max(1, Number(timeout) || 20000),
@@ -1076,6 +1090,7 @@ function scheduleReconnect(reason) {
 }
 
 function connect(code, onLoginSuccess) {
+    invalidateLandForecast();
     userState.balanceObservedAt = {};
     if (hosted) {
         void hosted.connect(code, onLoginSuccess);
@@ -1195,6 +1210,7 @@ function connect(code, onLoginSuccess) {
 }
 
 function cleanup(reason = '网络清理') {
+    invalidateLandForecast();
     userState.balanceObservedAt = {};
     if (hosted) return hosted.release('close');
     ranchSession.suspend();

@@ -30,6 +30,10 @@ export interface IllustratedSummary {
   canBuy: number
 }
 
+function knownIllustratedValue(value: unknown): number | null {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : null
+}
+
 export const useIllustratedStore = defineStore('illustrated', () => {
   const items = ref<IllustratedItem[]>([])
   const summary = ref<IllustratedSummary>({
@@ -39,12 +43,16 @@ export const useIllustratedStore = defineStore('illustrated', () => {
     canBuy: 0,
   })
   const userLevel = ref(0)
+  const level = ref<number | null>(null)
+  const currentScore = ref<number | null>(null)
+  const nextScore = ref<number | null>(null)
   const loading = ref(false)
   const buying = ref(false)
   const error = ref('')
   let fetchRequestId = 0
 
   function clearIllustratedData() {
+    fetchRequestId++
     items.value = []
     summary.value = {
       total: 0,
@@ -53,6 +61,9 @@ export const useIllustratedStore = defineStore('illustrated', () => {
       canBuy: 0,
     }
     userLevel.value = 0
+    level.value = null
+    currentScore.value = null
+    nextScore.value = null
     loading.value = false
     buying.value = false
     error.value = ''
@@ -82,6 +93,9 @@ export const useIllustratedStore = defineStore('illustrated', () => {
         items.value = data.data?.items || []
         summary.value = data.data?.summary || summary.value
         userLevel.value = data.data?.userLevel || 0
+        level.value = knownIllustratedValue(data.data?.level)
+        currentScore.value = knownIllustratedValue(data.data?.currentScore)
+        nextScore.value = knownIllustratedValue(data.data?.nextScore)
       }
       else {
         error.value = data.error || '获取图鉴失败'
@@ -132,6 +146,9 @@ export const useIllustratedStore = defineStore('illustrated', () => {
     items,
     summary,
     userLevel,
+    level,
+    currentScore,
+    nextScore,
     loading,
     buying,
     error,

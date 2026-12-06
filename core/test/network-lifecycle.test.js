@@ -19,6 +19,9 @@ function fixture({ runtimeInit, pacing, sceneScheduling = false, sceneReply, cli
   const logs = [];
   const debugLogs = [];
   const hostedAdapters = [];
+  const forecast = require('../src/services/level-forecast').createLandForecast({
+    clock: () => Math.floor(now / 1000), getPlant: () => ({ exp: 100, grow_phases: '生长:10;成熟:0' }),
+  });
   const protoType = {
     create: value => value,
     encode: value => ({ finish: () => Buffer.from(JSON.stringify(value)) }),
@@ -72,6 +75,7 @@ function fixture({ runtimeInit, pacing, sceneScheduling = false, sceneReply, cli
       release() { this.socket = null; }
     } },
     '../config/config': { CONFIG: { serverUrl: 'ws://fixture', clientVersion, heartbeatInterval: 25000, tsdkAceEnabled: true }, resolveClientVersion },
+    '../services/level-forecast': { ...forecast, affectsLandForecast: require('../src/services/level-forecast').affectsLandForecast },
     '../services/ace-service': { AceService: class { start() {} stop() {} } },
     '../services/scheduler': { createScheduler: () => scheduler },
     '../services/status': { updateStatusFromLogin() {}, updateStatusGold() {}, updateStatusLevel() {} },
@@ -103,7 +107,7 @@ function fixture({ runtimeInit, pacing, sceneScheduling = false, sceneReply, cli
     await flush();
     return socket;
   }
-  return { network, sceneSession, tasks, sockets, logs, debugLogs, crypto, login, hostedAdapters, config: stubs['../config/config'].CONFIG, advance: ms => { now += ms; }, flush };
+  return { network, forecast, sceneSession, tasks, sockets, logs, debugLogs, crypto, login, hostedAdapters, config: stubs['../config/config'].CONFIG, advance: ms => { now += ms; }, flush };
 }
 
 test('client version stays aligned across handshake, player login and heartbeat despite stale server versions', async () => {
@@ -543,4 +547,105 @@ test('successful Login restores retry budget after failed connection attempts', 
   socket.close();
   assert.equal(f.tasks.get('auto_reconnect').delay, 2000);
   f.network.stopNetwork();
+});
+
+function forecastProbe(f) {
+  const observe = () => f.forecast.rememberLandForecast([
+    { id: 1, unlocked: true, buff: { plant_exp_bonus: 0 }, plant: { id: 201,
+      phases: [{ phase: 2, begin_time: 1 }, { phase: 6, begin_time: 120 }] } },
+  ], f.network.getUserState(), f.forecast.getLandForecastRevision());
+  const read = () => f.forecast.getLevelForecast(f.network.getUserState(), { current: 0, needed: 100 },
+    { connection: { connected: true }, uptime: 0 }, { farm: true });
+  return { observe, read };
+}
+
+test('readonly friend operation checks preserve the planted forecast and observation generation', async () => {
+  const f = fixture({ loginBasic: { exp: 0 } });
+  try {
+    const socket = await f.login();
+    const p = forecastProbe(f);
+    p.observe();
+    const revision = f.forecast.getLandForecastRevision();
+    assert.equal(p.read().source, 'planted');
+    const querying = f.network.sendMsgAsync('gamepb.plantpb.PlantService', 'CheckCanOperate', Buffer.from('{}'));
+    await flush();
+    assert.equal(p.read().source, 'planted');
+    assert.equal(f.forecast.getLandForecastRevision(), revision);
+    const request = socket.sent.at(-1);
+    assert.equal(request.meta.method_name, 'CheckCanOperate');
+    socket.reply(request, { can_operate: true, can_steal_num: 3 });
+    const response = await querying;
+    assert.equal(JSON.parse(Buffer.from(response.body.data || response.body).toString()).can_steal_num, 3);
+    assert.equal(p.read().source, 'planted');
+    assert.equal(f.forecast.getLandForecastRevision(), revision);
+  } finally { f.network.stopNetwork(); }
+});
+
+test('actual transport mutations and pushes invalidate derived forecasts without changing request outcomes', async () => {
+  const f = fixture({ loginBasic: { exp: 0 } });
+  try {
+    const socket = await f.login();
+    const p = forecastProbe(f);
+    p.observe();
+    assert.equal(p.read().source, 'planted');
+    const mutation = f.network.sendMsgAsync('gamepb.plantpb.PlantService', 'Harvest', Buffer.from('{}'));
+    await flush();
+    assert.equal(p.read().source, 'unavailable');
+    p.observe();
+    assert.equal(p.read().source, 'unavailable', 'reads made while a mutation is in flight cannot repopulate the snapshot');
+    const request = socket.sent.at(-1);
+    assert.equal(request.meta.method_name, 'Harvest');
+    socket.reply(request, { marker: 'unchanged-response' });
+    const response = await mutation;
+    assert.equal(JSON.parse(Buffer.from(response.body.data || response.body).toString()).marker, 'unchanged-response');
+    assert.equal(p.read().source, 'unavailable');
+    p.observe();
+    assert.equal(p.read().source, 'planted');
+    f.network.networkEvents.emit('landsChanged', [{ id: 1 }]);
+    assert.equal(p.read().source, 'unavailable');
+    p.observe();
+    socket.close();
+    assert.equal(p.read().source, 'unavailable');
+  } finally { f.network.stopNetwork(); }
+});
+
+test('failed transport mutations release forecast observation barriers and never restore the old snapshot', async () => {
+  const f = fixture({ loginBasic: { exp: 0 } });
+  try {
+    const socket = await f.login();
+    const p = forecastProbe(f);
+    p.observe();
+    const mutation = f.network.sendMsgAsync('gamepb.itempb.ItemService', 'Use', Buffer.from('{}'));
+    const failure = assert.rejects(mutation, /fixture rejection/);
+    await flush();
+    socket.reply(socket.sent.at(-1), {}, { error_code: 400, error_message: 'fixture rejection' });
+    await failure;
+    assert.equal(p.read().source, 'unavailable');
+    p.observe();
+    assert.equal(p.read().source, 'planted');
+  } finally { f.network.stopNetwork(); }
+});
+
+test('hosted transport mutations retain forecast invalidation without extra IPC or RPC calls', async () => {
+  const f = fixture({ hostedSnapshot: { userState: { gid: 1, exp: 0 } } });
+  f.network.configureHostedSession({});
+  try {
+    f.network.connect('fixture-code', () => {});
+    await flush();
+    const p = forecastProbe(f);
+    p.observe();
+    assert.equal(p.read().source, 'planted');
+    let complete;
+    let calls = 0;
+    f.hostedAdapters[0].request = () => { calls++; return new Promise(resolve => { complete = resolve; }); };
+    const mutation = f.network.sendMsgAsync('gamepb.plantpb.PlantService', 'Fertilize', Buffer.from('{}'));
+    assert.equal(p.read().source, 'unavailable');
+    p.observe();
+    assert.equal(p.read().source, 'unavailable');
+    complete({ body: Buffer.from('unchanged') });
+    assert.equal((await mutation).body.toString(), 'unchanged');
+    assert.equal(calls, 1);
+    p.observe();
+    assert.equal(p.read().source, 'planted');
+  } finally { f.network.stopNetwork(); }
 });

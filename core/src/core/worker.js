@@ -3341,6 +3341,7 @@ function syncStatus() {
     }
     stats.automation = getAutomation();
     stats.levelProgress = levelProgress;
+    stats.levelForecast = require('../services/level-forecast').getLevelForecast(userState, levelProgress, stats, stats.automation);
     stats.configRevision = appliedConfigRevision;
 
     const stableStats = { ...stats, status: { ...stats.status } };
@@ -3348,6 +3349,10 @@ function syncStatus() {
     delete stableStats.uptime;
     delete stableStats.status.diamondCachedAt;
     delete stableStats.nextChecks;
+    // A rolling estimate must not defeat business-state deduplication on every status tick.
+    stableStats.levelForecast = { ...stats.levelForecast };
+    delete stableStats.levelForecast.generatedAt;
+    if (stableStats.levelForecast.source !== 'planted') delete stableStats.levelForecast.estimatedAt;
     const hash = JSON.stringify(stableStats);
     const now2 = Date.now();
 

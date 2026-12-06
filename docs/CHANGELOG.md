@@ -54,10 +54,20 @@ flowchart TB
     CM --> CN[2026-11-28 · v2.19.3<br/>App 登录与活动领取修复]
     CN --> CO[2026-11-29 · v2.19.4<br/>QQ 扫码与 HAR 登录]
     CO --> CP[2026-12-07 · v2.19.4<br/>土地道具、密友商店与资产统计]
-    class A,B,C,D,E,F,G,H,I,J,K,L,M,N,O,P,Q,R,S,T,U,V,W,X,Y,Z,AA,AB,AC,AD,AE,AF,AG,AH,AI,AJ,AK,AL,AM,AN,AO,AP,AQ,AR,AS,AT,AU,AV,AW,AX,AY,AZ,BC,BE,BG,BH,BI,BK,BL,BM,BN,BO,BP,BQ,BR,BS,BT,BU,BV,BW,BX,BY,BZ,CA,CB,CC,CD,CE,CF,CG,CH,CI,CJ,CK,CL,CM,CN,CO,CP seed;
+    CP --> CQ[2026-12-07 · v2.19.4<br/>升级预估、图鉴进度与超变背包]
+    class A,B,C,D,E,F,G,H,I,J,K,L,M,N,O,P,Q,R,S,T,U,V,W,X,Y,Z,AA,AB,AC,AD,AE,AF,AG,AH,AI,AJ,AK,AL,AM,AN,AO,AP,AQ,AR,AS,AT,AU,AV,AW,AX,AY,AZ,BC,BE,BG,BH,BI,BK,BL,BM,BN,BO,BP,BQ,BR,BS,BT,BU,BV,BW,BX,BY,BZ,CA,CB,CC,CD,CE,CF,CG,CH,CI,CJ,CK,CL,CM,CN,CO,CP,CQ seed;
 ```
 
 ## 详细记录
+
+### 2026-12-07 · v2.19.4 · 升级预估、图鉴进度与超变背包
+
+- 首页升级时间优先根据当前已种作物的成熟计划与可靠经验加成计算；不足部分按本次会话历史效率外推并明确标注，区分自动与手动收获，断线或数据不足时不显示过期预估。
+- 图鉴新增图鉴等级与积分进度，区分未知数据和真实零值；切换账号或图鉴时阻止旧响应覆盖当前数据。
+- 背包新增超变果实分类与计数，按明确物品类型分类，保留手动批量出售及原有道具操作。
+- 修复图鉴读取失败被误当作成功空列表的问题；网络或解析异常正确报错，合法空列表与可用的兼容解析保持原有行为。
+- 合并同一账号、同一连接下重叠的只读背包详情请求；请求完成后不缓存结果，购买、使用、出售等前后库存核验仍独立读取。
+- 普通商城在购买请求编码与发送前校验商品编号和数量，拒绝零、负数、小数、无效值及溢出值；保留正常数字、十进制字符串和省略数量时购买 1 个的行为。
 
 ### 2026-12-07 · v2.19.4 · 土地道具、密友商店与资产统计
 

@@ -61,11 +61,23 @@ async function getMallListBySlotType(slotType = 1) {
   return types.GetMallListBySlotTypeResponse.decode(body);
 }
 
+function purchaseInteger(value, label) {
+  const number = typeof value === 'number' ? value
+    : typeof value === 'string' && /^\d+$/.test(value.trim()) ? Number(value.trim()) : NaN;
+  // 现有 PurchaseRequest 的两项都是 int32，不能让安全整数在编码时溢出。
+  if (!Number.isSafeInteger(number) || number <= 0 || number > 2147483647) {
+    throw Object.assign(new Error(`${label}必须为有效正整数`), {
+      code: 'MALL_INVALID_INPUT', outcomeUnknown: false,
+    });
+  }
+  return number;
+}
+
 async function sendPurchase(goodsId, count = 1) {
   const request = types.PurchaseRequest.encode(
     types.PurchaseRequest.create({
-      goods_id: Number(goodsId) || 0,
-      count: Number(count) || 1,
+      goods_id: purchaseInteger(goodsId, '商品编号'),
+      count: purchaseInteger(count, '购买数量'),
     })
   ).finish();
   const { body } = await sendMsgAsync('gamepb.mallpb.MallService', 'Purchase', request);

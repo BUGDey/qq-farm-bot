@@ -8,6 +8,7 @@ import { useAccountStore } from '@/stores/account'
 import { useBagStore } from '@/stores/bag'
 import { useStatusStore } from '@/stores/status'
 import { useToastStore } from '@/stores/toast'
+import { bagItemCategory as getItemCategory } from '@/utils/bag-category'
 import { formatCurrencyAmountByLabel, formatGoldAmount, formatGoldBeanAmount } from '@/utils/number-format'
 
 const accountStore = useAccountStore()
@@ -32,6 +33,7 @@ function openInteractionItem(item?: { id: string | number }) {
 const CATEGORY_OPTIONS = [
   { label: '全部', value: 'all' },
   { label: '果实', value: 'fruit' },
+  { label: '超变果实', value: 'mutant' },
   { label: '种子', value: 'seed' },
   { label: '道具', value: 'tool' },
   { label: '其他', value: 'other' },
@@ -49,21 +51,6 @@ function itemType(item: any) {
   return Number(item?.itemType) || (Number(item?.id) === 6001 ? 23 : 0)
 }
 
-function getItemCategory(item: any): CategoryValue {
-  if (item?.category === 'seed')
-    return 'seed'
-  if (item?.category === 'fruit')
-    return 'fruit'
-  const type = itemType(item)
-  if (type === 17 || type === 6)
-    return 'fruit'
-  if (type === 5)
-    return 'seed'
-  if (type === 11 || type === 23 || Number(item?.id) === 6001)
-    return 'tool'
-  return 'other'
-}
-
 const filteredItems = computed(() => {
   if (selectedCategory.value === 'all')
     return items.value
@@ -71,7 +58,7 @@ const filteredItems = computed(() => {
 })
 
 const categoryCounts = computed(() => {
-  const counts: Record<CategoryValue, number> = { all: items.value.length, fruit: 0, seed: 0, tool: 0, other: 0 }
+  const counts: Record<CategoryValue, number> = { all: items.value.length, fruit: 0, mutant: 0, seed: 0, tool: 0, other: 0 }
   for (const item of items.value) {
     const cat = getItemCategory(item)
     counts[cat]++
@@ -100,6 +87,12 @@ const useQuantityMax = computed(() => {
 const batchMode = ref(false)
 const selectedForBatch = ref<Set<number>>(new Set())
 const batchSellResult = ref<{ gold: number, goldBean: number } | null>(null)
+
+watch(selectedCategory, () => {
+  batchMode.value = false
+  selectedForBatch.value.clear()
+  batchSellResult.value = null
+})
 
 const selectedSellableCount = computed(() => {
   return selectedForBatch.value.size
@@ -470,7 +463,7 @@ useIntervalFn(loadBag, 60000)
 
         <div class="flex-1" />
 
-        <template v-if="selectedCategory === 'fruit' || selectedCategory === 'all'">
+        <template v-if="selectedCategory === 'fruit' || selectedCategory === 'mutant' || selectedCategory === 'all'">
           <button
             class="rounded-lg px-3 py-1.5 text-sm font-medium transition"
             :class="batchMode
